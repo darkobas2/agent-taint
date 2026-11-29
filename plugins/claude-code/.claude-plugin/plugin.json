@@ -1,5 +1,11 @@
 {
   "name": "agent-taint",
-  "version": "0.1.0",
-  "description": "Session taint-tracking guard that blocks credential reads and network egress after untrusted content enters context"
+  "version": "0.2.0",
+  "description": "Session taint-tracking guard that blocks credential reads and network egress after untrusted content enters context",
+  "author": {
+    "name": "darkobas2"
+  },
+  "repository": "https://github.com/darkobas2/agent-taint",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["security", "taint", "prompt-injection", "hooks", "exfiltration"]
 }

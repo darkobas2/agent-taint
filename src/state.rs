@@ -1,0 +1,141 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaintEvent {
+    pub timestamp_unix: u64,
+    pub tool: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionState {
+    pub session_id: String,
+    pub tainted: bool,
+    pub secrets_accessed: bool,
+    pub taint_events: Vec<TaintEvent>,
+    pub secret_events: Vec<TaintEvent>,
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn default_state_dir() -> Result<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("agent-taint").join("sessions"));
+    }
+    let home = std::env::var("HOME").context("HOME is not set; pass --state-dir explicitly")?;
+    Ok(PathBuf::from(home)
+        .join(".cache")
+        .join("agent-taint")
+        .join("sessions"))
+}
+
+pub fn sanitize_session_id(id: &str) -> String {
+    let clean: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(128)
+        .collect();
+    if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn session_file_path(state_dir: &Path, session_id: &str) -> PathBuf {
+    state_dir.join(format!("{}.json", sanitize_session_id(session_id)))
+}
+
+pub fn load_session(state_dir: &Path, session_id: &str) -> SessionState {
+    let path = session_file_path(state_dir, session_id);
+    if let Ok(bytes) = fs::read(&path)
+        && let Ok(state) = serde_json::from_slice::<SessionState>(&bytes)
+    {
+        return state;
+    }
+    SessionState {
+        session_id: session_id.to_string(),
+        ..Default::default()
+    }
+}
+
+pub fn save_session(state_dir: &Path, state: &SessionState) -> Result<()> {
+    fs::create_dir_all(state_dir)
+        .with_context(|| format!("creating {}", state_dir.display()))?;
+    let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+
+    let path = session_file_path(state_dir, &state.session_id);
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(state)?;
+    fs::write(&tmp, data).with_context(|| format!("writing {}", tmp.display()))?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, &path)
+        .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+pub fn list_sessions(state_dir: &Path) -> Result<Vec<SessionState>> {
+    if !state_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(state_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(state) = serde_json::from_slice::<SessionState>(&bytes)
+        {
+            out.push(state);
+        }
+    }
+    out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    Ok(out)
+}
+
+pub fn clear_session(state_dir: &Path, session_id: &str) -> Result<bool> {
+    let path = session_file_path(state_dir, session_id);
+    if path.exists() {
+        fs::remove_file(&path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+pub fn clear_all_sessions(state_dir: &Path) -> Result<usize> {
+    if !state_dir.exists() {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for entry in fs::read_dir(state_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            fs::remove_file(&path)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}

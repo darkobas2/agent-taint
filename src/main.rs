@@ -14,7 +14,8 @@ use crate::hooks::{HookHarness, HookPhase, run_hook};
 use crate::install::{Harness, install_harness};
 use crate::policy::{Policy, default_policy_path, load_policy};
 use crate::state::{
-    clear_all_sessions, clear_session, default_state_dir, list_sessions, load_session,
+    TaintEvent, clear_all_sessions, clear_session, default_state_dir, list_sessions, load_session,
+    now_unix, save_session,
 };
 
 #[derive(Parser)]
@@ -55,6 +56,14 @@ enum Cmd {
         /// Optional session / conversation ID
         session_id: Option<String>,
     },
+    /// Manually mark a session as tainted (e.g. after pasting untrusted text)
+    Taint {
+        /// Session / conversation ID to mark tainted
+        session_id: String,
+        /// Reason recorded in the taint audit trail
+        #[arg(long, default_value = "manually marked tainted")]
+        reason: String,
+    },
     /// Clear taint state for a session (or --all) after manual review
     Clear {
         /// Session / conversation ID to clear
@@ -62,6 +71,11 @@ enum Cmd {
         /// Clear all stored session states
         #[arg(long)]
         all: bool,
+    },
+    /// Manage repositories always treated as untrusted (sessions inside them start tainted)
+    UntrustedRepo {
+        #[command(subcommand)]
+        action: UntrustedRepoAction,
     },
     /// Write a starter policy JSON file with the built-in defaults
     InitPolicy {
@@ -78,6 +92,22 @@ enum Cmd {
         #[arg(long)]
         strict: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum UntrustedRepoAction {
+    /// Add a repository path to the untrusted list
+    Add {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// Remove a repository path from the untrusted list
+    Remove {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// List configured untrusted repositories
+    List,
 }
 
 fn main() -> ExitCode {
@@ -149,6 +179,18 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Taint { session_id, reason } => {
+            let mut s = load_session(&state_dir, &session_id);
+            s.tainted = true;
+            s.taint_events.push(TaintEvent {
+                timestamp_unix: now_unix(),
+                tool: "manual".to_string(),
+                reason,
+            });
+            save_session(&state_dir, &s)?;
+            println!("Marked session `{session_id}` as tainted");
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Clear { session_id, all } => {
             if all {
                 let n = clear_all_sessions(&state_dir)?;
@@ -161,6 +203,47 @@ fn real_main() -> Result<ExitCode> {
                 }
             } else {
                 anyhow::bail!("pass <session_id> or --all");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::UntrustedRepo { action } => {
+            let mut pol = load_policy(&policy_path)?;
+            match action {
+                UntrustedRepoAction::Add { path } => {
+                    let abs = fs::canonicalize(&path).unwrap_or(path);
+                    let s = abs.to_string_lossy().to_string();
+                    if !pol.untrusted_repos.contains(&s) {
+                        pol.untrusted_repos.push(s.clone());
+                        if let Some(parent) = policy_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!("Added untrusted repo `{s}` to {}", policy_path.display());
+                    } else {
+                        println!("Untrusted repo `{s}` already configured");
+                    }
+                }
+                UntrustedRepoAction::Remove { path } => {
+                    let abs = fs::canonicalize(&path).unwrap_or(path);
+                    let s = abs.to_string_lossy().to_string();
+                    let before = pol.untrusted_repos.len();
+                    pol.untrusted_repos.retain(|r| r != &s);
+                    if pol.untrusted_repos.len() != before {
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!("Removed untrusted repo `{s}` from {}", policy_path.display());
+                    } else {
+                        println!("Untrusted repo `{s}` was not in {}", policy_path.display());
+                    }
+                }
+                UntrustedRepoAction::List => {
+                    if pol.untrusted_repos.is_empty() {
+                        println!("No untrusted repositories configured");
+                    } else {
+                        for r in &pol.untrusted_repos {
+                            println!("{r}");
+                        }
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

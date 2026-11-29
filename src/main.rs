@@ -77,6 +77,11 @@ enum Cmd {
         #[command(subcommand)]
         action: UntrustedRepoAction,
     },
+    /// Manage trusted local MCP server prefixes that do not taint sessions (e.g. `plur`)
+    TrustedMcp {
+        #[command(subcommand)]
+        action: TrustedMcpAction,
+    },
     /// Write a starter policy JSON file with the built-in defaults
     InitPolicy {
         /// Output path (default: ~/.config/agent-taint/policy.json)
@@ -107,6 +112,16 @@ enum UntrustedRepoAction {
         path: PathBuf,
     },
     /// List configured untrusted repositories
+    List,
+}
+
+#[derive(Subcommand)]
+enum TrustedMcpAction {
+    /// Trust an MCP server name or tool prefix (e.g. `plur` or `mcp__plur__`)
+    Add { prefix: String },
+    /// Remove a trusted MCP server prefix
+    Remove { prefix: String },
+    /// List configured trusted MCP server prefixes
     List,
 }
 
@@ -241,6 +256,55 @@ fn real_main() -> Result<ExitCode> {
                     } else {
                         for r in &pol.untrusted_repos {
                             println!("{r}");
+                        }
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::TrustedMcp { action } => {
+            let mut pol = load_policy(&policy_path)?;
+            match action {
+                TrustedMcpAction::Add { prefix } => {
+                    let clean = prefix.trim().to_ascii_lowercase();
+                    if clean.is_empty() {
+                        anyhow::bail!("MCP prefix must not be empty");
+                    }
+                    if !pol.trusted_mcp_prefixes.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+                        pol.trusted_mcp_prefixes.push(clean.clone());
+                        if let Some(parent) = policy_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!("Trusted MCP prefix `{clean}` in {}", policy_path.display());
+                    } else {
+                        println!("Trusted MCP prefix `{clean}` already configured");
+                    }
+                }
+                TrustedMcpAction::Remove { prefix } => {
+                    let clean = prefix.trim().to_ascii_lowercase();
+                    let before = pol.trusted_mcp_prefixes.len();
+                    pol.trusted_mcp_prefixes
+                        .retain(|p| !p.eq_ignore_ascii_case(&clean));
+                    if pol.trusted_mcp_prefixes.len() != before {
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!(
+                            "Removed trusted MCP prefix `{clean}` from {}",
+                            policy_path.display()
+                        );
+                    } else {
+                        println!(
+                            "Trusted MCP prefix `{clean}` was not in {}",
+                            policy_path.display()
+                        );
+                    }
+                }
+                TrustedMcpAction::List => {
+                    if pol.trusted_mcp_prefixes.is_empty() {
+                        println!("No trusted MCP prefixes configured");
+                    } else {
+                        for p in &pol.trusted_mcp_prefixes {
+                            println!("{p}");
                         }
                     }
                 }

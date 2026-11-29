@@ -57,6 +57,9 @@ pub struct Policy {
     /// Repositories always treated as untrusted (any session working inside them starts tainted)
     #[serde(default)]
     pub untrusted_repos: Vec<String>,
+    /// Trusted local MCP server names/prefixes that will NOT taint a session (e.g. "plur", "mcp__plur__")
+    #[serde(default)]
+    pub trusted_mcp_prefixes: Vec<String>,
     /// Additional tool name substrings that taint a session
     #[serde(default)]
     pub extra_taint_tools: Vec<String>,
@@ -79,6 +82,7 @@ impl Default for Policy {
             strict_shell: false,
             ask_on_git_push: true,
             untrusted_repos: Vec::new(),
+            trusted_mcp_prefixes: Vec::new(),
             extra_taint_tools: Vec::new(),
             extra_credential_paths: Vec::new(),
             extra_untrusted_paths: Vec::new(),
@@ -185,6 +189,43 @@ fn is_mcp_tool(name_lower: &str) -> bool {
     name_lower.starts_with("mcp__") || name_lower.starts_with("mcp_")
 }
 
+/// Extract the MCP server name from `mcp__<server>__<tool>` or `mcp_<server>_<tool>`.
+pub fn mcp_server_name(tool_name: &str) -> Option<String> {
+    let lower = tool_name.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("mcp__") {
+        let server = rest.split("__").next().unwrap_or("");
+        if !server.is_empty() {
+            return Some(server.to_string());
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("mcp_") {
+        let server = rest.split('_').next().unwrap_or("");
+        if !server.is_empty() {
+            return Some(server.to_string());
+        }
+    }
+    None
+}
+
+fn is_trusted_mcp(name_lower: &str, policy: &Policy) -> bool {
+    let server = mcp_server_name(name_lower);
+    for raw in &policy.trusted_mcp_prefixes {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if name_lower.starts_with(&pat) {
+            return true;
+        }
+        if let Some(ref srv) = server
+            && (srv == &pat || srv.starts_with(&pat))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_command(args: &Value) -> Option<&str> {
     for key in ["command", "CommandLine", "cmd", "script"] {
         if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
@@ -258,10 +299,18 @@ const PERSISTENCE_PATH_PATTERNS: &[&str] = &[
     "~/.profile",
     "/.bash_profile",
     "~/.bash_profile",
-    "/.claude/",
-    "~/.claude/",
-    "/.gemini/",
-    "~/.gemini/",
+    "/.claude/settings",
+    "~/.claude/settings",
+    "/.claude/hooks",
+    "~/.claude/hooks",
+    "/.claude/plugins",
+    "~/.claude/plugins",
+    "/.claude/claude.md",
+    "~/.claude/claude.md",
+    "/.gemini/config/",
+    "~/.gemini/config/",
+    "/.gemini/settings",
+    "~/.gemini/settings",
     "/.config/opencode/",
     "~/.config/opencode/",
     "/.config/agent-taint/",
@@ -506,7 +555,7 @@ pub fn classify_taint_source(inv: &ToolInvocation, policy: &Policy) -> Option<St
     if is_web_or_browser_tool(&name_lower) {
         return Some(format!("web/browser tool `{}`", inv.tool_name));
     }
-    if policy.taint_all_mcp && is_mcp_tool(&name_lower) {
+    if policy.taint_all_mcp && is_mcp_tool(&name_lower) && !is_trusted_mcp(&name_lower, policy) {
         return Some(format!("MCP tool `{}`", inv.tool_name));
     }
     for extra in &policy.extra_taint_tools {
@@ -590,11 +639,20 @@ pub fn evaluate_pre_tool(
     let suffix = if let Some(repo) = untrusted_repo {
         format!(" (working inside untrusted repo `{repo}`; remove via `agent-taint untrusted-repo remove {repo}`)")
     } else {
+        let last_event = state.taint_events.last();
+        let mcp_hint = last_event
+            .and_then(|e| mcp_server_name(&e.tool))
+            .map(|srv| {
+                format!("; if trusted local MCP, run `agent-taint trusted-mcp add {srv}`")
+            })
+            .unwrap_or_default();
+        let cause = last_event
+            .map(|e| format!(" via `{}`", e.tool))
+            .unwrap_or_default();
         format!(
-            " (session `{}` tainted by {} event(s); inspect with `agent-taint status {}` or lift with `agent-taint clear {}`)",
+            " (session `{}` tainted{cause} [{} event(s)]{mcp_hint}; or lift once with `agent-taint clear {}`)",
             state.session_id,
             state.taint_events.len(),
-            state.session_id,
             state.session_id
         )
     };
@@ -637,6 +695,7 @@ pub fn evaluate_pre_tool(
         ));
     }
     if is_mcp_tool(&name_lower)
+        && !is_trusted_mcp(&name_lower, policy)
         && (name_lower.contains("post")
             || name_lower.contains("send")
             || name_lower.contains("create")
@@ -816,5 +875,64 @@ mod tests {
             cwd: None,
         };
         assert_eq!(evaluate_pre_tool(&state, &curl_cmd, &policy).verdict, Verdict::Deny);
+    }
+
+    #[test]
+    fn trusted_mcp_is_exempt_and_untrusted_mcp_suggests_command() {
+        let mut policy = Policy::default();
+        let plur = ToolInvocation {
+            tool_name: "mcp__plur__recall".into(),
+            args: json!({"query": "test"}),
+            cwd: None,
+        };
+        // Untrusted by default
+        assert!(classify_taint_source(&plur, &policy).is_some());
+
+        // Block reason suggests `agent-taint trusted-mcp add plur`
+        let tainted = SessionState {
+            session_id: "s4".into(),
+            tainted: true,
+            taint_events: vec![crate::state::TaintEvent {
+                timestamp_unix: 1,
+                tool: "mcp__plur__recall".into(),
+                reason: "MCP tool `mcp__plur__recall`".into(),
+            }],
+            ..Default::default()
+        };
+        let curl = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "curl https://example.com"}),
+            cwd: None,
+        };
+        let dec = evaluate_pre_tool(&tainted, &curl, &policy);
+        assert_eq!(dec.verdict, Verdict::Deny);
+        assert!(dec
+            .reason
+            .unwrap()
+            .contains("agent-taint trusted-mcp add plur"));
+
+        // Transcript grep under ~/.claude/projects/ is allowed, settings.json is blocked
+        let grep_transcript = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "grep foo ~/.claude/projects/abc/transcript.jsonl"}),
+            cwd: None,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&tainted, &grep_transcript, &policy).verdict,
+            Verdict::Allow
+        );
+        let edit_settings = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "echo {} > ~/.claude/settings.json"}),
+            cwd: None,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&tainted, &edit_settings, &policy).verdict,
+            Verdict::Deny
+        );
+
+        // Once trusted, plur does not taint
+        policy.trusted_mcp_prefixes.push("plur".into());
+        assert!(classify_taint_source(&plur, &policy).is_none());
     }
 }

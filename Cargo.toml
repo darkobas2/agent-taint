@@ -1,0 +1,16 @@
+[package]
+name = "agent-taint"
+version = "0.1.0"
+edition = "2024"
+description = "Session taint-tracking runtime guard for AI coding agents — blocks credential reads and network egress after untrusted content enters context"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/darkobas2/agent-taint"
+readme = "README.md"
+keywords = ["ai", "security", "taint", "prompt-injection", "claude"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

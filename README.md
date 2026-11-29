@@ -50,6 +50,10 @@ agent-taint status <session-id>
 # Explicitly taint a session (e.g. after pasting untrusted text)
 agent-taint taint <session-id> --reason "pasted external issue"
 
+# Trust a local MCP server so it does not taint sessions (e.g. local memory MCP)
+agent-taint trusted-mcp add plur
+agent-taint trusted-mcp list
+
 # Mark a third-party repo as untrusted (sessions inside it start tainted)
 agent-taint untrusted-repo add /path/to/cloned-repo
 agent-taint untrusted-repo list

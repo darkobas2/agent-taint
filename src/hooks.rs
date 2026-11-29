@@ -54,7 +54,15 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
                 .unwrap_or("")
                 .to_string();
             let args = payload.get("tool_input").cloned().unwrap_or(Value::Null);
-            (session_id, ToolInvocation { tool_name, args })
+            let cwd = payload.get("cwd").and_then(|v| v.as_str()).map(String::from);
+            (
+                session_id,
+                ToolInvocation {
+                    tool_name,
+                    args,
+                    cwd,
+                },
+            )
         }
         HookHarness::Agy => {
             let session_id = payload
@@ -72,7 +80,26 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
                 .and_then(|t| t.get("args"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            (session_id, ToolInvocation { tool_name, args })
+            let cwd = payload
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    payload
+                        .get("workspacePaths")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                });
+            (
+                session_id,
+                ToolInvocation {
+                    tool_name,
+                    args,
+                    cwd,
+                },
+            )
         }
         HookHarness::Opencode => {
             let session_id = payload
@@ -92,7 +119,19 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
                 .or_else(|| payload.get("args"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            (session_id, ToolInvocation { tool_name, args })
+            let cwd = payload
+                .get("cwd")
+                .or_else(|| payload.get("directory"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            (
+                session_id,
+                ToolInvocation {
+                    tool_name,
+                    args,
+                    cwd,
+                },
+            )
         }
     }
 }

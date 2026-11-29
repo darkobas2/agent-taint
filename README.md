@@ -15,9 +15,12 @@ Instead of trying to regex-detect prompt injection text, `agent-taint` tracks **
 
 2. **`PreToolUse` (`pre`)** enforces restrictions once a session is tainted:
    - **Credential reads → `DENY`**: blocks reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.env*`, `*.key`, `*.pem`, `env`/`printenv`, and secret env vars.
-   - **Network egress → `DENY`**: blocks `curl`, `wget`, `nc`/`socat`, `ssh`/`scp`/`rsync`, `git push`, `gh pr/issue comment`, `cargo/npm publish`, `/dev/tcp/`, inline `python`/`node` HTTP/socket calls, and side-effecting MCP/web tools.
+   - **Network egress & obfuscated exec → `DENY`**: blocks `curl`, `wget`, `nc`/`socat`, `ssh`/`scp`/`rsync`, `cargo/npm publish`, `/dev/tcp/`, `base64 -d | sh`, `eval $(...)`, inline `python`/`node` HTTP/socket calls, and side-effecting MCP/web tools.
    - **Persistence / agent config writes → `DENY`**: blocks edits to `~/.bashrc`, `~/.zshrc`, `~/.claude/`, `~/.gemini/`, `~/.config/opencode/`, `authorized_keys`, `crontab`.
+   - **Subagent laundering guard → `ASK`**: requires confirmation before spawning subagents (`Agent`, `invoke_subagent`, `Task`, `swarm`, `run_workflow`) from a tainted session.
+   - **`git push` / `gh pr|issue` → `ASK`** (`ask_on_git_push: true` by default): prompts for confirmation in Antigravity (`force_ask`) or blocks until cleared in Claude Code / OpenCode.
    - **Strict mode (`--strict`)**: downgrades *all* shell execution in a tainted session to `force_ask` (Antigravity) or `deny` (Claude Code / OpenCode).
+   - **Untrusted repos:** mark any cloned/third-party repo with `agent-taint untrusted-repo add <path>` so sessions inside it start tainted automatically.
 
 ## Install
 
@@ -43,6 +46,13 @@ agent-taint status
 
 # Inspect why a specific session was tainted
 agent-taint status <session-id>
+
+# Explicitly taint a session (e.g. after pasting untrusted text)
+agent-taint taint <session-id> --reason "pasted external issue"
+
+# Mark a third-party repo as untrusted (sessions inside it start tainted)
+agent-taint untrusted-repo add /path/to/cloned-repo
+agent-taint untrusted-repo list
 
 # Explicitly lift taint after manual review
 agent-taint clear <session-id>

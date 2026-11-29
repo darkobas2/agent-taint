@@ -5,9 +5,10 @@ use std::process::ExitCode;
 use clap::ValueEnum;
 use serde_json::{Value, json};
 
+use crate::audit::{record_block, record_taint};
 use crate::policy::{
     Policy, ToolInvocation, Verdict, classify_secret_access, classify_taint_source,
-    evaluate_pre_tool,
+    evaluate_pre_tool, mcp_server_name,
 };
 use crate::state::{TaintEvent, load_session, now_unix, save_session};
 
@@ -151,6 +152,14 @@ pub fn run_hook(
             let mut dirty = false;
 
             if let Some(reason) = classify_taint_source(&inv, policy) {
+                record_taint(
+                    state_dir,
+                    &session_id,
+                    &inv.tool_name,
+                    mcp_server_name(&inv.tool_name),
+                    &reason,
+                    policy.audit_only,
+                );
                 state.tainted = true;
                 state.taint_events.push(TaintEvent {
                     timestamp_unix: now_unix(),
@@ -179,6 +188,29 @@ pub fn run_hook(
         HookPhase::Pre => {
             let state = load_session(state_dir, &session_id);
             let decision = evaluate_pre_tool(&state, &inv, policy);
+
+            if decision.verdict != Verdict::Allow {
+                let action = match decision.verdict {
+                    Verdict::Ask => "ask",
+                    Verdict::Deny => "deny",
+                    Verdict::Allow => "allow",
+                };
+                record_block(
+                    state_dir,
+                    &session_id,
+                    &inv.tool_name,
+                    action,
+                    decision.target_host.clone(),
+                    decision.reason.as_deref().unwrap_or(""),
+                    policy.audit_only,
+                );
+                if policy.audit_only {
+                    if harness == HookHarness::Agy {
+                        println!("{}", json!({ "decision": "allow" }));
+                    }
+                    return ExitCode::SUCCESS;
+                }
+            }
 
             match harness {
                 HookHarness::Agy => {

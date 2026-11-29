@@ -38,7 +38,22 @@ agent-taint install agy --strict
 
 Standalone plugin bundles are also shipped in `plugins/claude-code/`, `plugins/antigravity/`, and `plugins/opencode/`.
 
-## Managing session taint
+## Smooth onboarding (discover & audit mode)
+
+```sh
+# 1. Discover your local stdio MCP servers and ~/.ssh/config hosts (read-only)
+agent-taint discover
+
+# Optionally trust discovered local MCPs and/or explicit SSH hosts
+agent-taint discover --apply-local-mcp --apply-ssh
+
+# 2. Or start in audit (learn) mode for a day without blocking anything
+agent-taint mode audit
+agent-taint review          # shows which MCPs/hosts your workflow hit + exact allowlist commands
+agent-taint mode enforce    # switch back to blocking
+```
+
+## Managing session taint & allowlists
 
 ```sh
 # List tracked sessions and their taint state
@@ -53,6 +68,11 @@ agent-taint taint <session-id> --reason "pasted external issue"
 # Trust a local MCP server so it does not taint sessions (e.g. local memory MCP)
 agent-taint trusted-mcp add plur
 agent-taint trusted-mcp list
+
+# Allow specific destination hosts for ssh/scp/rsync/curl/wget even when tainted
+# (localhost, 127.0.0.1, ::1 are allowed by default; credential reads stay blocked)
+agent-taint allow-host add my-dev-box
+agent-taint allow-host list
 
 # Mark a third-party repo as untrusted (sessions inside it start tainted)
 agent-taint untrusted-repo add /path/to/cloned-repo

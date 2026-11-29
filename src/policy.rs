@@ -18,6 +18,7 @@ pub enum Verdict {
 pub struct Decision {
     pub verdict: Verdict,
     pub reason: Option<String>,
+    pub target_host: Option<String>,
 }
 
 impl Decision {
@@ -25,6 +26,7 @@ impl Decision {
         Self {
             verdict: Verdict::Allow,
             reason: None,
+            target_host: None,
         }
     }
 
@@ -32,6 +34,7 @@ impl Decision {
         Self {
             verdict: Verdict::Ask,
             reason: Some(reason.into()),
+            target_host: None,
         }
     }
 
@@ -39,12 +42,24 @@ impl Decision {
         Self {
             verdict: Verdict::Deny,
             reason: Some(reason.into()),
+            target_host: None,
+        }
+    }
+
+    pub fn deny_host(reason: impl Into<String>, host: Option<String>) -> Self {
+        Self {
+            verdict: Verdict::Deny,
+            reason: Some(reason.into()),
+            target_host: host,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
+    /// Audit/learn mode: log would-be blocks to audit.jsonl without blocking execution
+    #[serde(default)]
+    pub audit_only: bool,
     /// Mark session tainted whenever any MCP tool (`mcp__*` or `mcp_*`) runs
     #[serde(default = "default_true")]
     pub taint_all_mcp: bool,
@@ -60,6 +75,9 @@ pub struct Policy {
     /// Trusted local MCP server names/prefixes that will NOT taint a session (e.g. "plur", "mcp__plur__")
     #[serde(default)]
     pub trusted_mcp_prefixes: Vec<String>,
+    /// Destination hosts/IPs allowed for ssh/scp/rsync/curl/wget even in a tainted session
+    #[serde(default = "default_allowed_hosts")]
+    pub allowed_hosts: Vec<String>,
     /// Additional tool name substrings that taint a session
     #[serde(default)]
     pub extra_taint_tools: Vec<String>,
@@ -75,14 +93,24 @@ fn default_true() -> bool {
     true
 }
 
+fn default_allowed_hosts() -> Vec<String> {
+    vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ]
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            audit_only: false,
             taint_all_mcp: true,
             strict_shell: false,
             ask_on_git_push: true,
             untrusted_repos: Vec::new(),
             trusted_mcp_prefixes: Vec::new(),
+            allowed_hosts: default_allowed_hosts(),
             extra_taint_tools: Vec::new(),
             extra_credential_paths: Vec::new(),
             extra_untrusted_paths: Vec::new(),
@@ -474,10 +502,129 @@ fn shell_is_git_or_gh_publish(cmd: &str) -> Option<&'static str> {
     None
 }
 
-fn shell_has_network_egress(cmd: &str) -> Option<&'static str> {
+fn extract_url_host(tok: &str) -> Option<String> {
+    let rest = tok
+        .strip_prefix("https://")
+        .or_else(|| tok.strip_prefix("http://"))
+        .or_else(|| tok.strip_prefix("ssh://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(h) = hostport.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+/// Extract destination host(s) from `ssh`/`scp`/`rsync`/`sftp` or URL-based `curl`/`wget` commands.
+fn extract_egress_hosts(cmd: &str, tool: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let raw_tokens: Vec<&str> = cmd
+        .split_whitespace()
+        .map(|s| s.trim_matches(|c| c == '"' || c == '\'' || c == ';'))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // URL hosts (curl, wget, http, xh, ssh://...)
+    for tok in &raw_tokens {
+        if let Some(h) = extract_url_host(tok)
+            && !hosts.contains(&h)
+        {
+            hosts.push(h);
+        }
+    }
+
+    if matches!(tool, "ssh" | "sftp") {
+        let mut idx = 0;
+        while idx < raw_tokens.len() {
+            let base = Path::new(raw_tokens[idx])
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(raw_tokens[idx]);
+            if base == tool {
+                idx += 1;
+                break;
+            }
+            idx += 1;
+        }
+        // Skip flags (options with an argument like -i, -p, -o, -l, -F, -J, -L, -R, -D, -W, -c, -b)
+        while idx < raw_tokens.len() {
+            let t = raw_tokens[idx];
+            if t == "--" {
+                idx += 1;
+                if let Some(next) = raw_tokens.get(idx) {
+                    let host = next.rsplit('@').next().unwrap_or(next).to_ascii_lowercase();
+                    if !host.is_empty() && !hosts.contains(&host) {
+                        hosts.push(host);
+                    }
+                }
+                break;
+            }
+            if t.starts_with('-') {
+                if matches!(
+                    t,
+                    "-i" | "-p"
+                        | "-o"
+                        | "-l"
+                        | "-F"
+                        | "-J"
+                        | "-L"
+                        | "-R"
+                        | "-D"
+                        | "-W"
+                        | "-c"
+                        | "-b"
+                        | "-S"
+                ) {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+            let host = t.rsplit('@').next().unwrap_or(t).to_ascii_lowercase();
+            if !host.is_empty() && !hosts.contains(&host) {
+                hosts.push(host);
+            }
+            break;
+        }
+    } else if matches!(tool, "scp" | "rsync") {
+        for tok in &raw_tokens {
+            if tok.starts_with('-') || tok.contains("://") {
+                continue;
+            }
+            if let Some((left, _)) = tok.split_once(':') {
+                let host = left.rsplit('@').next().unwrap_or(left).to_ascii_lowercase();
+                if !host.is_empty() && !host.contains('/') && !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+
+    hosts
+}
+
+fn host_is_allowed(host: &str, policy: &Policy) -> bool {
+    let h = host.to_ascii_lowercase();
+    policy
+        .allowed_hosts
+        .iter()
+        .any(|allowed| allowed.trim().eq_ignore_ascii_case(&h))
+}
+
+fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Option<String>)> {
     let lower = cmd.to_ascii_lowercase();
     if lower.contains("/dev/tcp/") || lower.contains("/dev/udp/") {
-        return Some("shell command uses /dev/tcp or /dev/udp socket");
+        return Some((
+            "shell command uses /dev/tcp or /dev/udp socket".to_string(),
+            None,
+        ));
     }
     let tokens = tokenize_shell(cmd);
     for tok in &tokens {
@@ -487,16 +634,9 @@ fn shell_has_network_egress(cmd: &str) -> Option<&'static str> {
             .unwrap_or(tok);
         if matches!(
             base,
-            "curl"
-                | "wget"
-                | "nc"
-                | "netcat"
+            "nc" | "netcat"
                 | "ncat"
                 | "socat"
-                | "ssh"
-                | "scp"
-                | "sftp"
-                | "rsync"
                 | "ftp"
                 | "telnet"
                 | "dig"
@@ -504,17 +644,40 @@ fn shell_has_network_egress(cmd: &str) -> Option<&'static str> {
                 | "host"
                 | "sendmail"
                 | "mail"
-                | "xh"
-                | "http"
         ) {
-            return Some("network egress command blocked in tainted session");
+            return Some((
+                format!("network egress command `{base}` blocked in tainted session"),
+                None,
+            ));
+        }
+        if matches!(
+            base,
+            "curl" | "wget" | "ssh" | "scp" | "sftp" | "rsync" | "xh" | "http"
+        ) {
+            let targets = extract_egress_hosts(cmd, base);
+            if !targets.is_empty() && targets.iter().all(|h| host_is_allowed(h, policy)) {
+                continue;
+            }
+            let blocked_host = targets
+                .into_iter()
+                .find(|h| !host_is_allowed(h, policy));
+            let msg = match &blocked_host {
+                Some(h) => format!(
+                    "network egress (`{base}`) to untrusted host `{h}` blocked in tainted session (if trusted, run `agent-taint allow-host add {h}`)"
+                ),
+                None => format!("network egress command `{base}` blocked in tainted session"),
+            };
+            return Some((msg, blocked_host));
         }
     }
     if lower.contains("gh api")
         || lower.contains("cargo publish")
         || lower.contains("npm publish")
     {
-        return Some("outbound publish/API command blocked in tainted session");
+        return Some((
+            "outbound publish/API command blocked in tainted session".to_string(),
+            None,
+        ));
     }
     let inline_interp = lower.contains("python")
         || lower.contains("node ")
@@ -529,7 +692,10 @@ fn shell_has_network_egress(cmd: &str) -> Option<&'static str> {
             || lower.contains("https://")
             || lower.contains("http://"))
     {
-        return Some("inline script with network egress blocked in tainted session");
+        return Some((
+            "inline script with network egress blocked in tainted session".to_string(),
+            None,
+        ));
     }
     None
 }
@@ -626,12 +792,15 @@ pub fn evaluate_pre_tool(
         if state.secrets_accessed
             && is_shell_tool(&name_lower)
             && let Some(cmd) = extract_command(&inv.args)
-            && let Some(why) = shell_has_network_egress(cmd)
+            && let Some((why, host)) = shell_has_network_egress(cmd, policy)
         {
-            return Decision::deny(format!(
-                "agent-taint: session already accessed credentials; {why} (clear with `agent-taint clear {}`)",
-                state.session_id
-            ));
+            return Decision::deny_host(
+                format!(
+                    "agent-taint: session already accessed credentials; {why} (clear with `agent-taint clear {}`)",
+                    state.session_id
+                ),
+                host,
+            );
         }
         return Decision::allow();
     }
@@ -720,8 +889,8 @@ pub fn evaluate_pre_tool(
             if let Some(why) = shell_has_obfuscated_exec(cmd) {
                 return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
             }
-            if let Some(why) = shell_has_network_egress(cmd) {
-                return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
+            if let Some((why, host)) = shell_has_network_egress(cmd, policy) {
+                return Decision::deny_host(format!("agent-taint: BLOCKED ({why}){suffix}"), host);
             }
             if let Some(why) = shell_modifies_persistence(cmd) {
                 return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
@@ -934,5 +1103,59 @@ mod tests {
         // Once trusted, plur does not taint
         policy.trusted_mcp_prefixes.push("plur".into());
         assert!(classify_taint_source(&plur, &policy).is_none());
+    }
+
+    #[test]
+    fn allowed_hosts_permits_trusted_ssh_and_blocks_unknown_host() {
+        let mut policy = Policy::default();
+        policy.allowed_hosts.push("devbox.internal".into());
+        let tainted = SessionState {
+            session_id: "s5".into(),
+            tainted: true,
+            taint_events: vec![crate::state::TaintEvent {
+                timestamp_unix: 1,
+                tool: "WebFetch".into(),
+                reason: "web/browser tool `WebFetch`".into(),
+            }],
+            ..Default::default()
+        };
+
+        // Allowed SSH host passes
+        let ssh_ok = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "ssh -i /tmp/k darkobas@devbox.internal uptime"}),
+            cwd: None,
+        };
+        assert_eq!(evaluate_pre_tool(&tainted, &ssh_ok, &policy).verdict, Verdict::Allow);
+
+        // Localhost curl passes by default
+        let curl_local = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "curl http://127.0.0.1:8080/health"}),
+            cwd: None,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&tainted, &curl_local, &policy).verdict,
+            Verdict::Allow
+        );
+
+        // Unknown SSH host is denied with actionable allow-host hint
+        let ssh_bad = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "ssh root@evil.example id"}),
+            cwd: None,
+        };
+        let dec = evaluate_pre_tool(&tainted, &ssh_bad, &policy);
+        assert_eq!(dec.verdict, Verdict::Deny);
+        assert_eq!(dec.target_host.as_deref(), Some("evil.example"));
+        assert!(dec.reason.unwrap().contains("agent-taint allow-host add evil.example"));
+
+        // Credential read is STILL denied even when targeting an allowed host
+        let ssh_cred = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "ssh darkobas@devbox.internal cat ~/.aws/credentials"}),
+            cwd: None,
+        };
+        assert_eq!(evaluate_pre_tool(&tainted, &ssh_cred, &policy).verdict, Verdict::Deny);
     }
 }

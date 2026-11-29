@@ -1,3 +1,5 @@
+mod audit;
+mod discover;
 mod hooks;
 mod install;
 mod policy;
@@ -8,8 +10,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::audit::print_review;
+use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
 use crate::install::{Harness, install_harness};
 use crate::policy::{Policy, default_policy_path, load_policy};
@@ -50,6 +54,9 @@ enum Cmd {
         /// Override strict_shell=true (require confirmation/block on ALL shell commands when tainted)
         #[arg(long)]
         strict: bool,
+        /// Override audit_only=true (log would-be blocks to audit.jsonl without blocking)
+        #[arg(long)]
+        audit: bool,
     },
     /// Show taint status for all active sessions or a specific session ID
     Status {
@@ -81,6 +88,31 @@ enum Cmd {
     TrustedMcp {
         #[command(subcommand)]
         action: TrustedMcpAction,
+    },
+    /// Manage destination hosts/IPs allowed for ssh/scp/rsync/curl/wget when tainted
+    AllowHost {
+        #[command(subcommand)]
+        action: AllowHostAction,
+    },
+    /// Discover local MCP servers and ~/.ssh/config hosts for easier onboarding
+    Discover {
+        /// Add discovered local stdio MCP servers to trusted_mcp_prefixes
+        #[arg(long)]
+        apply_local_mcp: bool,
+        /// Add discovered explicit ~/.ssh/config hosts to allowed_hosts
+        #[arg(long)]
+        apply_ssh: bool,
+    },
+    /// Summarize audit.jsonl (tainting MCPs & blocked hosts) to tune your allowlists
+    Review {
+        /// Clear audit.jsonl after printing the summary
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Switch between enforce and audit (learn) mode in policy.json
+    Mode {
+        #[arg(value_enum)]
+        mode: RunMode,
     },
     /// Write a starter policy JSON file with the built-in defaults
     InitPolicy {
@@ -125,6 +157,24 @@ enum TrustedMcpAction {
     List,
 }
 
+#[derive(Subcommand)]
+enum AllowHostAction {
+    /// Allow a destination host or IP for ssh/scp/rsync/curl/wget when tainted
+    Add { host: String },
+    /// Remove an allowed destination host
+    Remove { host: String },
+    /// List configured allowed hosts
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RunMode {
+    /// Block credential reads and untrusted egress when tainted
+    Enforce,
+    /// Log would-be blocks to audit.jsonl without blocking (day-1 learning)
+    Audit,
+}
+
 fn main() -> ExitCode {
     match real_main() {
         Ok(code) => code,
@@ -151,10 +201,14 @@ fn real_main() -> Result<ExitCode> {
             harness,
             phase,
             strict,
+            audit,
         } => {
             let mut pol = load_policy(&policy_path)?;
             if strict {
                 pol.strict_shell = true;
+            }
+            if audit {
+                pol.audit_only = true;
             }
             Ok(run_hook(harness, phase, &state_dir, &pol))
         }
@@ -309,6 +363,75 @@ fn real_main() -> Result<ExitCode> {
                     }
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::AllowHost { action } => {
+            let mut pol = load_policy(&policy_path)?;
+            match action {
+                AllowHostAction::Add { host } => {
+                    let clean = host.trim().to_ascii_lowercase();
+                    if clean.is_empty() {
+                        anyhow::bail!("host must not be empty");
+                    }
+                    if !pol.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&clean)) {
+                        pol.allowed_hosts.push(clean.clone());
+                        if let Some(parent) = policy_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!("Allowed host `{clean}` in {}", policy_path.display());
+                    } else {
+                        println!("Host `{clean}` is already allowed");
+                    }
+                }
+                AllowHostAction::Remove { host } => {
+                    let clean = host.trim().to_ascii_lowercase();
+                    let before = pol.allowed_hosts.len();
+                    pol.allowed_hosts.retain(|h| !h.eq_ignore_ascii_case(&clean));
+                    if pol.allowed_hosts.len() != before {
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!("Removed host `{clean}` from {}", policy_path.display());
+                    } else {
+                        println!("Host `{clean}` was not in {}", policy_path.display());
+                    }
+                }
+                AllowHostAction::List => {
+                    if pol.allowed_hosts.is_empty() {
+                        println!("No allowed hosts configured");
+                    } else {
+                        for h in &pol.allowed_hosts {
+                            println!("{h}");
+                        }
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Discover {
+            apply_local_mcp,
+            apply_ssh,
+        } => {
+            let mut pol = load_policy(&policy_path)?;
+            run_discover(&policy_path, &mut pol, apply_local_mcp, apply_ssh)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Review { clear } => {
+            print_review(&state_dir, clear)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Mode { mode } => {
+            let mut pol = load_policy(&policy_path)?;
+            pol.audit_only = mode == RunMode::Audit;
+            if let Some(parent) = policy_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+            let label = if pol.audit_only {
+                "audit (logging only — no blocks)"
+            } else {
+                "enforce (blocking active)"
+            };
+            println!("Switched agent-taint to {label} in {}", policy_path.display());
             Ok(ExitCode::SUCCESS)
         }
         Cmd::InitPolicy { out } => {

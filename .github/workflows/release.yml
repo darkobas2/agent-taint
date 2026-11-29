@@ -7,25 +7,59 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-24.04
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive_target: x86_64-linux
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive_target: aarch64-macos
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive_target: x86_64-macos
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         run: |
-          name=agent-taint-${GITHUB_REF_NAME}-x86_64-linux
+          name=agent-taint-${GITHUB_REF_NAME}-${{ matrix.archive_target }}
           mkdir -p "$name"
-          cp target/release/agent-taint README.md "$name/"
+          cp "target/${{ matrix.target }}/release/agent-taint" README.md "$name/"
           cp -r plugins "$name/"
           tar czf "$name.tar.gz" "$name"
-          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.archive_target }}
+          path: |
+            agent-taint-*.tar.gz
+            agent-taint-*.tar.gz.sha256
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" agent-taint-*.tar.gz* --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/agent-taint-*.tar.gz* --generate-notes
 
   # crates.io Trusted Publishing: GitHub's OIDC identity is exchanged for a short-lived token.
   # One-time setup on crates.io: agent-taint -> Settings -> Trusted Publishing -> add

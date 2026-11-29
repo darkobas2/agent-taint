@@ -38,6 +38,13 @@ agent-taint install agy --strict
 
 Standalone plugin bundles are also shipped in `plugins/claude-code/`, `plugins/antigravity/`, and `plugins/opencode/`.
 
+For Claude Code's built-in plugin marketplace (requires the `agent-taint` binary on `PATH`):
+
+```text
+/plugin marketplace add darkobas2/agent-taint
+/plugin install agent-taint@agent-taint
+```
+
 ## Smooth onboarding (discover & audit mode)
 
 ```sh

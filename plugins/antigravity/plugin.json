@@ -1,0 +1,4 @@
+{
+  "name": "agent-taint",
+  "description": "Session taint-tracking guard that blocks credential reads and network egress after untrusted content enters context"
+}

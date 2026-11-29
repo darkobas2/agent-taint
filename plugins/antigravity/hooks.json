@@ -1,0 +1,28 @@
+{
+  "agent-taint": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-taint hook agy pre",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-taint hook agy post",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -45,7 +45,15 @@ For Claude Code's built-in plugin marketplace (requires the `agent-taint` binary
 /plugin install agent-taint@agent-taint
 ```
 
-## Smooth onboarding (discover & audit mode)
+## Smooth onboarding (guided setup & in-harness checklists)
+
+`agent-taint install <harness>` installs both hooks and the `/taint-setup` + `/taint-review` commands, then runs a short guided setup wizard (pass `--no-setup` to skip).
+
+Inside Claude Code or Antigravity, you can manage everything via interactive checklists without typing shell commands:
+- `/taint-setup` — discover local MCPs & SSH hosts, pick mode (`enforce`/`audit`), and optionally add read-only `gh api` prefixes.
+- `/taint-review` — review recent taint events & blocked hosts/MCPs/`gh api` prefixes and check off what to allowlist.
+
+Or from the CLI:
 
 ```sh
 # 1. Discover your local stdio MCP servers and ~/.ssh/config hosts (read-only)
@@ -56,7 +64,7 @@ agent-taint discover --apply-local-mcp --apply-ssh
 
 # 2. Or start in audit (learn) mode for a day without blocking anything
 agent-taint mode audit
-agent-taint review          # shows which MCPs/hosts your workflow hit + exact allowlist commands
+agent-taint review          # shows which MCPs/hosts/gh-api prefixes your workflow hit
 agent-taint mode enforce    # switch back to blocking
 ```
 
@@ -81,9 +89,19 @@ agent-taint trusted-mcp list
 agent-taint allow-host add my-dev-box
 agent-taint allow-host list
 
+# Allow read-only `gh api` GETs for specific endpoint prefixes when tainted
+# (mutating `gh api` calls and `gh auth token`/`secret`/`repo delete` stay hard-denied)
+agent-taint allow-gh-api add repos/myorg/
+agent-taint allow-gh-api list
+
 # Mark a third-party repo as untrusted (sessions inside it start tainted)
 agent-taint untrusted-repo add /path/to/cloned-repo
 agent-taint untrusted-repo list
+
+# Or define a per-project capability profile (stored in ~/.config/agent-taint/policy.json, never in the repo)
+agent-taint repo-profile set ~/work/infra --allow-gh-api repos/myorg/ --allow-host 10.0.0.10
+agent-taint repo-profile set /tmp/stranger-repo --untrusted --deny-network --strict-shell true
+agent-taint repo-profile list
 
 # Explicitly lift taint after manual review
 agent-taint clear <session-id>

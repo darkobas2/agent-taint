@@ -228,7 +228,27 @@ pub fn run_hook(
                     println!("{out}");
                     ExitCode::SUCCESS
                 }
-                HookHarness::Claude | HookHarness::Opencode => match decision.verdict {
+                HookHarness::Claude => match decision.verdict {
+                    Verdict::Allow => ExitCode::SUCCESS,
+                    Verdict::Ask => {
+                        let out = json!({
+                            "hookSpecificOutput": {
+                                "hookEventName": "PreToolUse",
+                                "permissionDecision": "ask",
+                                "permissionDecisionReason": decision.reason.unwrap_or_default()
+                            }
+                        });
+                        println!("{out}");
+                        ExitCode::SUCCESS
+                    }
+                    Verdict::Deny => {
+                        if let Some(reason) = decision.reason {
+                            eprintln!("{reason}");
+                        }
+                        ExitCode::from(2)
+                    }
+                },
+                HookHarness::Opencode => match decision.verdict {
                     Verdict::Allow => ExitCode::SUCCESS,
                     Verdict::Ask | Verdict::Deny => {
                         if let Some(reason) = decision.reason {

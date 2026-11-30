@@ -1,9 +1,19 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde_json::{Value, json};
+
+use crate::discover::discover_local;
+use crate::policy::load_policy;
+
+const CLAUDE_CMD_REVIEW: &str = include_str!("../plugins/claude-code/commands/taint-review.md");
+const CLAUDE_CMD_SETUP: &str = include_str!("../plugins/claude-code/commands/taint-setup.md");
+const AGY_SKILL_REVIEW: &str =
+    include_str!("../plugins/antigravity/skills/taint-review/SKILL.md");
+const AGY_SKILL_SETUP: &str = include_str!("../plugins/antigravity/skills/taint-setup/SKILL.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Harness {
@@ -46,7 +56,12 @@ fn ensure_claude_event(
     Ok(true)
 }
 
-pub fn install_harness(harness: Harness, strict: bool) -> Result<()> {
+pub fn install_harness(
+    harness: Harness,
+    strict: bool,
+    policy_path: &Path,
+    no_setup: bool,
+) -> Result<()> {
     let home = home_dir()?;
     let strict_flag = if strict { " --strict" } else { "" };
 
@@ -89,6 +104,15 @@ pub fn install_harness(harness: Harness, strict: bool) -> Result<()> {
                     settings_path.display()
                 );
             }
+
+            let cmds_dir = home.join(".claude").join("commands");
+            fs::create_dir_all(&cmds_dir)?;
+            fs::write(cmds_dir.join("taint-review.md"), CLAUDE_CMD_REVIEW)?;
+            fs::write(cmds_dir.join("taint-setup.md"), CLAUDE_CMD_SETUP)?;
+            println!(
+                "Installed /taint-review and /taint-setup slash commands in {}",
+                cmds_dir.display()
+            );
         }
         Harness::Agy => {
             let dir = home
@@ -142,8 +166,14 @@ pub fn install_harness(harness: Harness, strict: bool) -> Result<()> {
                 dir.join("hooks.json"),
                 serde_json::to_vec_pretty(&hooks_json)?,
             )?;
+            let review_skill_dir = dir.join("skills").join("taint-review");
+            let setup_skill_dir = dir.join("skills").join("taint-setup");
+            fs::create_dir_all(&review_skill_dir)?;
+            fs::create_dir_all(&setup_skill_dir)?;
+            fs::write(review_skill_dir.join("SKILL.md"), AGY_SKILL_REVIEW)?;
+            fs::write(setup_skill_dir.join("SKILL.md"), AGY_SKILL_SETUP)?;
             println!(
-                "Installed Antigravity native plugin (PreToolUse + PostToolUse) in {}",
+                "Installed Antigravity native plugin (hooks + taint-review/taint-setup skills) in {}",
                 dir.display()
             );
         }
@@ -186,5 +216,127 @@ export const AgentTaintPlugin = async ({{ directory }}: {{ directory: string }})
         }
     }
 
+    if !no_setup && io::stdin().is_terminal() {
+        run_interactive_setup(policy_path)?;
+    } else if !no_setup {
+        println!(
+            "\nTip: run `/taint-setup` inside your harness (or `agent-taint discover`) to configure allowlists."
+        );
+    }
+
+    Ok(())
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut buf = String::new();
+    io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim().to_string())
+}
+
+fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+    let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
+    let ans = prompt_line(&format!("{prompt} {hint}: "))?;
+    if ans.is_empty() {
+        return Ok(default_yes);
+    }
+    Ok(matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+fn run_interactive_setup(policy_path: &Path) -> Result<()> {
+    println!("\n--- agent-taint guided setup ---");
+    let report = discover_local()?;
+    let mut pol = load_policy(policy_path)?;
+    let mut changed = !policy_path.exists();
+
+    let new_mcps: Vec<&String> = report
+        .local_mcps
+        .iter()
+        .filter(|m| {
+            !pol.trusted_mcp_prefixes
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(m))
+        })
+        .collect();
+    if !new_mcps.is_empty() {
+        println!(
+            "Local stdio MCP servers found: {}",
+            new_mcps
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if prompt_yes_no("Trust these local stdio MCP servers so they don't taint sessions?", false)?
+        {
+            for m in new_mcps {
+                pol.trusted_mcp_prefixes.push(m.clone());
+            }
+            changed = true;
+        }
+    }
+
+    let new_hosts: Vec<&String> = report
+        .ssh_hosts
+        .iter()
+        .filter(|h| !pol.allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(h)))
+        .collect();
+    if !new_hosts.is_empty() {
+        println!(
+            "SSH hosts found in ~/.ssh/config ({}): {}",
+            new_hosts.len(),
+            new_hosts
+                .iter()
+                .take(8)
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if prompt_yes_no("Allow these SSH hosts even in tainted sessions?", false)? {
+            for h in new_hosts {
+                pol.allowed_hosts.push(h.clone());
+            }
+            changed = true;
+        }
+    }
+
+    let gh_input = prompt_line(
+        "Optional read-only `gh api` prefixes to allow (comma-separated, e.g. repos/myorg/,orgs/myorg/, or Enter to skip): ",
+    )?;
+    if !gh_input.is_empty() {
+        for raw in gh_input.split(',') {
+            let clean = raw.trim().trim_start_matches('/').to_ascii_lowercase();
+            if !clean.is_empty()
+                && !pol
+                    .allowed_gh_api_prefixes
+                    .iter()
+                    .any(|p| p.trim_start_matches('/').eq_ignore_ascii_case(&clean))
+            {
+                pol.allowed_gh_api_prefixes.push(clean);
+                changed = true;
+            }
+        }
+    }
+
+    let audit_mode = prompt_yes_no(
+        "Start in audit (learn) mode first (logs without blocking until you run /taint-review)?",
+        false,
+    )?;
+    if pol.audit_only != audit_mode {
+        pol.audit_only = audit_mode;
+        changed = true;
+    }
+
+    if changed {
+        if let Some(parent) = policy_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(policy_path, serde_json::to_vec_pretty(&pol)?)?;
+        println!("Saved policy to {}", policy_path.display());
+    }
+    println!(
+        "Setup complete. Inside your harness, use `/taint-review` to approve new hosts/MCPs via checklist or `/taint-setup` to reconfigure."
+    );
     Ok(())
 }

@@ -3,11 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::policy::Policy;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct DiscoveryReport {
     pub local_mcps: BTreeSet<String>,
     pub remote_mcps: BTreeSet<String>,
@@ -122,8 +123,25 @@ pub fn run_discover(
     policy: &mut Policy,
     apply_local_mcp: bool,
     apply_ssh: bool,
+    json_out: bool,
 ) -> Result<()> {
     let report = discover_local()?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "local_mcps": report.local_mcps,
+                "remote_mcps": report.remote_mcps,
+                "ssh_hosts": report.ssh_hosts,
+                "trusted_mcp_prefixes": policy.trusted_mcp_prefixes,
+                "allowed_hosts": policy.allowed_hosts,
+                "allowed_gh_api_prefixes": policy.allowed_gh_api_prefixes,
+                "audit_only": policy.audit_only,
+            }))?
+        );
+        return Ok(());
+    }
 
     println!("Discovered local stdio MCP servers ({}):", report.local_mcps.len());
     for srv in &report.local_mcps {

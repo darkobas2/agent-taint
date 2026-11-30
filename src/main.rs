@@ -84,6 +84,11 @@ enum Cmd {
         #[command(subcommand)]
         action: UntrustedRepoAction,
     },
+    /// Manage per-repository capability profiles (scoped hosts, gh api prefixes, lockdown)
+    RepoProfile {
+        #[command(subcommand)]
+        action: RepoProfileAction,
+    },
     /// Manage trusted local MCP server prefixes that do not taint sessions (e.g. `plur`)
     TrustedMcp {
         #[command(subcommand)]
@@ -94,6 +99,11 @@ enum Cmd {
         #[command(subcommand)]
         action: AllowHostAction,
     },
+    /// Manage read-only `gh api` endpoint prefixes allowed when tainted (e.g. `repos/ethersphere/`)
+    AllowGhApi {
+        #[command(subcommand)]
+        action: AllowGhApiAction,
+    },
     /// Discover local MCP servers and ~/.ssh/config hosts for easier onboarding
     Discover {
         /// Add discovered local stdio MCP servers to trusted_mcp_prefixes
@@ -102,12 +112,18 @@ enum Cmd {
         /// Add discovered explicit ~/.ssh/config hosts to allowed_hosts
         #[arg(long)]
         apply_ssh: bool,
+        /// Output discovered items and current policy as JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Summarize audit.jsonl (tainting MCPs & blocked hosts) to tune your allowlists
+    /// Summarize audit.jsonl (tainting MCPs, hosts, gh api prefixes & blocks) to tune your allowlists
     Review {
         /// Clear audit.jsonl after printing the summary
         #[arg(long)]
         clear: bool,
+        /// Output structured JSON (used by in-harness /taint-review checklist)
+        #[arg(long)]
+        json: bool,
     },
     /// Switch between enforce and audit (learn) mode in policy.json
     Mode {
@@ -120,7 +136,7 @@ enum Cmd {
         #[arg(long, short = 'o')]
         out: Option<PathBuf>,
     },
-    /// Install user-level PreToolUse + PostToolUse hooks for Claude Code, Antigravity, or OpenCode
+    /// Install user-level PreToolUse + PostToolUse hooks and /taint-review, /taint-setup commands
     Install {
         /// Target AI coding harness
         #[arg(value_enum)]
@@ -128,6 +144,9 @@ enum Cmd {
         /// Enable --strict mode in the installed hooks
         #[arg(long)]
         strict: bool,
+        /// Skip the interactive guided setup wizard after installing
+        #[arg(long)]
+        no_setup: bool,
     },
 }
 
@@ -148,6 +167,40 @@ enum UntrustedRepoAction {
 }
 
 #[derive(Subcommand)]
+enum RepoProfileAction {
+    /// Create or update a per-repo capability profile in ~/.config/agent-taint/policy.json
+    Set {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Start sessions inside this repo as tainted automatically
+        #[arg(long)]
+        untrusted: bool,
+        /// Override strict_shell inside this repo (true/false)
+        #[arg(long)]
+        strict_shell: Option<bool>,
+        /// Deny all network egress when tainted (ignores global allowlists)
+        #[arg(long)]
+        deny_network: bool,
+        /// Allow destination host(s) only inside this repo (repeatable)
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+        /// Allow read-only `gh api` prefix(es) only inside this repo (repeatable)
+        #[arg(long = "allow-gh-api")]
+        allow_gh_api: Vec<String>,
+        /// Trust MCP server prefix(es) only inside this repo (repeatable)
+        #[arg(long = "trust-mcp")]
+        trust_mcp: Vec<String>,
+    },
+    /// Remove a per-repo capability profile
+    Remove {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// List configured per-repo capability profiles
+    List,
+}
+
+#[derive(Subcommand)]
 enum TrustedMcpAction {
     /// Trust an MCP server name or tool prefix (e.g. `plur` or `mcp__plur__`)
     Add { prefix: String },
@@ -164,6 +217,16 @@ enum AllowHostAction {
     /// Remove an allowed destination host
     Remove { host: String },
     /// List configured allowed hosts
+    List,
+}
+
+#[derive(Subcommand)]
+enum AllowGhApiAction {
+    /// Allow read-only `gh api` GETs matching an endpoint prefix (e.g. `repos/ethersphere/`)
+    Add { prefix: String },
+    /// Remove an allowed `gh api` prefix
+    Remove { prefix: String },
+    /// List configured allowed `gh api` prefixes
     List,
 }
 
@@ -316,6 +379,92 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::RepoProfile { action } => {
+            let mut pol = load_policy(&policy_path)?;
+            match action {
+                RepoProfileAction::Set {
+                    path,
+                    untrusted,
+                    strict_shell,
+                    deny_network,
+                    allow_hosts,
+                    allow_gh_api,
+                    trust_mcp,
+                } => {
+                    let abs = fs::canonicalize(&path).unwrap_or(path);
+                    let key = abs.to_string_lossy().to_string();
+                    let entry = pol.repo_profiles.entry(key.clone()).or_default();
+                    if untrusted {
+                        entry.untrusted = true;
+                    }
+                    if let Some(s) = strict_shell {
+                        entry.strict_shell = Some(s);
+                    }
+                    if deny_network {
+                        entry.deny_network = true;
+                    }
+                    for h in allow_hosts {
+                        let clean = h.trim().to_ascii_lowercase();
+                        if !clean.is_empty()
+                            && !entry.allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(&clean))
+                        {
+                            entry.allowed_hosts.push(clean);
+                        }
+                    }
+                    for p in allow_gh_api {
+                        let clean = p.trim().trim_start_matches('/').to_ascii_lowercase();
+                        if !clean.is_empty()
+                            && !entry
+                                .allowed_gh_api_prefixes
+                                .iter()
+                                .any(|x| x.trim_start_matches('/').eq_ignore_ascii_case(&clean))
+                        {
+                            entry.allowed_gh_api_prefixes.push(clean);
+                        }
+                    }
+                    for m in trust_mcp {
+                        let clean = m.trim().to_ascii_lowercase();
+                        if !clean.is_empty()
+                            && !entry
+                                .trusted_mcp_prefixes
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&clean))
+                        {
+                            entry.trusted_mcp_prefixes.push(clean);
+                        }
+                    }
+                    if let Some(parent) = policy_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    println!(
+                        "Updated repo profile `{key}` in {}",
+                        policy_path.display()
+                    );
+                }
+                RepoProfileAction::Remove { path } => {
+                    let abs = fs::canonicalize(&path).unwrap_or(path);
+                    let key = abs.to_string_lossy().to_string();
+                    if pol.repo_profiles.remove(&key).is_some() {
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!(
+                            "Removed repo profile `{key}` from {}",
+                            policy_path.display()
+                        );
+                    } else {
+                        println!("No repo profile for `{key}` in {}", policy_path.display());
+                    }
+                }
+                RepoProfileAction::List => {
+                    if pol.repo_profiles.is_empty() {
+                        println!("No per-repo capability profiles configured");
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&pol.repo_profiles)?);
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::TrustedMcp { action } => {
             let mut pol = load_policy(&policy_path)?;
             match action {
@@ -407,16 +556,73 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::AllowGhApi { action } => {
+            let mut pol = load_policy(&policy_path)?;
+            match action {
+                AllowGhApiAction::Add { prefix } => {
+                    let clean = prefix.trim().trim_start_matches('/').to_ascii_lowercase();
+                    if clean.is_empty() {
+                        anyhow::bail!("gh api prefix must not be empty");
+                    }
+                    if !pol
+                        .allowed_gh_api_prefixes
+                        .iter()
+                        .any(|p| p.trim_start_matches('/').eq_ignore_ascii_case(&clean))
+                    {
+                        pol.allowed_gh_api_prefixes.push(clean.clone());
+                        if let Some(parent) = policy_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!(
+                            "Allowed read-only `gh api` prefix `{clean}` in {}",
+                            policy_path.display()
+                        );
+                    } else {
+                        println!("`gh api` prefix `{clean}` is already allowed");
+                    }
+                }
+                AllowGhApiAction::Remove { prefix } => {
+                    let clean = prefix.trim().trim_start_matches('/').to_ascii_lowercase();
+                    let before = pol.allowed_gh_api_prefixes.len();
+                    pol.allowed_gh_api_prefixes
+                        .retain(|p| !p.trim_start_matches('/').eq_ignore_ascii_case(&clean));
+                    if pol.allowed_gh_api_prefixes.len() != before {
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!(
+                            "Removed `gh api` prefix `{clean}` from {}",
+                            policy_path.display()
+                        );
+                    } else {
+                        println!(
+                            "`gh api` prefix `{clean}` was not in {}",
+                            policy_path.display()
+                        );
+                    }
+                }
+                AllowGhApiAction::List => {
+                    if pol.allowed_gh_api_prefixes.is_empty() {
+                        println!("No allowed `gh api` prefixes configured");
+                    } else {
+                        for p in &pol.allowed_gh_api_prefixes {
+                            println!("{p}");
+                        }
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Discover {
             apply_local_mcp,
             apply_ssh,
+            json,
         } => {
             let mut pol = load_policy(&policy_path)?;
-            run_discover(&policy_path, &mut pol, apply_local_mcp, apply_ssh)?;
+            run_discover(&policy_path, &mut pol, apply_local_mcp, apply_ssh, json)?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Review { clear } => {
-            print_review(&state_dir, clear)?;
+        Cmd::Review { clear, json } => {
+            print_review(&state_dir, clear, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Mode { mode } => {
@@ -443,8 +649,12 @@ fn real_main() -> Result<ExitCode> {
             println!("Wrote default policy to {}", path.display());
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Install { harness, strict } => {
-            install_harness(harness, strict)?;
+        Cmd::Install {
+            harness,
+            strict,
+            no_setup,
+        } => {
+            install_harness(harness, strict, &policy_path, no_setup)?;
             Ok(ExitCode::SUCCESS)
         }
     }

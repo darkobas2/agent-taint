@@ -103,6 +103,14 @@ agent-taint repo-profile set ~/work/infra --allow-gh-api repos/myorg/ --allow-ho
 agent-taint repo-profile set /tmp/stranger-repo --untrusted --deny-network --strict-shell true
 agent-taint repo-profile list
 
+# Strict allowlist mode (`strict_shell: true`): only read-only `allow_commands` pass without confirmation
+agent-taint allow-cmd add "kubectl get"
+agent-taint allow-cmd list
+
+# Kernel-level OS sandbox via bubblewrap (`bwrap`): unshares network, hides ~/.ssh ~/.aws ~/.kube ~/.vault-token, scrubs secret env vars
+agent-taint sandbox -- cargo test
+agent-taint sandbox --print -- bash -c 'cat ~/.ssh/id_rsa'
+
 # Explicitly lift taint after manual review
 agent-taint clear <session-id>
 agent-taint clear --all

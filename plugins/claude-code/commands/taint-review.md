@@ -12,5 +12,5 @@ Run `agent-taint status`, `agent-taint review`, and `agent-taint review --json` 
    - **MCP servers** (`mcp_servers`): ask which ones to trust (`agent-taint trusted-mcp add <srv>`). Note that local memory/tools are usually safe to trust, while external channels (Discord, Slack, GitHub, web) should stay untrusted.
    - **Blocked hosts** (`blocked_hosts`): ask which ones to allow (`agent-taint allow-host add <host>`).
    - **Blocked read-only `gh api` prefixes** (`blocked_gh_api_prefixes`): ask which prefixes to allow for read-only GETs (`agent-taint allow-gh-api add <prefix>`). Note that ORG/repo-admin mutations always remain hard-denied.
-4. For each item the user checked, run the corresponding `agent-taint` command (if this session is tainted, the harness will show a native confirmation prompt for the user to approve).
+4. Apply only the checked items sequentially (e.g. chained with `&&` in a single shell command — if this session is tainted, the harness will show a single native confirmation prompt for the user to approve).
 5. Ask if they want to clear the audit log (`agent-taint review --clear`), and run it if confirmed.

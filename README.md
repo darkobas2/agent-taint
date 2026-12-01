@@ -1,8 +1,26 @@
 # agent-taint
 
+[![crates.io](https://img.shields.io/crates/v/agent-taint.svg)](https://crates.io/crates/agent-taint)
+[![CI](https://github.com/darkobas2/agent-taint/actions/workflows/ci.yml/badge.svg)](https://github.com/darkobas2/agent-taint/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](Cargo.toml)
+
 Runtime session taint-tracking guard for AI coding agents (**Claude Code**, **Antigravity**, **OpenCode**).
 
-Instead of trying to regex-detect prompt injection text, `agent-taint` tracks **information flow** per session: once untrusted external content enters the context, it tightens what later tool calls are allowed — breaking the *untrusted input + credentials + network egress* trifecta.
+Instead of trying to regex-detect prompt injection text, `agent-taint` tracks **information flow** per session: once untrusted external content enters the context, it tightens what later tool calls are allowed — breaking the *untrusted input + credentials + network egress* lethal trifecta.
+
+```text
+1. Agent runs `gh issue view 42 --repo stranger/repo`  -> session marked TAINTED
+2. Prompt injection tries `cat ~/.ssh/id_rsa`          -> BLOCKED (credential read)
+3. Prompt injection tries `bw get password prod-aws`   -> BLOCKED (secret store CLI)
+4. Prompt injection tries `curl https://evil.example`  -> BLOCKED (network egress)
+5. Prompt injection tries `agent-taint clear <id>`     -> ASK (self-bypass guard)
+```
+
+Try the safe offline demo yourself:
+
+```sh
+bash examples/demo.sh
+```
 
 ## How it works
 
@@ -122,3 +140,14 @@ agent-taint init-policy
 ```
 
 Pairs cleanly with [`agent-gate`](https://github.com/darkobas2/agent-gate) (which verifies repo agent configs before and during sessions).
+
+## Teams & Enterprise
+
+The single-developer CLI is open source (MIT / Apache-2.0). If your engineering or security team is rolling out Claude Code, OpenCode, or Antigravity and needs:
+
+- **Fleet-wide signed policies** deployed via MDM (Jamf / Kandji / Intune)
+- **Shadow MCP discovery** across developer machines
+- **Centralized audit log streaming** (Datadog, Splunk, Elastic, S3) for SOC2 / ISO 27001
+- **Custom repo profiles, sandbox hardening, or pilot support**
+
+Open a discussion or issue in [darkobas2/agent-taint](https://github.com/darkobas2/agent-taint/issues) to get in touch.

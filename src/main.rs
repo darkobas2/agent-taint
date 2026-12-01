@@ -3,6 +3,7 @@ mod discover;
 mod hooks;
 mod install;
 mod policy;
+mod sandbox;
 mod state;
 
 use std::fs;
@@ -17,6 +18,7 @@ use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
 use crate::install::{Harness, install_harness};
 use crate::policy::{Policy, default_policy_path, load_policy};
+use crate::sandbox::run_sandbox;
 use crate::state::{
     TaintEvent, clear_all_sessions, clear_session, default_state_dir, list_sessions, load_session,
     now_unix, save_session,
@@ -103,6 +105,24 @@ enum Cmd {
     AllowGhApi {
         #[command(subcommand)]
         action: AllowGhApiAction,
+    },
+    /// Manage safe read-only shell command prefixes allowed without confirmation in `--strict` mode
+    #[command(name = "allow-cmd")]
+    AllowCommand {
+        #[command(subcommand)]
+        action: AllowCmdAction,
+    },
+    /// Run a command inside an OS-level bubblewrap (`bwrap`) sandbox (no network, credentials hidden, secret env scrubbed)
+    Sandbox {
+        /// Allow network access inside the sandbox (default: --unshare-net, no network)
+        #[arg(long)]
+        allow_net: bool,
+        /// Print the generated `bwrap` command without executing it
+        #[arg(long)]
+        print: bool,
+        /// Command and arguments to execute inside the sandbox (pass after `--`)
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
     },
     /// Discover local MCP servers and ~/.ssh/config hosts for easier onboarding
     Discover {
@@ -227,6 +247,16 @@ enum AllowGhApiAction {
     /// Remove an allowed `gh api` prefix
     Remove { prefix: String },
     /// List configured allowed `gh api` prefixes
+    List,
+}
+
+#[derive(Subcommand)]
+enum AllowCmdAction {
+    /// Allow a read-only shell command prefix in `strict_shell` mode (e.g. `"kubectl get"`)
+    Add { prefix: String },
+    /// Remove an allowed command prefix from `allow_commands`
+    Remove { prefix: String },
+    /// List configured `allow_commands` prefixes
     List,
 }
 
@@ -612,6 +642,67 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::AllowCommand { action } => {
+            let mut pol = load_policy(&policy_path)?;
+            match action {
+                AllowCmdAction::Add { prefix } => {
+                    let clean = prefix.trim().to_ascii_lowercase();
+                    if clean.is_empty() {
+                        anyhow::bail!("command prefix must not be empty");
+                    }
+                    if !pol
+                        .allow_commands
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&clean))
+                    {
+                        pol.allow_commands.push(clean.clone());
+                        if let Some(parent) = policy_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!(
+                            "Allowed command prefix `{clean}` in {}",
+                            policy_path.display()
+                        );
+                    } else {
+                        println!("Command prefix `{clean}` is already allowed");
+                    }
+                }
+                AllowCmdAction::Remove { prefix } => {
+                    let clean = prefix.trim().to_ascii_lowercase();
+                    let before = pol.allow_commands.len();
+                    pol.allow_commands
+                        .retain(|c| !c.eq_ignore_ascii_case(&clean));
+                    if pol.allow_commands.len() != before {
+                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        println!(
+                            "Removed command prefix `{clean}` from {}",
+                            policy_path.display()
+                        );
+                    } else {
+                        println!(
+                            "Command prefix `{clean}` was not in {}",
+                            policy_path.display()
+                        );
+                    }
+                }
+                AllowCmdAction::List => {
+                    if pol.allow_commands.is_empty() {
+                        println!("No allowed command prefixes configured");
+                    } else {
+                        for c in &pol.allow_commands {
+                            println!("{c}");
+                        }
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Sandbox {
+            allow_net,
+            print,
+            cmd,
+        } => run_sandbox(allow_net, print, &cmd),
         Cmd::Discover {
             apply_local_mcp,
             apply_ssh,

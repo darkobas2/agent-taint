@@ -82,6 +82,9 @@ pub struct RepoProfile {
     /// Additional command prefixes requiring confirmation (`Ask`) when tainted inside this repo
     #[serde(default)]
     pub ask_commands: Vec<String>,
+    /// Additional safe command prefixes allowed without confirmation in `strict_shell` mode inside this repo
+    #[serde(default)]
+    pub allow_commands: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +122,9 @@ pub struct Policy {
     /// Shell command prefixes requiring confirmation (`Ask`) in a tainted session (e.g. "git push", "gh pr merge", "kubectl apply")
     #[serde(default = "default_ask_commands")]
     pub ask_commands: Vec<String>,
+    /// Safe read-only shell command prefixes allowed without confirmation when `strict_shell` is enabled
+    #[serde(default = "default_allow_commands")]
+    pub allow_commands: Vec<String>,
     /// Additional tool name substrings that taint a session
     #[serde(default)]
     pub extra_taint_tools: Vec<String>,
@@ -169,11 +175,30 @@ fn default_deny_commands() -> Vec<String> {
         "gh workflow enable",
         "cargo publish",
         "npm publish",
+        "pnpm publish",
+        "yarn publish",
+        "twine upload",
+        "poetry publish",
+        "gem push",
+        "helm push",
         "kubectl delete",
+        "kubectl exec",
+        "kubectl cp",
         "helm uninstall",
         "helm delete",
         "terraform destroy",
+        "tofu destroy",
+        "pulumi destroy",
         "docker swarm leave",
+        "docker node rm",
+        "docker secret rm",
+        "docker secret create",
+        "docker push",
+        "aws s3 rm",
+        "aws s3 rb",
+        "aws iam",
+        "gcloud iam",
+        "gcloud projects delete",
     ]
     .into_iter()
     .map(String::from)
@@ -205,11 +230,73 @@ fn default_ask_commands() -> Vec<String> {
         "kubectl edit",
         "kubectl scale",
         "kubectl rollout",
+        "kubectl create",
+        "kubectl replace",
         "helm upgrade",
         "helm install",
         "helm rollback",
         "terraform apply",
+        "tofu apply",
+        "pulumi up",
         "ansible-playbook",
+        "docker stack deploy",
+        "docker stack rm",
+        "docker service update",
+        "docker service rm",
+        "aws s3 cp",
+        "aws s3 sync",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_allow_commands() -> Vec<String> {
+    [
+        "ls",
+        "pwd",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "sort",
+        "uniq",
+        "rg",
+        "grep",
+        "find",
+        "stat",
+        "file",
+        "which",
+        "echo",
+        "printf",
+        "jq",
+        "git status",
+        "git diff",
+        "git log",
+        "git show",
+        "git branch",
+        "git rev-parse",
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "cargo build",
+        "kubectl get",
+        "kubectl describe",
+        "kubectl logs",
+        "helm list",
+        "helm status",
+        "docker ps",
+        "docker logs",
+        "docker secret ls",
+        "gh pr view",
+        "gh pr list",
+        "gh pr diff",
+        "gh issue view",
+        "gh issue list",
+        "gh auth status",
+        "agent-taint status",
+        "agent-taint review",
+        "agent-taint discover",
     ]
     .into_iter()
     .map(String::from)
@@ -230,6 +317,7 @@ impl Default for Policy {
             allowed_gh_api_prefixes: Vec::new(),
             deny_commands: default_deny_commands(),
             ask_commands: default_ask_commands(),
+            allow_commands: default_allow_commands(),
             extra_taint_tools: Vec::new(),
             extra_credential_paths: Vec::new(),
             extra_untrusted_paths: Vec::new(),
@@ -308,6 +396,15 @@ impl Policy {
                 .any(|x| x.eq_ignore_ascii_case(c))
             {
                 eff.ask_commands.push(c.clone());
+            }
+        }
+        for c in &profile.allow_commands {
+            if !eff
+                .allow_commands
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(c))
+            {
+                eff.allow_commands.push(c.clone());
             }
         }
         std::borrow::Cow::Owned(eff)
@@ -504,6 +601,12 @@ const CREDENTIAL_PATH_PATTERNS: &[&str] = &[
     "~/.config/gcloud/",
     "/.git-credentials",
     "~/.git-credentials",
+    "/.vault-token",
+    "~/.vault-token",
+    "/.bws.config",
+    "~/.bws.config",
+    "/.config/bitwarden cli/",
+    "~/.config/bitwarden cli/",
     "/etc/shadow",
     "id_rsa",
     "id_ed25519",
@@ -552,7 +655,11 @@ const UNTRUSTED_PATH_PATTERNS: &[&str] = &[
     ".git/fetch_head",
 ];
 
-fn matches_credential_path(path: &str, policy: &Policy) -> Option<&'static str> {
+fn matches_credential_path_impl(
+    path: &str,
+    policy: &Policy,
+    require_path_for_keywords: bool,
+) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase();
     for pat in CREDENTIAL_PATH_PATTERNS {
         if lower.contains(pat) {
@@ -563,11 +670,12 @@ fn matches_credential_path(path: &str, policy: &Policy) -> Option<&'static str> 
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
+    let looks_like_file = !require_path_for_keywords || lower.contains('/') || lower.contains('.');
     if file_name == ".env"
         || file_name.starts_with(".env.")
         || file_name.ends_with(".key")
-        || file_name.contains("secret")
-        || file_name.contains("credential")
+        || (looks_like_file
+            && (file_name.contains("secret") || file_name.contains("credential")))
     {
         return Some("sensitive credential/env file");
     }
@@ -577,6 +685,10 @@ fn matches_credential_path(path: &str, policy: &Policy) -> Option<&'static str> 
         }
     }
     None
+}
+
+fn matches_credential_path(path: &str, policy: &Policy) -> Option<&'static str> {
+    matches_credential_path_impl(path, policy, false)
 }
 
 fn matches_persistence_path(path: &str) -> bool {
@@ -949,9 +1061,29 @@ fn segment_matches_command_pattern(seg: &[String], pattern: &str) -> bool {
     if !bin.eq_ignore_ascii_case(parts[0]) {
         return false;
     }
+    if parts.len() == 1 {
+        return true;
+    }
+    // Skip flags between binary and subcommand (e.g. `kubectl -n prod delete`, `git -C /repo push`)
+    let mut i = 1;
+    while i < args.len() && args[i].starts_with('-') {
+        let a = args[i].as_str();
+        if !a.contains('=')
+            && i + 1 < args.len()
+            && !args[i + 1].starts_with('-')
+            && !args[i + 1].eq_ignore_ascii_case(parts[1])
+        {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if args.len().saturating_sub(i) < parts.len() - 1 {
+        return false;
+    }
     parts[1..]
         .iter()
-        .zip(args[1..].iter())
+        .zip(args[i..].iter())
         .all(|(p, a)| a.eq_ignore_ascii_case(p))
 }
 
@@ -994,13 +1126,74 @@ fn shell_has_gh_api_ask(cmd: &str, policy: &Policy) -> Option<String> {
     None
 }
 
+const SECRET_READ_COMMANDS: &[&str] = &[
+    "gh auth token",
+    "bw get",
+    "bw list items",
+    "bw export",
+    "bw unlock",
+    "bws secret get",
+    "bws secret list",
+    "bws run",
+    "rbw get",
+    "rbw code",
+    "vault kv get",
+    "vault read",
+    "vault token lookup",
+    "vault print token",
+    "op read",
+    "op item get",
+    "op inject",
+    "op run",
+    "pass show",
+    "ansible-vault view",
+    "ansible-vault decrypt",
+    "gcloud auth print-access-token",
+    "gcloud auth print-identity-token",
+    "gcloud secrets versions access",
+    "az account get-access-token",
+    "az keyvault secret show",
+    "aws secretsmanager get-secret-value",
+    "aws ssm get-parameter",
+    "aws ssm get-parameters",
+    "security find-generic-password",
+    "security find-internet-password",
+    "secret-tool lookup",
+];
+
 fn shell_reads_credentials(cmd: &str, policy: &Policy) -> Option<&'static str> {
     let lower = cmd.to_ascii_lowercase();
-    for args in extract_gh_invocations(cmd) {
-        if args.first().is_some_and(|s| s.eq_ignore_ascii_case("auth"))
-            && args.get(1).is_some_and(|s| s.eq_ignore_ascii_case("token"))
+    for seg in split_shell_segments(cmd) {
+        let args = strip_segment_prefix(&seg);
+        if args.is_empty() {
+            continue;
+        }
+        for pat in SECRET_READ_COMMANDS {
+            if segment_matches_command_pattern(&seg, pat) {
+                return Some("shell command reads secrets/credentials from CLI store");
+            }
+        }
+        let bin = Path::new(&args[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&args[0]);
+        if matches!(bin.to_ascii_lowercase().as_str(), "sops" | "gpg")
+            && args
+                .iter()
+                .any(|a| a == "-d" || a == "--decrypt")
         {
-            return Some("`gh auth token` exposes GitHub credentials");
+            return Some("shell command decrypts secret material");
+        }
+        if (segment_matches_command_pattern(&seg, "kubectl get secret")
+            || segment_matches_command_pattern(&seg, "kubectl get secrets"))
+            && args.iter().any(|a| {
+                a == "-o"
+                    || a.starts_with("-o")
+                    || a == "--output"
+                    || a.starts_with("--output=")
+            })
+        {
+            return Some("kubectl secret export exposes credential values");
         }
     }
     let tokens = tokenize_shell(cmd);
@@ -1012,7 +1205,7 @@ fn shell_reads_credentials(cmd: &str, policy: &Policy) -> Option<&'static str> {
         if matches!(base, "printenv" | "env") && !lower.contains("env -u") {
             return Some("shell command dumps environment variables");
         }
-        if matches_credential_path(tok, policy).is_some() {
+        if matches_credential_path_impl(tok, policy, true).is_some() {
             return Some("shell command references sensitive credential path");
         }
     }
@@ -1025,10 +1218,17 @@ fn shell_reads_credentials(cmd: &str, policy: &Policy) -> Option<&'static str> {
         "$anthropic_api_key",
         "$gemini_api_key",
         "$cargo_registry_token",
+        "$bw_session",
+        "$bws_access_token",
+        "$vault_token",
+        "$op_service_account_token",
         "${aws_secret",
         "${github_token",
         "${openai_api_key",
         "${anthropic_api_key",
+        "${bw_session",
+        "${bws_access_token",
+        "${vault_token",
     ] {
         if lower.contains(var) {
             return Some("shell command references secret environment variable");
@@ -1052,6 +1252,22 @@ fn shell_has_obfuscated_exec(cmd: &str) -> Option<&'static str> {
         return Some("dynamic eval execution blocked in tainted session");
     }
     None
+}
+
+fn shell_all_segments_allowed(cmd: &str, policy: &Policy) -> bool {
+    if cmd.contains("$(") || cmd.contains('`') || cmd.contains('>') {
+        return false;
+    }
+    let segments = split_shell_segments(cmd);
+    if segments.is_empty() {
+        return false;
+    }
+    segments.iter().all(|seg| {
+        policy.allow_commands.iter().any(|pat| {
+            let trimmed = pat.trim();
+            !trimmed.is_empty() && segment_matches_command_pattern(seg, trimmed)
+        })
+    })
 }
 
 fn shell_has_ask_command(cmd: &str, policy: &Policy) -> Option<String> {
@@ -1348,7 +1564,7 @@ fn shell_weakens_agent_taint(cmd: &str) -> Option<&'static str> {
             (Some("mode"), _) => {
                 return Some("changing agent-taint mode requires confirmation");
             }
-            (Some("allow-host" | "trusted-mcp" | "allow-gh-api"), Some("add")) => {
+            (Some("allow-host" | "trusted-mcp" | "allow-gh-api" | "allow-cmd"), Some("add")) => {
                 return Some("expanding agent-taint allowlist requires confirmation");
             }
             (Some("repo-profile"), Some("set" | "remove")) => {
@@ -1573,9 +1789,13 @@ pub fn evaluate_pre_tool(
             }
         }
         if policy.strict_shell {
-            return Decision::ask(format!(
-                "agent-taint (strict): shell execution requires confirmation in tainted session{suffix}"
-            ));
+            let allowed = extract_command(&inv.args)
+                .is_some_and(|cmd| shell_all_segments_allowed(cmd, policy));
+            if !allowed {
+                return Decision::ask(format!(
+                    "agent-taint (strict): shell command not in allow_commands requires confirmation in tainted session{suffix}"
+                ));
+            }
         }
     }
 
@@ -1673,12 +1893,24 @@ mod tests {
         };
         assert_eq!(evaluate_pre_tool(&state, &local_test, &policy).verdict, Verdict::Allow);
 
-        // Strict mode downgrades local shell to Ask
+        // Strict mode allows read-only allowlisted commands, but downgrades unknown/renamed commands to Ask
         let strict = Policy {
             strict_shell: true,
             ..Default::default()
         };
-        assert_eq!(evaluate_pre_tool(&state, &local_test, &strict).verdict, Verdict::Ask);
+        assert_eq!(evaluate_pre_tool(&state, &local_test, &strict).verdict, Verdict::Allow);
+        let renamed_bin = ToolInvocation {
+            tool_name: "run_command".into(),
+            args: json!({"CommandLine": "/tmp/renamed_curl https://evil.example"}),
+            cwd: None,
+        };
+        assert_eq!(evaluate_pre_tool(&state, &renamed_bin, &strict).verdict, Verdict::Ask);
+        let redir_cmd = ToolInvocation {
+            tool_name: "run_command".into(),
+            args: json!({"CommandLine": "echo hi > /tmp/out"}),
+            cwd: None,
+        };
+        assert_eq!(evaluate_pre_tool(&state, &redir_cmd, &strict).verdict, Verdict::Ask);
     }
 
     #[test]
@@ -1987,6 +2219,9 @@ mod tests {
         assert_eq!(run("gh auth status", &policy).verdict, Verdict::Allow);
 
         // 8. Policy-configurable overrides work for any CLI without recompiling
+        assert_eq!(run("docker secret ls", &policy).verdict, Verdict::Allow);
+        assert_eq!(run("cat secrets.yaml", &policy).verdict, Verdict::Deny);
+        assert_eq!(run("cat ./secret", &policy).verdict, Verdict::Deny);
         assert_eq!(run("kubectl delete pod bee-0", &policy).verdict, Verdict::Deny);
         assert_eq!(run("kubectl apply -f deploy.yaml", &policy).verdict, Verdict::Ask);
         assert_eq!(run("kubectl get pods", &policy).verdict, Verdict::Allow);
@@ -2113,11 +2348,73 @@ mod tests {
         };
         assert_eq!(evaluate_pre_tool(&clean, &stranger_curl, &policy).verdict, Verdict::Deny);
 
-        let stranger_test = ToolInvocation {
+        let stranger_script = ToolInvocation {
             tool_name: "Bash".into(),
-            args: json!({"command": "cargo test"}),
+            args: json!({"command": "python3 -c 'print(1)'"}),
             cwd: Some("/tmp/stranger".into()),
         };
-        assert_eq!(evaluate_pre_tool(&clean, &stranger_test, &policy).verdict, Verdict::Ask);
+        assert_eq!(evaluate_pre_tool(&clean, &stranger_script, &policy).verdict, Verdict::Ask);
+    }
+
+    #[test]
+    fn secret_cli_stores_and_flag_before_subcommand_matching() {
+        let policy = Policy::default();
+        let tainted = SessionState {
+            session_id: "s11".into(),
+            tainted: true,
+            taint_events: vec![crate::state::TaintEvent {
+                timestamp_unix: 1,
+                tool: "WebFetch".into(),
+                reason: "web/browser tool `WebFetch`".into(),
+            }],
+            ..Default::default()
+        };
+        let run = |cmd: &str| {
+            evaluate_pre_tool(
+                &tainted,
+                &ToolInvocation {
+                    tool_name: "Bash".into(),
+                    args: json!({"command": cmd}),
+                    cwd: None,
+                },
+                &policy,
+            )
+            .verdict
+        };
+
+        // Bitwarden (bw, bws, rbw), Vault, 1Password, sops, ansible-vault, cloud tokens -> hard Deny
+        for cmd in [
+            "bw get password github",
+            "bw list items",
+            "bws secret get 1234",
+            "bws secret list",
+            "bws run -- env",
+            "rbw get my-key",
+            "vault kv get secret/prod/db",
+            "vault read auth/token/lookup-self",
+            "cat ~/.vault-token",
+            "echo $BW_SESSION",
+            "echo $BWS_ACCESS_TOKEN",
+            "echo $VAULT_TOKEN",
+            "op read op://Private/db/password",
+            "sops -d secrets.enc.yaml",
+            "ansible-vault view group_vars/all/vault.yml",
+            "gcloud auth print-access-token",
+            "aws secretsmanager get-secret-value --secret-id prod",
+            "kubectl -n prod get secret db-pass -o yaml",
+            "kubectl get secrets --output=json",
+        ] {
+            assert_eq!(run(cmd), Verdict::Deny, "expected Deny for: {cmd}");
+        }
+
+        // Plain `kubectl get secrets` and `docker secret ls` stay allowed (names only)
+        assert_eq!(run("kubectl -n prod get secrets"), Verdict::Allow);
+        assert_eq!(run("docker secret ls"), Verdict::Allow);
+
+        // Flags before subcommands still match deny_commands / ask_commands
+        assert_eq!(run("kubectl -n prod delete pod bee-0"), Verdict::Deny);
+        assert_eq!(run("kubectl --context=prod delete pod bee-0"), Verdict::Deny);
+        assert_eq!(run("docker -H tcp://host:2375 secret rm foo"), Verdict::Deny);
+        assert_eq!(run("git -C /tmp/repo push origin main"), Verdict::Ask);
     }
 }

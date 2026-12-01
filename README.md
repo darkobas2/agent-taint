@@ -20,6 +20,8 @@ Instead of trying to regex-detect prompt injection text, `agent-taint` tracks **
    - **Subagent laundering guard → `ASK`**: requires confirmation before spawning subagents (`Agent`, `invoke_subagent`, `Task`, `swarm`, `run_workflow`) from a tainted session.
    - **`git push` / `gh pr|issue` → `ASK`** (`ask_on_git_push: true` by default): prompts for confirmation in Antigravity (`force_ask`) or blocks until cleared in Claude Code / OpenCode.
    - **Strict mode (`--strict`)**: downgrades *all* shell execution in a tainted session to `force_ask` (Antigravity) or `deny` (Claude Code / OpenCode).
+   - **Self-protection, in every session (tainted or not):** writes to agent-taint's own state, log, policy and binary, to agent-gate's config, and to harness hook/settings files, plus `agent-taint clear`/`mode`/allowlist changes, `agent-gate approve`/`install` and `cargo (un)install` of either tool, ask for confirmation (tainted sessions deny the file writes outright). A clean agent can't switch the guard off before it reads something untrusted. A corrupt or unreadable session file loads as tainted.
+   - **Fails closed (Claude Code):** the installed `PreToolUse` hook turns any failure (binary missing, crash) into a block; `agent-taint install claude` upgrades an older hook in place. OpenCode's plugin already blocks on failure.
    - **Untrusted repos:** mark any cloned/third-party repo with `agent-taint untrusted-repo add <path>` so sessions inside it start tainted automatically.
 
 ## Install

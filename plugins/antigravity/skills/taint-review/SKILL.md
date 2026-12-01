@@ -13,4 +13,4 @@ Run `agent-taint status`, `agent-taint review`, and `agent-taint review --json` 
    - **MCP servers** (`mcp_servers`) -> `agent-taint trusted-mcp add <srv>` (recommend keeping external messaging/web MCPs untrusted)
    - **Blocked hosts** (`blocked_hosts`) -> `agent-taint allow-host add <host>`
    - **Blocked read-only `gh api` prefixes** (`blocked_gh_api_prefixes`) -> `agent-taint allow-gh-api add <prefix>`
-4. Apply only the checked items (the harness confirmation prompt will guard any policy change if the session is tainted), then ask whether to run `agent-taint review --clear`.
+4. Apply only the checked items sequentially (chained with `&&` in a single shell command so a tainted session only prompts once), then ask whether to run `agent-taint review --clear`.

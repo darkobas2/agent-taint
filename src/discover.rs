@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::policy::Policy;
+use crate::policy::{Policy, update_policy};
 
 #[derive(Debug, Default, Serialize)]
 pub struct DiscoveryReport {
@@ -173,39 +173,42 @@ pub fn run_discover(
         println!("  {h}{tag}");
     }
 
-    let mut changed = false;
-    if apply_local_mcp {
-        for srv in &report.local_mcps {
-            if !policy
-                .trusted_mcp_prefixes
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(srv))
-            {
-                policy.trusted_mcp_prefixes.push(srv.clone());
-                changed = true;
+    if apply_local_mcp || apply_ssh {
+        let local_mcps = report.local_mcps.clone();
+        let ssh_hosts = report.ssh_hosts.clone();
+        let changed = update_policy(policy_path, |pol| {
+            let mut changed = false;
+            if apply_local_mcp {
+                for srv in &local_mcps {
+                    if !pol
+                        .trusted_mcp_prefixes
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(srv))
+                    {
+                        pol.trusted_mcp_prefixes.push(srv.clone());
+                        changed = true;
+                    }
+                }
             }
-        }
-    }
-    if apply_ssh {
-        for h in &report.ssh_hosts {
-            if !policy
-                .allowed_hosts
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(h))
-            {
-                policy.allowed_hosts.push(h.clone());
-                changed = true;
+            if apply_ssh {
+                for h in &ssh_hosts {
+                    if !pol
+                        .allowed_hosts
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(h))
+                    {
+                        pol.allowed_hosts.push(h.clone());
+                        changed = true;
+                    }
+                }
             }
+            *policy = pol.clone();
+            Ok((changed, changed))
+        })?;
+        if changed {
+            println!("\nUpdated {}", policy_path.display());
         }
-    }
-
-    if changed {
-        if let Some(parent) = policy_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(policy_path, serde_json::to_vec_pretty(policy)?)?;
-        println!("\nUpdated {}", policy_path.display());
-    } else if !apply_local_mcp && !apply_ssh {
+    } else {
         println!("\nNext steps (review before trusting):");
         if !report.local_mcps.is_empty() {
             println!("  agent-taint discover --apply-local-mcp   # trust discovered local stdio MCPs");

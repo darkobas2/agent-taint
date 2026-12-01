@@ -17,7 +17,7 @@ use crate::audit::print_review;
 use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
 use crate::install::{Harness, install_harness};
-use crate::policy::{Policy, default_policy_path, load_policy};
+use crate::policy::{Policy, default_policy_path, load_policy, save_policy, update_policy};
 use crate::sandbox::run_sandbox;
 use crate::state::{
     TaintEvent, clear_all_sessions, clear_session, default_state_dir, list_sessions, load_session,
@@ -369,17 +369,19 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::UntrustedRepo { action } => {
-            let mut pol = load_policy(&policy_path)?;
             match action {
                 UntrustedRepoAction::Add { path } => {
                     let abs = fs::canonicalize(&path).unwrap_or(path);
                     let s = abs.to_string_lossy().to_string();
-                    if !pol.untrusted_repos.contains(&s) {
-                        pol.untrusted_repos.push(s.clone());
-                        if let Some(parent) = policy_path.parent() {
-                            fs::create_dir_all(parent)?;
+                    let added = update_policy(&policy_path, |pol| {
+                        if !pol.untrusted_repos.contains(&s) {
+                            pol.untrusted_repos.push(s.clone());
+                            Ok((true, true))
+                        } else {
+                            Ok((false, false))
                         }
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    })?;
+                    if added {
                         println!("Added untrusted repo `{s}` to {}", policy_path.display());
                     } else {
                         println!("Untrusted repo `{s}` already configured");
@@ -388,16 +390,20 @@ fn real_main() -> Result<ExitCode> {
                 UntrustedRepoAction::Remove { path } => {
                     let abs = fs::canonicalize(&path).unwrap_or(path);
                     let s = abs.to_string_lossy().to_string();
-                    let before = pol.untrusted_repos.len();
-                    pol.untrusted_repos.retain(|r| r != &s);
-                    if pol.untrusted_repos.len() != before {
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    let removed = update_policy(&policy_path, |pol| {
+                        let before = pol.untrusted_repos.len();
+                        pol.untrusted_repos.retain(|r| r != &s);
+                        let changed = pol.untrusted_repos.len() != before;
+                        Ok((changed, changed))
+                    })?;
+                    if removed {
                         println!("Removed untrusted repo `{s}` from {}", policy_path.display());
                     } else {
                         println!("Untrusted repo `{s}` was not in {}", policy_path.display());
                     }
                 }
                 UntrustedRepoAction::List => {
+                    let pol = load_policy(&policy_path)?;
                     if pol.untrusted_repos.is_empty() {
                         println!("No untrusted repositories configured");
                     } else {
@@ -410,7 +416,6 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::RepoProfile { action } => {
-            let mut pol = load_policy(&policy_path)?;
             match action {
                 RepoProfileAction::Set {
                     path,
@@ -423,50 +428,49 @@ fn real_main() -> Result<ExitCode> {
                 } => {
                     let abs = fs::canonicalize(&path).unwrap_or(path);
                     let key = abs.to_string_lossy().to_string();
-                    let entry = pol.repo_profiles.entry(key.clone()).or_default();
-                    if untrusted {
-                        entry.untrusted = true;
-                    }
-                    if let Some(s) = strict_shell {
-                        entry.strict_shell = Some(s);
-                    }
-                    if deny_network {
-                        entry.deny_network = true;
-                    }
-                    for h in allow_hosts {
-                        let clean = h.trim().to_ascii_lowercase();
-                        if !clean.is_empty()
-                            && !entry.allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(&clean))
-                        {
-                            entry.allowed_hosts.push(clean);
+                    update_policy(&policy_path, |pol| {
+                        let entry = pol.repo_profiles.entry(key.clone()).or_default();
+                        if untrusted {
+                            entry.untrusted = true;
                         }
-                    }
-                    for p in allow_gh_api {
-                        let clean = p.trim().trim_start_matches('/').to_ascii_lowercase();
-                        if !clean.is_empty()
-                            && !entry
-                                .allowed_gh_api_prefixes
-                                .iter()
-                                .any(|x| x.trim_start_matches('/').eq_ignore_ascii_case(&clean))
-                        {
-                            entry.allowed_gh_api_prefixes.push(clean);
+                        if let Some(s) = strict_shell {
+                            entry.strict_shell = Some(s);
                         }
-                    }
-                    for m in trust_mcp {
-                        let clean = m.trim().to_ascii_lowercase();
-                        if !clean.is_empty()
-                            && !entry
-                                .trusted_mcp_prefixes
-                                .iter()
-                                .any(|x| x.eq_ignore_ascii_case(&clean))
-                        {
-                            entry.trusted_mcp_prefixes.push(clean);
+                        if deny_network {
+                            entry.deny_network = true;
                         }
-                    }
-                    if let Some(parent) = policy_path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                        for h in allow_hosts {
+                            let clean = h.trim().to_ascii_lowercase();
+                            if !clean.is_empty()
+                                && !entry.allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(&clean))
+                            {
+                                entry.allowed_hosts.push(clean);
+                            }
+                        }
+                        for p in allow_gh_api {
+                            let clean = p.trim().trim_start_matches('/').to_ascii_lowercase();
+                            if !clean.is_empty()
+                                && !entry
+                                    .allowed_gh_api_prefixes
+                                    .iter()
+                                    .any(|x| x.trim_start_matches('/').eq_ignore_ascii_case(&clean))
+                            {
+                                entry.allowed_gh_api_prefixes.push(clean);
+                            }
+                        }
+                        for m in trust_mcp {
+                            let clean = m.trim().to_ascii_lowercase();
+                            if !clean.is_empty()
+                                && !entry
+                                    .trusted_mcp_prefixes
+                                    .iter()
+                                    .any(|x| x.eq_ignore_ascii_case(&clean))
+                            {
+                                entry.trusted_mcp_prefixes.push(clean);
+                            }
+                        }
+                        Ok((true, ()))
+                    })?;
                     println!(
                         "Updated repo profile `{key}` in {}",
                         policy_path.display()
@@ -475,8 +479,11 @@ fn real_main() -> Result<ExitCode> {
                 RepoProfileAction::Remove { path } => {
                     let abs = fs::canonicalize(&path).unwrap_or(path);
                     let key = abs.to_string_lossy().to_string();
-                    if pol.repo_profiles.remove(&key).is_some() {
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    let removed = update_policy(&policy_path, |pol| {
+                        let changed = pol.repo_profiles.remove(&key).is_some();
+                        Ok((changed, changed))
+                    })?;
+                    if removed {
                         println!(
                             "Removed repo profile `{key}` from {}",
                             policy_path.display()
@@ -486,6 +493,7 @@ fn real_main() -> Result<ExitCode> {
                     }
                 }
                 RepoProfileAction::List => {
+                    let pol = load_policy(&policy_path)?;
                     if pol.repo_profiles.is_empty() {
                         println!("No per-repo capability profiles configured");
                     } else {
@@ -496,19 +504,21 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::TrustedMcp { action } => {
-            let mut pol = load_policy(&policy_path)?;
             match action {
                 TrustedMcpAction::Add { prefix } => {
                     let clean = prefix.trim().to_ascii_lowercase();
                     if clean.is_empty() {
                         anyhow::bail!("MCP prefix must not be empty");
                     }
-                    if !pol.trusted_mcp_prefixes.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
-                        pol.trusted_mcp_prefixes.push(clean.clone());
-                        if let Some(parent) = policy_path.parent() {
-                            fs::create_dir_all(parent)?;
+                    let added = update_policy(&policy_path, |pol| {
+                        if !pol.trusted_mcp_prefixes.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+                            pol.trusted_mcp_prefixes.push(clean.clone());
+                            Ok((true, true))
+                        } else {
+                            Ok((false, false))
                         }
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    })?;
+                    if added {
                         println!("Trusted MCP prefix `{clean}` in {}", policy_path.display());
                     } else {
                         println!("Trusted MCP prefix `{clean}` already configured");
@@ -516,11 +526,14 @@ fn real_main() -> Result<ExitCode> {
                 }
                 TrustedMcpAction::Remove { prefix } => {
                     let clean = prefix.trim().to_ascii_lowercase();
-                    let before = pol.trusted_mcp_prefixes.len();
-                    pol.trusted_mcp_prefixes
-                        .retain(|p| !p.eq_ignore_ascii_case(&clean));
-                    if pol.trusted_mcp_prefixes.len() != before {
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    let removed = update_policy(&policy_path, |pol| {
+                        let before = pol.trusted_mcp_prefixes.len();
+                        pol.trusted_mcp_prefixes
+                            .retain(|p| !p.eq_ignore_ascii_case(&clean));
+                        let changed = pol.trusted_mcp_prefixes.len() != before;
+                        Ok((changed, changed))
+                    })?;
+                    if removed {
                         println!(
                             "Removed trusted MCP prefix `{clean}` from {}",
                             policy_path.display()
@@ -533,6 +546,7 @@ fn real_main() -> Result<ExitCode> {
                     }
                 }
                 TrustedMcpAction::List => {
+                    let pol = load_policy(&policy_path)?;
                     if pol.trusted_mcp_prefixes.is_empty() {
                         println!("No trusted MCP prefixes configured");
                     } else {
@@ -545,19 +559,21 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::AllowHost { action } => {
-            let mut pol = load_policy(&policy_path)?;
             match action {
                 AllowHostAction::Add { host } => {
                     let clean = host.trim().to_ascii_lowercase();
                     if clean.is_empty() {
                         anyhow::bail!("host must not be empty");
                     }
-                    if !pol.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&clean)) {
-                        pol.allowed_hosts.push(clean.clone());
-                        if let Some(parent) = policy_path.parent() {
-                            fs::create_dir_all(parent)?;
+                    let added = update_policy(&policy_path, |pol| {
+                        if !pol.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&clean)) {
+                            pol.allowed_hosts.push(clean.clone());
+                            Ok((true, true))
+                        } else {
+                            Ok((false, false))
                         }
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    })?;
+                    if added {
                         println!("Allowed host `{clean}` in {}", policy_path.display());
                     } else {
                         println!("Host `{clean}` is already allowed");
@@ -565,16 +581,20 @@ fn real_main() -> Result<ExitCode> {
                 }
                 AllowHostAction::Remove { host } => {
                     let clean = host.trim().to_ascii_lowercase();
-                    let before = pol.allowed_hosts.len();
-                    pol.allowed_hosts.retain(|h| !h.eq_ignore_ascii_case(&clean));
-                    if pol.allowed_hosts.len() != before {
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    let removed = update_policy(&policy_path, |pol| {
+                        let before = pol.allowed_hosts.len();
+                        pol.allowed_hosts.retain(|h| !h.eq_ignore_ascii_case(&clean));
+                        let changed = pol.allowed_hosts.len() != before;
+                        Ok((changed, changed))
+                    })?;
+                    if removed {
                         println!("Removed host `{clean}` from {}", policy_path.display());
                     } else {
                         println!("Host `{clean}` was not in {}", policy_path.display());
                     }
                 }
                 AllowHostAction::List => {
+                    let pol = load_policy(&policy_path)?;
                     if pol.allowed_hosts.is_empty() {
                         println!("No allowed hosts configured");
                     } else {
@@ -587,23 +607,25 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::AllowGhApi { action } => {
-            let mut pol = load_policy(&policy_path)?;
             match action {
                 AllowGhApiAction::Add { prefix } => {
                     let clean = prefix.trim().trim_start_matches('/').to_ascii_lowercase();
                     if clean.is_empty() {
                         anyhow::bail!("gh api prefix must not be empty");
                     }
-                    if !pol
-                        .allowed_gh_api_prefixes
-                        .iter()
-                        .any(|p| p.trim_start_matches('/').eq_ignore_ascii_case(&clean))
-                    {
-                        pol.allowed_gh_api_prefixes.push(clean.clone());
-                        if let Some(parent) = policy_path.parent() {
-                            fs::create_dir_all(parent)?;
+                    let added = update_policy(&policy_path, |pol| {
+                        if !pol
+                            .allowed_gh_api_prefixes
+                            .iter()
+                            .any(|p| p.trim_start_matches('/').eq_ignore_ascii_case(&clean))
+                        {
+                            pol.allowed_gh_api_prefixes.push(clean.clone());
+                            Ok((true, true))
+                        } else {
+                            Ok((false, false))
                         }
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    })?;
+                    if added {
                         println!(
                             "Allowed read-only `gh api` prefix `{clean}` in {}",
                             policy_path.display()
@@ -614,11 +636,14 @@ fn real_main() -> Result<ExitCode> {
                 }
                 AllowGhApiAction::Remove { prefix } => {
                     let clean = prefix.trim().trim_start_matches('/').to_ascii_lowercase();
-                    let before = pol.allowed_gh_api_prefixes.len();
-                    pol.allowed_gh_api_prefixes
-                        .retain(|p| !p.trim_start_matches('/').eq_ignore_ascii_case(&clean));
-                    if pol.allowed_gh_api_prefixes.len() != before {
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    let removed = update_policy(&policy_path, |pol| {
+                        let before = pol.allowed_gh_api_prefixes.len();
+                        pol.allowed_gh_api_prefixes
+                            .retain(|p| !p.trim_start_matches('/').eq_ignore_ascii_case(&clean));
+                        let changed = pol.allowed_gh_api_prefixes.len() != before;
+                        Ok((changed, changed))
+                    })?;
+                    if removed {
                         println!(
                             "Removed `gh api` prefix `{clean}` from {}",
                             policy_path.display()
@@ -631,6 +656,7 @@ fn real_main() -> Result<ExitCode> {
                     }
                 }
                 AllowGhApiAction::List => {
+                    let pol = load_policy(&policy_path)?;
                     if pol.allowed_gh_api_prefixes.is_empty() {
                         println!("No allowed `gh api` prefixes configured");
                     } else {
@@ -643,23 +669,25 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::AllowCommand { action } => {
-            let mut pol = load_policy(&policy_path)?;
             match action {
                 AllowCmdAction::Add { prefix } => {
                     let clean = prefix.trim().to_ascii_lowercase();
                     if clean.is_empty() {
                         anyhow::bail!("command prefix must not be empty");
                     }
-                    if !pol
-                        .allow_commands
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(&clean))
-                    {
-                        pol.allow_commands.push(clean.clone());
-                        if let Some(parent) = policy_path.parent() {
-                            fs::create_dir_all(parent)?;
+                    let added = update_policy(&policy_path, |pol| {
+                        if !pol
+                            .allow_commands
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(&clean))
+                        {
+                            pol.allow_commands.push(clean.clone());
+                            Ok((true, true))
+                        } else {
+                            Ok((false, false))
                         }
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    })?;
+                    if added {
                         println!(
                             "Allowed command prefix `{clean}` in {}",
                             policy_path.display()
@@ -670,11 +698,14 @@ fn real_main() -> Result<ExitCode> {
                 }
                 AllowCmdAction::Remove { prefix } => {
                     let clean = prefix.trim().to_ascii_lowercase();
-                    let before = pol.allow_commands.len();
-                    pol.allow_commands
-                        .retain(|c| !c.eq_ignore_ascii_case(&clean));
-                    if pol.allow_commands.len() != before {
-                        fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
+                    let removed = update_policy(&policy_path, |pol| {
+                        let before = pol.allow_commands.len();
+                        pol.allow_commands
+                            .retain(|c| !c.eq_ignore_ascii_case(&clean));
+                        let changed = pol.allow_commands.len() != before;
+                        Ok((changed, changed))
+                    })?;
+                    if removed {
                         println!(
                             "Removed command prefix `{clean}` from {}",
                             policy_path.display()
@@ -687,6 +718,7 @@ fn real_main() -> Result<ExitCode> {
                     }
                 }
                 AllowCmdAction::List => {
+                    let pol = load_policy(&policy_path)?;
                     if pol.allow_commands.is_empty() {
                         println!("No allowed command prefixes configured");
                     } else {
@@ -717,13 +749,12 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Mode { mode } => {
-            let mut pol = load_policy(&policy_path)?;
-            pol.audit_only = mode == RunMode::Audit;
-            if let Some(parent) = policy_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&policy_path, serde_json::to_vec_pretty(&pol)?)?;
-            let label = if pol.audit_only {
+            let audit = mode == RunMode::Audit;
+            update_policy(&policy_path, |pol| {
+                pol.audit_only = audit;
+                Ok((true, ()))
+            })?;
+            let label = if audit {
                 "audit (logging only — no blocks)"
             } else {
                 "enforce (blocking active)"
@@ -733,10 +764,7 @@ fn real_main() -> Result<ExitCode> {
         }
         Cmd::InitPolicy { out } => {
             let path = out.unwrap_or(policy_path);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&path, serde_json::to_vec_pretty(&Policy::default())?)?;
+            save_policy(&path, &Policy::default())?;
             println!("Wrote default policy to {}", path.display());
             Ok(ExitCode::SUCCESS)
         }

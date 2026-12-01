@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "agent-taint hook claude pre"
+            "command": "agent-taint hook claude pre; s=$?; [ $s -eq 0 ] || { [ $s -eq 2 ] || echo \"agent-taint: guard failed (exit $s), blocking; is agent-taint on PATH?\" >&2; exit 2; }"
           }
         ]
       }

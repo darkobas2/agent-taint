@@ -7,12 +7,11 @@ use clap::ValueEnum;
 use serde_json::{Value, json};
 
 use crate::discover::discover_local;
-use crate::policy::load_policy;
+use crate::policy::{load_policy, save_policy};
 
 const CLAUDE_CMD_REVIEW: &str = include_str!("../plugins/claude-code/commands/taint-review.md");
 const CLAUDE_CMD_SETUP: &str = include_str!("../plugins/claude-code/commands/taint-setup.md");
-const AGY_SKILL_REVIEW: &str =
-    include_str!("../plugins/antigravity/skills/taint-review/SKILL.md");
+const AGY_SKILL_REVIEW: &str = include_str!("../plugins/antigravity/skills/taint-review/SKILL.md");
 const AGY_SKILL_SETUP: &str = include_str!("../plugins/antigravity/skills/taint-setup/SKILL.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -30,6 +29,14 @@ fn home_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(h))
 }
 
+/// Claude Code's pre hook, failing closed: Claude Code runs a tool when a hook exits with anything but 2 (a missing
+/// binary is 127, an internal error 1), so any failure becomes a block.
+fn claude_pre_command(strict_flag: &str) -> String {
+    format!(
+        "agent-taint hook claude pre{strict_flag}; s=$?; [ $s -eq 0 ] || {{ [ $s -eq 2 ] || echo \"agent-taint: guard failed (exit $s), blocking; is agent-taint on PATH?\" >&2; exit 2; }}"
+    )
+}
+
 fn ensure_claude_event(
     hooks: &mut serde_json::Map<String, Value>,
     event: &str,
@@ -40,8 +47,28 @@ fn ensure_claude_event(
         .as_array_mut()
         .with_context(|| format!("hooks.{event} must be a JSON array"))?;
 
-    if arr.iter().any(|v| v.to_string().contains("agent-taint ")) {
-        return Ok(false);
+    // An existing agent-taint hook is brought up to `cmd` (e.g. a plain pre hook from before fail-closed).
+    let mut found = false;
+    let mut changed = false;
+    for entry in arr.iter_mut() {
+        let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for h in inner {
+            let Some(c) = h.get("command").and_then(Value::as_str) else {
+                continue;
+            };
+            if c.contains("agent-taint hook ") {
+                found = true;
+                if c != cmd {
+                    h["command"] = json!(cmd);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if found {
+        return Ok(changed);
     }
 
     arr.push(json!({
@@ -78,7 +105,7 @@ pub fn install_harness(
                 json!({})
             };
 
-            let pre_cmd = format!("agent-taint hook claude pre{strict_flag}");
+            let pre_cmd = claude_pre_command(strict_flag);
             let post_cmd = "agent-taint hook claude post";
 
             let hooks = doc
@@ -268,8 +295,10 @@ fn run_interactive_setup(policy_path: &Path) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        if prompt_yes_no("Trust these local stdio MCP servers so they don't taint sessions?", false)?
-        {
+        if prompt_yes_no(
+            "Trust these local stdio MCP servers so they don't taint sessions?",
+            false,
+        )? {
             for m in new_mcps {
                 pol.trusted_mcp_prefixes.push(m.clone());
             }
@@ -329,10 +358,7 @@ fn run_interactive_setup(policy_path: &Path) -> Result<()> {
     }
 
     if changed {
-        if let Some(parent) = policy_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(policy_path, serde_json::to_vec_pretty(&pol)?)?;
+        save_policy(policy_path, &pol)?;
         println!("Saved policy to {}", policy_path.display());
     }
     println!(

@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -65,26 +66,48 @@ pub fn session_file_path(state_dir: &Path, session_id: &str) -> PathBuf {
     state_dir.join(format!("{}.json", sanitize_session_id(session_id)))
 }
 
+/// A session's state; a new session when it has no file. A file that exists but can't be read or parsed loads as
+/// tainted: clobbering it must not lift taint.
 pub fn load_session(state_dir: &Path, session_id: &str) -> SessionState {
     let path = session_file_path(state_dir, session_id);
-    if let Ok(bytes) = fs::read(&path)
-        && let Ok(state) = serde_json::from_slice::<SessionState>(&bytes)
-    {
-        return state;
-    }
-    SessionState {
+    let fresh = SessionState {
         session_id: session_id.to_string(),
         ..Default::default()
+    };
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return fresh,
+        Err(_) => return tainted_unreadable(fresh),
+    };
+    match serde_json::from_slice::<SessionState>(&bytes) {
+        Ok(state) => state,
+        Err(_) => tainted_unreadable(fresh),
     }
 }
 
+fn tainted_unreadable(mut s: SessionState) -> SessionState {
+    s.tainted = true;
+    s.taint_events.push(TaintEvent {
+        timestamp_unix: now_unix(),
+        tool: "agent-taint".into(),
+        reason: "session state file unreadable or corrupt".into(),
+    });
+    s
+}
+
+static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub fn save_session(state_dir: &Path, state: &SessionState) -> Result<()> {
-    fs::create_dir_all(state_dir)
-        .with_context(|| format!("creating {}", state_dir.display()))?;
+    fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
     let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
 
     let path = session_file_path(state_dir, &state.session_id);
-    let tmp = path.with_extension("json.tmp");
+    let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = state_dir.join(format!(
+        ".{}.{}.{seq}.tmp",
+        sanitize_session_id(&state.session_id),
+        std::process::id()
+    ));
     let data = serde_json::to_vec_pretty(state)?;
     fs::write(&tmp, data).with_context(|| format!("writing {}", tmp.display()))?;
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));

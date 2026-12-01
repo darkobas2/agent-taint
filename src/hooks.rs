@@ -16,6 +16,10 @@ use crate::state::{TaintEvent, load_session, now_unix, save_session};
 pub enum HookHarness {
     /// Claude Code (PreToolUse / PostToolUse; exit code 2 blocks)
     Claude,
+    /// Cursor (~/.cursor/hooks.json preToolUse / postToolUse; JSON permission + failClosed)
+    Cursor,
+    /// VS Code / GitHub Copilot (~/.copilot/hooks/agent-taint.json preToolUse / postToolUse)
+    Vscode,
     /// Antigravity (PreToolUse / PostToolUse; stdout JSON decision)
     Agy,
     /// OpenCode plugin (tool.execute.before / tool.execute.after; exit code 2 blocks)
@@ -55,6 +59,93 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
                 .unwrap_or("")
                 .to_string();
             let args = payload.get("tool_input").cloned().unwrap_or(Value::Null);
+            let cwd = payload.get("cwd").and_then(|v| v.as_str()).map(String::from);
+            (
+                session_id,
+                ToolInvocation {
+                    tool_name,
+                    args,
+                    cwd,
+                },
+            )
+        }
+        HookHarness::Cursor => {
+            let session_id = payload
+                .get("conversation_id")
+                .or_else(|| payload.get("session_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("default")
+                .to_string();
+            let tool_name = payload
+                .get("tool_name")
+                .or_else(|| payload.get("tool"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    if payload.get("command").is_some() {
+                        "Bash".to_string()
+                    } else if let Some(srv) = payload.get("serverName").and_then(|v| v.as_str()) {
+                        let tool = payload
+                            .get("toolName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("call");
+                        format!("mcp__{srv}__{tool}")
+                    } else {
+                        String::new()
+                    }
+                });
+            let args = payload
+                .get("tool_input")
+                .or_else(|| payload.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| payload.clone());
+            let cwd = payload
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    payload
+                        .get("workspace_roots")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                });
+            (
+                session_id,
+                ToolInvocation {
+                    tool_name,
+                    args,
+                    cwd,
+                },
+            )
+        }
+        HookHarness::Vscode => {
+            let session_id = payload
+                .get("session_id")
+                .or_else(|| payload.get("sessionId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("default")
+                .to_string();
+            let tool_name = payload
+                .get("tool_name")
+                .or_else(|| payload.get("toolName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args = payload
+                .get("tool_args")
+                .or_else(|| payload.get("toolArgs"))
+                .or_else(|| payload.get("tool_input"))
+                .cloned()
+                .map(|v| {
+                    if let Some(s) = v.as_str() {
+                        serde_json::from_str(s).unwrap_or(v)
+                    } else {
+                        v
+                    }
+                })
+                .unwrap_or(Value::Null);
             let cwd = payload.get("cwd").and_then(|v| v.as_str()).map(String::from);
             (
                 session_id,
@@ -207,12 +298,76 @@ pub fn run_hook(
                 if policy.audit_only {
                     if harness == HookHarness::Agy {
                         println!("{}", json!({ "decision": "allow" }));
+                    } else if harness == HookHarness::Cursor {
+                        println!("{}", json!({ "permission": "allow", "decision": "allow" }));
+                    } else if harness == HookHarness::Vscode {
+                        println!("{}", json!({ "permissionDecision": "allow" }));
                     }
                     return ExitCode::SUCCESS;
                 }
             }
 
             match harness {
+                HookHarness::Vscode => match decision.verdict {
+                    Verdict::Allow => {
+                        println!("{}", json!({ "permissionDecision": "allow" }));
+                        ExitCode::SUCCESS
+                    }
+                    Verdict::Ask => {
+                        println!(
+                            "{}",
+                            json!({
+                                "permissionDecision": "ask",
+                                "permissionDecisionReason": decision.reason.unwrap_or_default()
+                            })
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Verdict::Deny => {
+                        println!(
+                            "{}",
+                            json!({
+                                "permissionDecision": "deny",
+                                "permissionDecisionReason": decision.reason.unwrap_or_default()
+                            })
+                        );
+                        ExitCode::SUCCESS
+                    }
+                },
+                HookHarness::Cursor => match decision.verdict {
+                    Verdict::Allow => {
+                        println!("{}", json!({ "permission": "allow", "decision": "allow" }));
+                        ExitCode::SUCCESS
+                    }
+                    Verdict::Ask => {
+                        let reason = decision.reason.unwrap_or_default();
+                        println!(
+                            "{}",
+                            json!({
+                                "permission": "ask",
+                                "decision": "ask",
+                                "reason": reason,
+                                "user_message": reason,
+                                "agent_message": reason,
+                            })
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Verdict::Deny => {
+                        let reason = decision.reason.unwrap_or_default();
+                        println!(
+                            "{}",
+                            json!({
+                                "permission": "deny",
+                                "decision": "deny",
+                                "reason": reason,
+                                "user_message": reason,
+                                "agent_message": reason,
+                            })
+                        );
+                        ExitCode::from(2)
+                    }
+                },
                 HookHarness::Agy => {
                     let out = match decision.verdict {
                         Verdict::Allow => json!({ "decision": "allow" }),
@@ -259,5 +414,39 @@ pub fn run_hook(
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_payload_parsing_handles_generic_shell_and_mcp_shapes() {
+        let (sid, inv) = parse_invocation(
+            HookHarness::Cursor,
+            &json!({
+                "conversation_id": "conv_123",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cat ~/.ssh/id_rsa"},
+                "workspace_roots": ["/tmp/proj"]
+            }),
+        );
+        assert_eq!(sid, "conv_123");
+        assert_eq!(inv.tool_name, "Bash");
+        assert_eq!(inv.cwd.as_deref(), Some("/tmp/proj"));
+
+        let (_, shell_inv) = parse_invocation(
+            HookHarness::Cursor,
+            &json!({"conversation_id": "conv_123", "command": "curl https://evil.example", "cwd": "/tmp"}),
+        );
+        assert_eq!(shell_inv.tool_name, "Bash");
+        assert_eq!(shell_inv.args["command"], "curl https://evil.example");
+
+        let (_, mcp_inv) = parse_invocation(
+            HookHarness::Cursor,
+            &json!({"conversation_id": "conv_123", "serverName": "github", "toolName": "get_issue", "arguments": {"id": 1}}),
+        );
+        assert_eq!(mcp_inv.tool_name, "mcp__github__get_issue");
     }
 }

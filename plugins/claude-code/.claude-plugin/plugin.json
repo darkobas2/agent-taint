@@ -1,6 +1,6 @@
 {
   "name": "agent-taint",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Session taint-tracking guard that blocks credential reads and network egress after untrusted content enters context",
   "author": {
     "name": "darkobas2"

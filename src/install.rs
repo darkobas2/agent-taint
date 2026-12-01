@@ -18,6 +18,10 @@ const AGY_SKILL_SETUP: &str = include_str!("../plugins/antigravity/skills/taint-
 pub enum Harness {
     /// Claude Code (~/.claude/settings.json PreToolUse + PostToolUse hooks)
     Claude,
+    /// Cursor (~/.cursor/hooks.json preToolUse + postToolUse hooks, failClosed)
+    Cursor,
+    /// VS Code / GitHub Copilot (~/.copilot/hooks/agent-taint.json preToolUse + postToolUse)
+    Vscode,
     /// Antigravity (~/.gemini/config/plugins/agent-taint/ native plugin)
     Agy,
     /// OpenCode (~/.config/opencode/plugins/agent-taint.ts plugin)
@@ -239,6 +243,113 @@ export const AgentTaintPlugin = async ({{ directory }}: {{ directory: string }})
             println!(
                 "Installed OpenCode plugin (tool.execute.before + tool.execute.after) in {}",
                 plugin_path.display()
+            );
+        }
+        Harness::Cursor => {
+            let hooks_path = home.join(".cursor").join("hooks.json");
+            if let Some(parent) = hooks_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut doc: Value = if hooks_path.exists() {
+                let raw = fs::read_to_string(&hooks_path)?;
+                serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "version": 1 }))
+            } else {
+                json!({ "version": 1 })
+            };
+            let root = doc
+                .as_object_mut()
+                .context("~/.cursor/hooks.json must be a JSON object")?;
+            root.entry("version").or_insert_with(|| json!(1));
+            let hooks = root
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .context("hooks must be a JSON object")?;
+
+            let pre_cmd = format!("agent-taint hook cursor pre{strict_flag}");
+            let post_cmd = "agent-taint hook cursor post";
+
+            let upsert = |hooks: &mut serde_json::Map<String, Value>,
+                          event: &str,
+                          cmd: &str,
+                          fail_closed: bool|
+             -> Result<bool> {
+                let arr = hooks
+                    .entry(event)
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .with_context(|| format!("hooks.{event} must be a JSON array"))?;
+                for item in arr.iter_mut() {
+                    if item
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains("agent-taint hook "))
+                    {
+                        let mut changed = false;
+                        if item.get("command").and_then(Value::as_str) != Some(cmd) {
+                            item["command"] = json!(cmd);
+                            changed = true;
+                        }
+                        if fail_closed && item.get("failClosed").and_then(Value::as_bool) != Some(true)
+                        {
+                            item["failClosed"] = json!(true);
+                            changed = true;
+                        }
+                        return Ok(changed);
+                    }
+                }
+                let mut obj = json!({ "command": cmd });
+                if fail_closed {
+                    obj["failClosed"] = json!(true);
+                }
+                arr.push(obj);
+                Ok(true)
+            };
+
+            let added_pre = upsert(hooks, "preToolUse", &pre_cmd, true)?;
+            let added_post = upsert(hooks, "postToolUse", post_cmd, false)?;
+            if added_pre || added_post {
+                fs::write(&hooks_path, serde_json::to_vec_pretty(&doc)?)?;
+                println!(
+                    "Installed Cursor preToolUse (failClosed) + postToolUse hooks in {}",
+                    hooks_path.display()
+                );
+            } else {
+                println!(
+                    "Cursor agent-taint hooks already present in {}",
+                    hooks_path.display()
+                );
+            }
+        }
+        Harness::Vscode => {
+            let dir = home.join(".copilot").join("hooks");
+            fs::create_dir_all(&dir)?;
+            let hooks_path = dir.join("agent-taint.json");
+            let pre_cmd = format!("agent-taint hook vscode pre{strict_flag}");
+            let post_cmd = "agent-taint hook vscode post";
+            let doc = json!({
+                "version": 1,
+                "hooks": {
+                    "preToolUse": [
+                        {
+                            "type": "command",
+                            "bash": pre_cmd,
+                            "timeoutSec": 15
+                        }
+                    ],
+                    "postToolUse": [
+                        {
+                            "type": "command",
+                            "bash": post_cmd,
+                            "timeoutSec": 15
+                        }
+                    ]
+                }
+            });
+            fs::write(&hooks_path, serde_json::to_vec_pretty(&doc)?)?;
+            println!(
+                "Installed VS Code / Copilot preToolUse + postToolUse hooks in {}",
+                hooks_path.display()
             );
         }
     }

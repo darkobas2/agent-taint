@@ -76,6 +76,12 @@ pub struct RepoProfile {
     /// Additional trusted MCP server prefixes allowed only inside this repo
     #[serde(default)]
     pub trusted_mcp_prefixes: Vec<String>,
+    /// Additional command prefixes hard-denied when tainted inside this repo (e.g. "kubectl delete")
+    #[serde(default)]
+    pub deny_commands: Vec<String>,
+    /// Additional command prefixes requiring confirmation (`Ask`) when tainted inside this repo
+    #[serde(default)]
+    pub ask_commands: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,9 +110,15 @@ pub struct Policy {
     /// Destination hosts/IPs allowed for ssh/scp/rsync/curl/wget even in a tainted session
     #[serde(default = "default_allowed_hosts")]
     pub allowed_hosts: Vec<String>,
-    /// Read-only `gh api` endpoint prefixes allowed in a tainted session (e.g. "repos/ethersphere/", "orgs/ethersphere/")
+    /// Read-only `gh api` endpoint prefixes allowed in a tainted session (e.g. "repos/myorg/", "orgs/myorg/")
     #[serde(default)]
     pub allowed_gh_api_prefixes: Vec<String>,
+    /// Shell command prefixes hard-denied in a tainted session (e.g. "gh secret", "kubectl delete", "terraform destroy")
+    #[serde(default = "default_deny_commands")]
+    pub deny_commands: Vec<String>,
+    /// Shell command prefixes requiring confirmation (`Ask`) in a tainted session (e.g. "git push", "gh pr merge", "kubectl apply")
+    #[serde(default = "default_ask_commands")]
+    pub ask_commands: Vec<String>,
     /// Additional tool name substrings that taint a session
     #[serde(default)]
     pub extra_taint_tools: Vec<String>,
@@ -130,6 +142,80 @@ fn default_allowed_hosts() -> Vec<String> {
     ]
 }
 
+fn default_deny_commands() -> Vec<String> {
+    [
+        "gh secret",
+        "gh ssh-key",
+        "gh gpg-key",
+        "gh auth login",
+        "gh auth logout",
+        "gh auth refresh",
+        "gh auth switch",
+        "gh auth setup-git",
+        "gh auth token",
+        "gh variable set",
+        "gh variable delete",
+        "gh repo delete",
+        "gh repo archive",
+        "gh repo rename",
+        "gh repo create",
+        "gh repo edit",
+        "gh repo deploy-key",
+        "gh release create",
+        "gh release delete",
+        "gh release edit",
+        "gh release upload",
+        "gh workflow disable",
+        "gh workflow enable",
+        "cargo publish",
+        "npm publish",
+        "kubectl delete",
+        "helm uninstall",
+        "helm delete",
+        "terraform destroy",
+        "docker swarm leave",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_ask_commands() -> Vec<String> {
+    [
+        "git push",
+        "gh pr comment",
+        "gh pr create",
+        "gh pr review",
+        "gh pr merge",
+        "gh pr edit",
+        "gh pr close",
+        "gh pr reopen",
+        "gh pr ready",
+        "gh issue comment",
+        "gh issue create",
+        "gh issue edit",
+        "gh issue close",
+        "gh issue reopen",
+        "gh workflow run",
+        "gh gist create",
+        "gh gist edit",
+        "gh gist delete",
+        "kubectl apply",
+        "kubectl patch",
+        "kubectl edit",
+        "kubectl scale",
+        "kubectl rollout",
+        "helm upgrade",
+        "helm install",
+        "helm rollback",
+        "terraform apply",
+        "ansible-playbook",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Self {
@@ -142,6 +228,8 @@ impl Default for Policy {
             trusted_mcp_prefixes: Vec::new(),
             allowed_hosts: default_allowed_hosts(),
             allowed_gh_api_prefixes: Vec::new(),
+            deny_commands: default_deny_commands(),
+            ask_commands: default_ask_commands(),
             extra_taint_tools: Vec::new(),
             extra_credential_paths: Vec::new(),
             extra_untrusted_paths: Vec::new(),
@@ -202,6 +290,24 @@ impl Policy {
                 .any(|x| x.eq_ignore_ascii_case(m))
             {
                 eff.trusted_mcp_prefixes.push(m.clone());
+            }
+        }
+        for c in &profile.deny_commands {
+            if !eff
+                .deny_commands
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(c))
+            {
+                eff.deny_commands.push(c.clone());
+            }
+        }
+        for c in &profile.ask_commands {
+            if !eff
+                .ask_commands
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(c))
+            {
+                eff.ask_commands.push(c.clone());
             }
         }
         std::borrow::Cow::Owned(eff)
@@ -635,7 +741,67 @@ fn suggest_gh_api_prefix(endpoint: &str) -> String {
     }
 }
 
-fn evaluate_gh_api_args(args: &[String], policy: &Policy) -> Option<String> {
+enum GhApiVerdict {
+    Allow,
+    Ask(String),
+    Deny(String),
+}
+
+fn is_gh_api_org_or_admin_endpoint(ep: &str) -> bool {
+    let path = ep.split('?').next().unwrap_or(ep).trim_end_matches('/');
+    if path == "orgs"
+        || path.starts_with("orgs/")
+        || path == "teams"
+        || path.starts_with("teams/")
+        || path == "enterprises"
+        || path.starts_with("enterprises/")
+        || path.starts_with("user/keys")
+        || path.starts_with("user/gpg_keys")
+        || path.starts_with("user/ssh_signing_keys")
+        || path.starts_with("user/memberships")
+        || path.starts_with("user/repository_invitations")
+        || path.starts_with("user/orgs")
+    {
+        return true;
+    }
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.first() == Some(&"repos") {
+        // Direct mutation of `repos/<owner>/<repo>` (delete, visibility/settings patch)
+        if parts.len() <= 3 {
+            return true;
+        }
+        if matches!(
+            parts[3],
+            "collaborators"
+                | "invitations"
+                | "teams"
+                | "keys"
+                | "hooks"
+                | "rulesets"
+                | "releases"
+                | "transfer"
+                | "security-and-analysis"
+                | "automated-security-fixes"
+                | "vulnerability-alerts"
+                | "private-vulnerability-reporting"
+                | "interaction-limits"
+                | "pages"
+        ) {
+            return true;
+        }
+        if path.contains("/protection")
+            || path.contains("/secrets")
+            || path.contains("/variables")
+            || path.contains("/permissions")
+            || path.contains("/access")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn evaluate_gh_api_args(args: &[String], policy: &Policy) -> GhApiVerdict {
     let mut mutating = false;
     let mut endpoint: Option<String> = None;
     let mut i = 0;
@@ -714,12 +880,8 @@ fn evaluate_gh_api_args(args: &[String], policy: &Policy) -> Option<String> {
         i += 1;
     }
 
-    if mutating {
-        return Some("mutating `gh api` command blocked in tainted session".to_string());
-    }
-
     let Some(raw_ep) = endpoint else {
-        return Some("outbound `gh api` command blocked in tainted session".to_string());
+        return GhApiVerdict::Deny("outbound `gh api` command blocked in tainted session".to_string());
     };
     let ep = normalize_gh_api_endpoint(&raw_ep);
     if ep.is_empty()
@@ -728,7 +890,23 @@ fn evaluate_gh_api_args(args: &[String], policy: &Policy) -> Option<String> {
         || ep.contains('$')
         || ep.contains('`')
     {
-        return Some("outbound `gh api` command blocked in tainted session".to_string());
+        return GhApiVerdict::Deny("outbound `gh api` command blocked in tainted session".to_string());
+    }
+
+    if mutating {
+        if is_gh_api_org_or_admin_endpoint(&ep) {
+            return GhApiVerdict::Deny(format!(
+                "org/repo-admin `gh api` mutation to `{ep}` blocked in tainted session"
+            ));
+        }
+        if policy.ask_on_git_push {
+            return GhApiVerdict::Ask(format!(
+                "non-admin `gh api` write to `{ep}` requires confirmation in tainted session"
+            ));
+        }
+        return GhApiVerdict::Deny(format!(
+            "mutating `gh api` command to `{ep}` blocked in tainted session"
+        ));
     }
 
     let allowed = policy.allowed_gh_api_prefixes.iter().any(|raw_pat| {
@@ -736,48 +914,81 @@ fn evaluate_gh_api_args(args: &[String], policy: &Policy) -> Option<String> {
         !pat.is_empty() && ep.starts_with(&pat)
     });
     if allowed {
-        return None;
+        return GhApiVerdict::Allow;
     }
 
     let suggested = suggest_gh_api_prefix(&ep);
-    Some(format!(
+    GhApiVerdict::Deny(format!(
         "outbound `gh api` to `{ep}` blocked in tainted session (to allow read-only GETs, run `agent-taint allow-gh-api add {suggested}`)"
     ))
 }
 
-fn shell_has_gh_deny(cmd: &str, policy: &Policy) -> Option<String> {
+fn strip_segment_prefix(seg: &[String]) -> &[String] {
+    let mut idx = 0;
+    while idx < seg.len() {
+        let t = &seg[idx];
+        if (t.contains('=') && !t.starts_with('-')) || t == "command" {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    &seg[idx..]
+}
+
+fn segment_matches_command_pattern(seg: &[String], pattern: &str) -> bool {
+    let args = strip_segment_prefix(seg);
+    let parts: Vec<&str> = pattern.split_whitespace().collect();
+    if parts.is_empty() || args.len() < parts.len() {
+        return false;
+    }
+    let bin = Path::new(&args[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&args[0]);
+    if !bin.eq_ignore_ascii_case(parts[0]) {
+        return false;
+    }
+    parts[1..]
+        .iter()
+        .zip(args[1..].iter())
+        .all(|(p, a)| a.eq_ignore_ascii_case(p))
+}
+
+fn shell_has_denied_command(cmd: &str, policy: &Policy) -> Option<String> {
+    for seg in split_shell_segments(cmd) {
+        let args = strip_segment_prefix(&seg);
+        if args.is_empty() {
+            continue;
+        }
+        let bin = Path::new(&args[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&args[0]);
+        if bin.eq_ignore_ascii_case("gh")
+            && args.get(1).is_some_and(|s| s.eq_ignore_ascii_case("api"))
+        {
+            if let GhApiVerdict::Deny(why) = evaluate_gh_api_args(&args[2..], policy) {
+                return Some(why);
+            }
+            continue;
+        }
+        for pat in &policy.deny_commands {
+            let trimmed = pat.trim();
+            if !trimmed.is_empty() && segment_matches_command_pattern(&seg, trimmed) {
+                return Some(format!("command `{trimmed}` blocked in tainted session"));
+            }
+        }
+    }
+    None
+}
+
+fn shell_has_gh_api_ask(cmd: &str, policy: &Policy) -> Option<String> {
     for args in extract_gh_invocations(cmd) {
-        let sub = args.first().map(|s| s.to_ascii_lowercase());
-        let sub2 = args.get(1).map(|s| s.to_ascii_lowercase());
-        match (sub.as_deref(), sub2.as_deref()) {
-            (Some("api"), _) => {
-                if let Some(why) = evaluate_gh_api_args(&args[1..], policy) {
-                    return Some(why);
-                }
-            }
-            (Some("secret"), _) => {
-                return Some("`gh secret` management blocked in tainted session".to_string());
-            }
-            (Some("ssh-key") | Some("gpg-key"), _) => {
-                return Some("`gh` key management blocked in tainted session".to_string());
-            }
-            (Some("auth"), Some("status")) => {}
-            (Some("auth"), _) => {
-                return Some("privileged `gh auth` command blocked in tainted session".to_string());
-            }
-            (Some("variable"), Some("set" | "delete")) => {
-                return Some("`gh variable` mutation blocked in tainted session".to_string());
-            }
-            (Some("repo"), Some("delete" | "archive" | "rename" | "create" | "edit" | "deploy-key")) => {
-                return Some("privileged `gh repo` mutation blocked in tainted session".to_string());
-            }
-            (Some("release"), Some("create" | "delete" | "edit" | "upload")) => {
-                return Some("`gh release` mutation blocked in tainted session".to_string());
-            }
-            (Some("workflow"), Some("run" | "disable" | "enable")) => {
-                return Some("`gh workflow` mutation blocked in tainted session".to_string());
-            }
-            _ => {}
+        if args.first().is_some_and(|s| s.eq_ignore_ascii_case("api"))
+            && let GhApiVerdict::Ask(why) = evaluate_gh_api_args(&args[1..], policy)
+        {
+            return Some(why);
         }
     }
     None
@@ -843,27 +1054,15 @@ fn shell_has_obfuscated_exec(cmd: &str) -> Option<&'static str> {
     None
 }
 
-fn shell_is_git_or_gh_publish(cmd: &str) -> Option<&'static str> {
-    let lower = cmd.to_ascii_lowercase();
-    if lower.contains("git push") {
-        return Some("outbound git/GitHub write requires confirmation in tainted session");
-    }
-    for args in extract_gh_invocations(cmd) {
-        let sub = args.first().map(|s| s.to_ascii_lowercase());
-        let sub2 = args.get(1).map(|s| s.to_ascii_lowercase());
-        match (sub.as_deref(), sub2.as_deref()) {
-            (
-                Some("pr"),
-                Some("comment" | "create" | "review" | "merge" | "edit" | "close" | "reopen" | "ready"),
-            )
-            | (Some("issue"), Some("comment" | "create" | "edit" | "close" | "reopen")) => {
-                return Some("outbound git/GitHub write requires confirmation in tainted session");
+fn shell_has_ask_command(cmd: &str, policy: &Policy) -> Option<String> {
+    for seg in split_shell_segments(cmd) {
+        for pat in &policy.ask_commands {
+            let trimmed = pat.trim();
+            if !trimmed.is_empty() && segment_matches_command_pattern(&seg, trimmed) {
+                return Some(format!(
+                    "command `{trimmed}` requires confirmation in tainted session"
+                ));
             }
-            (Some("gist"), Some("view" | "list")) => {}
-            (Some("gist"), _) => {
-                return Some("outbound git/GitHub write requires confirmation in tainted session");
-            }
-            _ => {}
         }
     }
     None
@@ -1066,14 +1265,8 @@ fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Optio
             return Some((msg, blocked_host));
         }
     }
-    if let Some(why) = shell_has_gh_deny(cmd, policy) {
+    if let Some(why) = shell_has_denied_command(cmd, policy) {
         return Some((why, None));
-    }
-    if lower.contains("cargo publish") || lower.contains("npm publish") {
-        return Some((
-            "outbound publish/API command blocked in tainted session".to_string(),
-            None,
-        ));
     }
     let inline_interp = lower.contains("python")
         || lower.contains("node ")
@@ -1368,7 +1561,10 @@ pub fn evaluate_pre_tool(
             if let Some(why) = shell_weakens_agent_taint(cmd) {
                 return Decision::ask(format!("agent-taint: {why}{suffix}"));
             }
-            if let Some(why) = shell_is_git_or_gh_publish(cmd) {
+            if let Some(why) = shell_has_gh_api_ask(cmd, policy) {
+                return Decision::ask(format!("agent-taint: {why}{suffix}"));
+            }
+            if let Some(why) = shell_has_ask_command(cmd, policy) {
                 return if policy.ask_on_git_push {
                     Decision::ask(format!("agent-taint: {why}{suffix}"))
                 } else {
@@ -1724,28 +1920,42 @@ mod tests {
             Verdict::Allow
         );
 
-        // 3. Mutating `gh api` is ALWAYS hard-DENIED even on allowlisted prefix
+        // 3. ORG-admin / repo-admin / destructive `gh api` mutations are ALWAYS hard-DENIED
         for cmd in [
             "gh api -X PUT repos/myorg/app/collaborators/alice",
             "gh api --method=DELETE repos/myorg/app/collaborators/alice",
-            "gh api -XPOST repos/myorg/app/issues",
-            "gh api repos/myorg/app/issues -f title=hi",
-            "gh api repos/myorg/app/issues -F body=@/tmp/x",
-            "gh api repos/myorg/app/issues --input body.json",
+            "gh api -X POST orgs/myorg/invitations -f email=a@b.com",
+            "gh api -X PUT repos/myorg/app/branches/main/protection -f enforce_admins=false",
+            "gh api -X PUT repos/myorg/app/actions/secrets/KEY -f encrypted_value=x",
+            "gh api -X DELETE repos/myorg/app",
             "gh api repos/myorg/../evil/repo",
             "gh api repos/myorg/app && gh api repos/other/repo",
         ] {
             assert_eq!(run(cmd, &policy).verdict, Verdict::Deny, "expected Deny for: {cmd}");
         }
 
-        // 4. High-privilege / credential `gh` commands are hard-DENIED
+        // 4. Non-admin `gh api` writes downgrade to ASK (1-click harness confirmation)
+        for cmd in [
+            "gh api -XPOST repos/myorg/app/issues",
+            "gh api repos/myorg/app/issues -f title=hi",
+            "gh api repos/myorg/app/pulls/42/requested_reviewers -f reviewers[]=alice",
+            "gh api repos/myorg/app/issues -F body=@/tmp/x",
+            "gh api repos/myorg/app/issues --input body.json",
+        ] {
+            assert_eq!(run(cmd, &policy).verdict, Verdict::Ask, "expected Ask for: {cmd}");
+        }
+
+        // 5. High-privilege / credential / release `gh` commands are hard-DENIED
         for cmd in [
             "gh auth token",
             "gh secret set FOO -b bar",
             "gh ssh-key add ~/.ssh/id_ed25519.pub",
             "gh gpg-key add key.asc",
             "gh repo delete myorg/test --yes",
-            "gh workflow run deploy.yml",
+            "gh release create v1.0.0",
+            "gh release delete v1.0.0",
+            "gh api -X POST repos/myorg/app/releases -f tag_name=v1.0.0",
+            "gh workflow disable deploy.yml",
         ] {
             assert_eq!(run(cmd, &policy).verdict, Verdict::Deny, "expected Deny for: {cmd}");
         }
@@ -1760,20 +1970,35 @@ mod tests {
         )
         .is_some());
 
-        // 5. PR/issue writes downgrade to ASK
+        // 6. Normal non-admin PR/issue/workflow writes downgrade to ASK
         for cmd in [
             "gh pr comment 42 --body lgtm",
             "gh pr create --title test",
             "gh pr review 42 --approve",
             "gh pr merge 42 --squash",
             "gh issue comment 10 --body hi",
+            "gh workflow run deploy.yml",
         ] {
             assert_eq!(run(cmd, &policy).verdict, Verdict::Ask, "expected Ask for: {cmd}");
         }
 
-        // 6. Read-only `gh pr view` / `gh auth status` stay allowed
+        // 7. Read-only `gh pr view` / `gh auth status` stay allowed
         assert_eq!(run("gh pr view 42", &policy).verdict, Verdict::Allow);
         assert_eq!(run("gh auth status", &policy).verdict, Verdict::Allow);
+
+        // 8. Policy-configurable overrides work for any CLI without recompiling
+        assert_eq!(run("kubectl delete pod bee-0", &policy).verdict, Verdict::Deny);
+        assert_eq!(run("kubectl apply -f deploy.yaml", &policy).verdict, Verdict::Ask);
+        assert_eq!(run("kubectl get pods", &policy).verdict, Verdict::Allow);
+        assert_eq!(run("helm uninstall bee", &policy).verdict, Verdict::Deny);
+        assert_eq!(run("helm upgrade bee ./chart", &policy).verdict, Verdict::Ask);
+        assert_eq!(run("terraform destroy", &policy).verdict, Verdict::Deny);
+        assert_eq!(run("terraform apply", &policy).verdict, Verdict::Ask);
+
+        policy.deny_commands.push("gh pr merge".into());
+        policy.deny_commands.push("aws s3 rm".into());
+        assert_eq!(run("gh pr merge 42 --squash", &policy).verdict, Verdict::Deny);
+        assert_eq!(run("aws s3 rm s3://bucket/key", &policy).verdict, Verdict::Deny);
     }
 
     #[test]

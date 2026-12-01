@@ -4,7 +4,7 @@
 [![CI](https://github.com/darkobas2/agent-taint/actions/workflows/ci.yml/badge.svg)](https://github.com/darkobas2/agent-taint/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](Cargo.toml)
 
-Runtime session taint-tracking guard for AI coding agents (**Claude Code**, **Antigravity**, **OpenCode**).
+Runtime session taint-tracking guard for AI coding agents (**Claude Code**, **Cursor**, **VS Code / Copilot**, **Antigravity**, **OpenCode**).
 
 Instead of trying to regex-detect prompt injection text, `agent-taint` tracks **information flow** per session: once untrusted external content enters the context, it tightens what later tool calls are allowed — breaking the *untrusted input + credentials + network egress* lethal trifecta.
 
@@ -49,6 +49,8 @@ cargo install agent-taint
 
 # Install global PreToolUse + PostToolUse hooks for your harness:
 agent-taint install claude            # merges into ~/.claude/settings.json
+agent-taint install cursor            # merges into ~/.cursor/hooks.json (failClosed)
+agent-taint install vscode            # installs ~/.copilot/hooks/agent-taint.json (VS Code / Copilot)
 agent-taint install agy               # installs native plugin to ~/.gemini/config/plugins/agent-taint/
 agent-taint install opencode          # installs plugin to ~/.config/opencode/plugins/agent-taint.ts
 

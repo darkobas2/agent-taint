@@ -27,6 +27,8 @@ pub struct AuditEntry {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
 }
 
 pub fn audit_log_path(state_dir: &Path) -> PathBuf {
@@ -154,6 +156,7 @@ pub fn record_taint(
     audit_only: bool,
     cwd: Option<String>,
     detail: Option<String>,
+    skill: Option<String>,
 ) {
     append_audit(
         state_dir,
@@ -169,6 +172,7 @@ pub fn record_taint(
             reason: reason.to_string(),
             cwd,
             detail,
+            skill,
         },
     );
 }
@@ -184,6 +188,7 @@ pub fn record_block(
     audit_only: bool,
     cwd: Option<String>,
     detail: Option<String>,
+    skill: Option<String>,
 ) {
     append_audit(
         state_dir,
@@ -199,6 +204,7 @@ pub fn record_block(
             reason: reason.to_string(),
             cwd,
             detail,
+            skill,
         },
     );
 }
@@ -256,6 +262,18 @@ pub struct BlockItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SkillActivityItem {
+    pub skill: String,
+    pub events: usize,
+    pub taints: usize,
+    pub blocks: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ReviewSummary {
     pub audit_log: String,
     pub total_events: usize,
@@ -264,6 +282,8 @@ pub struct ReviewSummary {
     pub blocked_hosts: Vec<CountItem>,
     pub blocked_gh_api_prefixes: Vec<CountItem>,
     pub other_blocks: Vec<BlockItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skill_activity: Vec<SkillActivityItem>,
 }
 
 fn format_example(cwd: Option<&str>, detail: Option<&str>) -> Option<String> {
@@ -301,10 +321,39 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
     let mut other_taints: BTreeMap<(String, String), (usize, Vec<String>)> = BTreeMap::new();
     let mut host_counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
     let mut gh_api_counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    #[derive(Default)]
+    struct SkillAgg {
+        events: usize,
+        taints: usize,
+        blocks: usize,
+        tools: BTreeSet<String>,
+        hosts: BTreeSet<String>,
+    }
+
     let mut other_blocks: BTreeMap<(String, String, String), (usize, Vec<String>)> =
         BTreeMap::new();
+    let mut skill_map: BTreeMap<String, SkillAgg> = BTreeMap::new();
 
     for e in entries {
+        if let Some(ref skill) = e.skill
+            && !skill.trim().is_empty()
+        {
+            let slot = skill_map.entry(skill.clone()).or_default();
+            slot.events += 1;
+            if e.phase == "post" {
+                slot.taints += 1;
+            } else if e.phase == "pre" {
+                slot.blocks += 1;
+            }
+            if !e.tool.is_empty() {
+                slot.tools.insert(e.tool.clone());
+            }
+            if let Some(ref host) = e.target_host
+                && is_valid_host(host)
+            {
+                slot.hosts.insert(host.clone());
+            }
+        }
         let short_cwd = e
             .cwd
             .as_deref()
@@ -401,6 +450,17 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
                 examples,
             })
             .collect(),
+        skill_activity: skill_map
+            .into_iter()
+            .map(|(skill, agg)| SkillActivityItem {
+                skill,
+                events: agg.events,
+                taints: agg.taints,
+                blocks: agg.blocks,
+                tools: agg.tools.into_iter().collect(),
+                hosts: agg.hosts.into_iter().collect(),
+            })
+            .collect(),
     }
 }
 
@@ -486,6 +546,21 @@ pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
             for ex in &item.examples {
                 let _ = writeln!(out, "      e.g. {ex}");
             }
+        }
+        out.push('\n');
+    }
+
+    if !summary.skill_activity.is_empty() {
+        let _ = writeln!(out, "Skill activity (observed):");
+        for item in &summary.skill_activity {
+            let mut details = vec![format!("{} taint(s), {} block(s)", item.taints, item.blocks)];
+            if !item.tools.is_empty() {
+                details.push(format!("tools: {}", item.tools.join(", ")));
+            }
+            if !item.hosts.is_empty() {
+                details.push(format!("hosts: {}", item.hosts.join(", ")));
+            }
+            let _ = writeln!(out, "  {} ({}x) — {}", item.skill, item.events, details.join("; "));
         }
         out.push('\n');
     }
@@ -819,6 +894,7 @@ mod tests {
                 reason: "shell command retrieves external git/GitHub content".into(),
                 cwd: Some("/tmp/repo-a".into()),
                 detail: Some("gh pr view 123".into()),
+                skill: Some("pr-review".into()),
             },
             AuditEntry {
                 timestamp_unix: 2,
@@ -832,6 +908,7 @@ mod tests {
                 reason: "agent-taint: BLOCKED (outbound publish/API command blocked in tainted session) (session `s1` tainted via `Bash` [1 event(s)]; or lift once with `agent-taint clear s1`)".into(),
                 cwd: Some("/tmp/repo-a".into()),
                 detail: Some("cargo publish".into()),
+                skill: Some("pr-review".into()),
             },
             AuditEntry {
                 timestamp_unix: 3,
@@ -845,6 +922,7 @@ mod tests {
                 reason: "agent-taint: BLOCKED (network egress (`curl`) to untrusted host `${levels` blocked in tainted session) (session `s1` tainted via `Bash` [1 event(s)])".into(),
                 cwd: None,
                 detail: None,
+                skill: None,
             },
             AuditEntry {
                 timestamp_unix: 4,
@@ -858,6 +936,7 @@ mod tests {
                 reason: "agent-taint: BLOCKED (network egress (`wget`) to untrusted host `198.51.100.10` blocked in tainted session) (session `s1` tainted via `Bash` [1 event(s)])".into(),
                 cwd: Some("/tmp/repo-b".into()),
                 detail: Some("wget http://198.51.100.10/status".into()),
+                skill: Some("pr-review".into()),
             },
         ];
 
@@ -873,6 +952,9 @@ mod tests {
             "Bash (deny) — outbound publish/API command blocked in tainted session (1x)"
         ));
         assert!(summary.contains("e.g. [/tmp/repo-a] cargo publish"));
+        assert!(summary.contains("Skill activity (observed):"));
+        assert!(summary.contains("pr-review (3x)"));
+        assert!(summary.contains("hosts: 198.51.100.10"));
     }
 
     #[test]
@@ -905,6 +987,7 @@ mod tests {
                 reason: "MCP tool".into(),
                 cwd: Some("/tmp/proj".into()),
                 detail: None,
+                skill: None,
             });
         }
         let mut pol = Policy::default();

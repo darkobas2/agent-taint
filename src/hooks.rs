@@ -235,6 +235,49 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
     }
 }
 
+/// Detect when a tool call activates a skill (either via the `Skill` tool or by reading a `SKILL.md`).
+pub fn detect_skill_activation(inv: &ToolInvocation) -> Option<String> {
+    let tool_l = inv.tool_name.to_ascii_lowercase();
+    if tool_l == "skill" || tool_l == "invoke_skill" {
+        for k in ["skill", "name", "skill_name"] {
+            if let Some(s) = inv.args.get(k).and_then(|v| v.as_str()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        return None;
+    }
+    if matches!(
+        tool_l.as_str(),
+        "read" | "read_file" | "view_file" | "open_file"
+    ) {
+        for k in [
+            "file_path",
+            "filePath",
+            "Path",
+            "path",
+            "AbsolutePath",
+            "TargetFile",
+        ] {
+            if let Some(p) = inv.args.get(k).and_then(|v| v.as_str()) {
+                let norm = p.replace('\\', "/");
+                if norm.ends_with("/SKILL.md")
+                    && let Some(parent) = Path::new(&norm)
+                        .parent()
+                        .and_then(|d| d.file_name())
+                        .and_then(|s| s.to_str())
+                    && !parent.is_empty()
+                {
+                    return Some(parent.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn run_hook(
     harness: HookHarness,
     phase: HookPhase,
@@ -248,6 +291,13 @@ pub fn run_hook(
         HookPhase::Post => {
             let mut state = load_session(state_dir, &session_id);
             let mut dirty = false;
+
+            if let Some(skill) = detect_skill_activation(&inv)
+                && state.active_skill.as_deref() != Some(skill.as_str())
+            {
+                state.active_skill = Some(skill);
+                dirty = true;
+            }
 
             if let Some(reason) = classify_taint_source(&inv, policy) {
                 let detail = if policy.audit_omit_detail {
@@ -264,6 +314,7 @@ pub fn run_hook(
                     policy.audit_only,
                     inv.cwd.clone(),
                     detail,
+                    state.active_skill.clone(),
                 );
                 state.tainted = true;
                 state.taint_events.push(TaintEvent {
@@ -292,6 +343,12 @@ pub fn run_hook(
         }
         HookPhase::Pre => {
             let mut state = load_session(state_dir, &session_id);
+            if let Some(skill) = detect_skill_activation(&inv)
+                && state.active_skill.as_deref() != Some(skill.as_str())
+            {
+                state.active_skill = Some(skill);
+                let _ = save_session(state_dir, &state);
+            }
             let mut decision = evaluate_pre_tool(&state, &inv, policy);
 
             if decision.verdict != Verdict::Allow
@@ -327,6 +384,7 @@ pub fn run_hook(
                     policy.audit_only,
                     inv.cwd.clone(),
                     detail,
+                    state.active_skill.clone(),
                 );
                 if policy.audit_only {
                     if harness == HookHarness::Agy {
@@ -571,5 +629,35 @@ mod tests {
         );
         let d2 = evaluate_pre_tool(&tainted, &write_inv, &policy);
         assert_eq!(d2.verdict, Verdict::Deny);
+    }
+
+    #[test]
+    fn detect_skill_activation_handles_skill_tool_and_skill_md_reads() {
+        let skill_call = ToolInvocation {
+            tool_name: "Skill".into(),
+            args: json!({"skill": "grafana-backup"}),
+            cwd: None,
+        };
+        assert_eq!(
+            detect_skill_activation(&skill_call).as_deref(),
+            Some("grafana-backup")
+        );
+
+        let read_skill = ToolInvocation {
+            tool_name: "Read".into(),
+            args: json!({"file_path": "/repo/.claude/skills/bee-status/SKILL.md"}),
+            cwd: None,
+        };
+        assert_eq!(
+            detect_skill_activation(&read_skill).as_deref(),
+            Some("bee-status")
+        );
+
+        let regular_read = ToolInvocation {
+            tool_name: "Read".into(),
+            args: json!({"file_path": "/repo/README.md"}),
+            cwd: None,
+        };
+        assert!(detect_skill_activation(&regular_read).is_none());
     }
 }

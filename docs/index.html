@@ -587,7 +587,7 @@
     <section class="hero">
       <div class="container">
         <div class="eyebrow">
-          <span>v0.3.4</span> · Open Source (MIT / Apache-2.0) · Single Rust Binary
+          <span>v0.3.5</span> · Open Source (MIT / Apache-2.0) · Single Rust Binary
         </div>
         <h1>Stop prompt-injected AI coding agents from stealing your secrets.</h1>
         <p class="lead">
@@ -603,14 +603,14 @@
 
         <div class="install-box" aria-label="Quick install commands">
           <div class="install-tabs" role="tablist">
-            <button class="install-tab active" role="tab" aria-selected="true" data-cmd="cargo install agent-taint &amp;&amp; agent-taint install claude">Claude Code</button>
-            <button class="install-tab" role="tab" aria-selected="false" data-cmd="cargo install agent-taint &amp;&amp; agent-taint install cursor">Cursor</button>
-            <button class="install-tab" role="tab" aria-selected="false" data-cmd="cargo install agent-taint &amp;&amp; agent-taint install vscode">VS Code / Copilot</button>
-            <button class="install-tab" role="tab" aria-selected="false" data-cmd="cargo install agent-taint &amp;&amp; agent-taint install agy">Antigravity</button>
-            <button class="install-tab" role="tab" aria-selected="false" data-cmd="cargo install agent-taint &amp;&amp; agent-taint install opencode">OpenCode</button>
+            <button class="install-tab active" role="tab" aria-selected="true" data-cmd="curl -fsSL https://raw.githubusercontent.com/darkobas2/agent-taint/main/install.sh | bash &amp;&amp; agent-taint install claude">Claude Code</button>
+            <button class="install-tab" role="tab" aria-selected="false" data-cmd="curl -fsSL https://raw.githubusercontent.com/darkobas2/agent-taint/main/install.sh | bash &amp;&amp; agent-taint install cursor">Cursor</button>
+            <button class="install-tab" role="tab" aria-selected="false" data-cmd="curl -fsSL https://raw.githubusercontent.com/darkobas2/agent-taint/main/install.sh | bash &amp;&amp; agent-taint install vscode">VS Code / Copilot</button>
+            <button class="install-tab" role="tab" aria-selected="false" data-cmd="curl -fsSL https://raw.githubusercontent.com/darkobas2/agent-taint/main/install.sh | bash &amp;&amp; agent-taint install agy">Antigravity</button>
+            <button class="install-tab" role="tab" aria-selected="false" data-cmd="curl -fsSL https://raw.githubusercontent.com/darkobas2/agent-taint/main/install.sh | bash &amp;&amp; agent-taint install opencode">OpenCode</button>
           </div>
           <div class="install-cmd-row">
-            <code class="install-cmd"><span class="prompt">$</span><span id="install-text">cargo install agent-taint &amp;&amp; agent-taint install claude</span></code>
+            <code class="install-cmd"><span class="prompt">$</span><span id="install-text">curl -fsSL https://raw.githubusercontent.com/darkobas2/agent-taint/main/install.sh | bash &amp;&amp; agent-taint install claude</span></code>
             <button class="copy-btn" id="copy-btn" type="button">Copy</button>
           </div>
         </div>
@@ -702,7 +702,7 @@
             <h3>agent-taint</h3>
             <p>
               Tracks untrusted input and credential reads per session, enforcing fail-closed policies
-              and optional kernel-level <code>bwrap</code> OS sandboxing.
+              and optional kernel-level OS sandboxing (Linux <code>bwrap</code> &amp; macOS Seatbelt).
             </p>
             <ul>
               <li>Forward &amp; reverse trifecta: untrusted input blocks secrets, secret reads block egress</li>
@@ -775,7 +775,7 @@
               <li><code>agent-taint</code> &amp; <code>agent-gate</code> Rust CLIs</li>
               <li>All 5 harnesses (Claude, Cursor, VS Code, Antigravity, OpenCode)</li>
               <li>Local <code>policy.json</code> &amp; per-repo profiles</li>
-              <li>Bubblewrap (<code>bwrap</code>) kernel OS sandbox</li>
+              <li>Kernel OS sandbox (Linux <code>bwrap</code> &amp; macOS Seatbelt)</li>
               <li>Audit mode &amp; interactive <code>/taint-review</code></li>
             </ul>
             <a href="https://github.com/darkobas2/agent-taint" class="btn btn-secondary">Install from GitHub</a>

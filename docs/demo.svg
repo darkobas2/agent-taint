@@ -48,7 +48,7 @@
   </g>
 
   <g class="s2">
-    <text x="22" y="146" class="mono"><tspan class="muted">2.</tspan> gh issue view 42 --repo stranger/repo</text>
+    <text x="22" y="146" class="mono"><tspan class="muted">2.</tspan> WebFetch https://blog.example/fix-build-error</text>
     <text x="640" y="146" class="mono warn">[SESSION TAINTED]</text>
     <text x="40" y="164" class="detail">Bash — shell command retrieves external git/GitHub content</text>
   </g>

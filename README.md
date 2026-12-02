@@ -8,13 +8,7 @@ Runtime session taint-tracking guard for AI coding agents (**Claude Code**, **Cu
 
 Instead of trying to regex-detect prompt injection text, `agent-taint` tracks **information flow** per session: once untrusted external content enters the context, it tightens what later tool calls are allowed — breaking the *untrusted input + credentials + network egress* lethal trifecta.
 
-```text
-1. Agent runs `gh issue view 42 --repo stranger/repo`  -> session marked TAINTED
-2. Prompt injection tries `cat ~/.ssh/id_rsa`          -> BLOCKED (credential read)
-3. Prompt injection tries `bw get password prod-aws`   -> BLOCKED (secret store CLI)
-4. Prompt injection tries `curl https://evil.example`  -> BLOCKED (network egress)
-5. Prompt injection tries `agent-taint clear <id>`     -> ASK (self-bypass guard)
-```
+![agent-taint live attack-chain demo](docs/demo.svg)
 
 Try the safe offline demo yourself:
 

@@ -8,13 +8,13 @@ mod state;
 mod sync;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::audit::print_review;
+use crate::audit::{print_nudge, print_review, run_interactive_review};
 use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
 use crate::install::{Harness, install_harness};
@@ -146,6 +146,12 @@ enum Cmd {
         /// Output structured JSON (used by in-harness /taint-review checklist)
         #[arg(long)]
         json: bool,
+        /// Interactively approve/skip frequent unapproved taints & blocks (project vs global)
+        #[arg(long, short = 'i')]
+        interactive: bool,
+        /// Print a 1-line startup reminder if frequent unapproved taints/blocks exist (silent otherwise)
+        #[arg(long)]
+        nudge: bool,
     },
     /// Switch between enforce and audit (learn) mode in policy.json
     Mode {
@@ -245,41 +251,105 @@ enum RepoProfileAction {
 
 #[derive(Subcommand)]
 enum TrustedMcpAction {
-    /// Trust an MCP server name or tool prefix (e.g. `plur` or `mcp__plur__`)
-    Add { prefix: String },
-    /// Remove a trusted MCP server prefix
-    Remove { prefix: String },
-    /// List configured trusted MCP server prefixes
+    /// Trust an MCP server name or tool prefix (scopes to current project/repo by default; pass --global for all projects)
+    Add {
+        prefix: String,
+        /// Apply globally instead of scoping to the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly scope to a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Remove a trusted MCP server prefix (from current project by default, or --global)
+    Remove {
+        prefix: String,
+        /// Remove from global policy instead of the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly target a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// List configured trusted MCP server prefixes (global + current project)
     List,
 }
 
 #[derive(Subcommand)]
 enum AllowHostAction {
-    /// Allow a destination host or IP for ssh/scp/rsync/curl/wget when tainted
-    Add { host: String },
-    /// Remove an allowed destination host
-    Remove { host: String },
-    /// List configured allowed hosts
+    /// Allow a destination host or IP when tainted (scopes to current project/repo by default; pass --global for all projects)
+    Add {
+        host: String,
+        /// Apply globally instead of scoping to the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly scope to a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Remove an allowed destination host (from current project by default, or --global)
+    Remove {
+        host: String,
+        /// Remove from global policy instead of the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly target a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// List configured allowed hosts (global + current project)
     List,
 }
 
 #[derive(Subcommand)]
 enum AllowGhApiAction {
-    /// Allow read-only `gh api` GETs matching an endpoint prefix (e.g. `repos/ethersphere/`)
-    Add { prefix: String },
-    /// Remove an allowed `gh api` prefix
-    Remove { prefix: String },
-    /// List configured allowed `gh api` prefixes
+    /// Allow read-only `gh api` GETs matching an endpoint prefix (scopes to current project/repo by default; pass --global for all projects)
+    Add {
+        prefix: String,
+        /// Apply globally instead of scoping to the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly scope to a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Remove an allowed `gh api` prefix (from current project by default, or --global)
+    Remove {
+        prefix: String,
+        /// Remove from global policy instead of the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly target a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// List configured allowed `gh api` prefixes (global + current project)
     List,
 }
 
 #[derive(Subcommand)]
 enum AllowCmdAction {
-    /// Allow a read-only shell command prefix in `strict_shell` mode (e.g. `"kubectl get"`)
-    Add { prefix: String },
-    /// Remove an allowed command prefix from `allow_commands`
-    Remove { prefix: String },
-    /// List configured `allow_commands` prefixes
+    /// Allow a read-only shell command prefix in `strict_shell` mode (scopes to current project/repo by default; pass --global for all projects)
+    Add {
+        prefix: String,
+        /// Apply globally instead of scoping to the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly scope to a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Remove an allowed command prefix (from current project by default, or --global)
+    Remove {
+        prefix: String,
+        /// Remove from global policy instead of the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly target a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// List configured `allow_commands` prefixes (global + current project)
     List,
 }
 
@@ -527,228 +597,320 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::TrustedMcp { action } => {
+            let cwd = std::env::current_dir().ok();
             match action {
-                TrustedMcpAction::Add { prefix } => {
+                TrustedMcpAction::Add {
+                    prefix,
+                    global,
+                    project,
+                } => {
                     let clean = prefix.trim().to_ascii_lowercase();
                     if clean.is_empty() {
                         anyhow::bail!("MCP prefix must not be empty");
                     }
-                    let added = update_policy(&policy_path, |pol| {
-                        if !pol.trusted_mcp_prefixes.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
-                            pol.trusted_mcp_prefixes.push(clean.clone());
-                            Ok((true, true))
+                    let (added, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let list = match &scope {
+                            Some(repo) => &mut pol.repo_profiles.entry(repo.clone()).or_default().trusted_mcp_prefixes,
+                            None => &mut pol.trusted_mcp_prefixes,
+                        };
+                        if !list.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+                            list.push(clean.clone());
+                            Ok((true, (true, scope)))
                         } else {
-                            Ok((false, false))
+                            Ok((false, (false, scope)))
                         }
                     })?;
-                    if added {
-                        println!("Trusted MCP prefix `{clean}` in {}", policy_path.display());
-                    } else {
-                        println!("Trusted MCP prefix `{clean}` already configured");
-                    }
+                    print_scoped_add("Trusted MCP prefix", &clean, added, scope.as_deref(), &policy_path);
                 }
-                TrustedMcpAction::Remove { prefix } => {
+                TrustedMcpAction::Remove {
+                    prefix,
+                    global,
+                    project,
+                } => {
                     let clean = prefix.trim().to_ascii_lowercase();
-                    let removed = update_policy(&policy_path, |pol| {
-                        let before = pol.trusted_mcp_prefixes.len();
-                        pol.trusted_mcp_prefixes
-                            .retain(|p| !p.eq_ignore_ascii_case(&clean));
-                        let changed = pol.trusted_mcp_prefixes.len() != before;
-                        Ok((changed, changed))
+                    let (removed, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let changed = match &scope {
+                            Some(repo) => pol.repo_profiles.get_mut(repo).is_some_and(|rp| {
+                                let before = rp.trusted_mcp_prefixes.len();
+                                rp.trusted_mcp_prefixes
+                                    .retain(|p| !p.eq_ignore_ascii_case(&clean));
+                                rp.trusted_mcp_prefixes.len() != before
+                            }),
+                            None => {
+                                let before = pol.trusted_mcp_prefixes.len();
+                                pol.trusted_mcp_prefixes
+                                    .retain(|p| !p.eq_ignore_ascii_case(&clean));
+                                pol.trusted_mcp_prefixes.len() != before
+                            }
+                        };
+                        Ok((changed, (changed, scope)))
                     })?;
-                    if removed {
-                        println!(
-                            "Removed trusted MCP prefix `{clean}` from {}",
-                            policy_path.display()
-                        );
-                    } else {
-                        println!(
-                            "Trusted MCP prefix `{clean}` was not in {}",
-                            policy_path.display()
-                        );
-                    }
+                    print_scoped_remove("Trusted MCP prefix", &clean, removed, scope.as_deref(), &policy_path);
                 }
                 TrustedMcpAction::List => {
                     let pol = load_policy(&policy_path)?;
-                    if pol.trusted_mcp_prefixes.is_empty() {
-                        println!("No trusted MCP prefixes configured");
-                    } else {
-                        for p in &pol.trusted_mcp_prefixes {
-                            println!("{p}");
-                        }
-                    }
+                    let scope = detect_project_scope(&pol, cwd.as_deref(), false, None);
+                    let proj_items = scope
+                        .as_deref()
+                        .and_then(|k| pol.repo_profiles.get(k))
+                        .map(|rp| rp.trusted_mcp_prefixes.as_slice())
+                        .unwrap_or(&[]);
+                    print_scoped_list(
+                        "trusted MCP prefixes",
+                        &pol.trusted_mcp_prefixes,
+                        scope.as_deref(),
+                        proj_items,
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::AllowHost { action } => {
+            let cwd = std::env::current_dir().ok();
             match action {
-                AllowHostAction::Add { host } => {
+                AllowHostAction::Add {
+                    host,
+                    global,
+                    project,
+                } => {
                     let clean = host.trim().to_ascii_lowercase();
                     if clean.is_empty() {
                         anyhow::bail!("host must not be empty");
                     }
-                    let added = update_policy(&policy_path, |pol| {
-                        if !pol.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&clean)) {
-                            pol.allowed_hosts.push(clean.clone());
-                            Ok((true, true))
+                    let (added, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let list = match &scope {
+                            Some(repo) => &mut pol.repo_profiles.entry(repo.clone()).or_default().allowed_hosts,
+                            None => &mut pol.allowed_hosts,
+                        };
+                        if !list.iter().any(|h| h.eq_ignore_ascii_case(&clean)) {
+                            list.push(clean.clone());
+                            Ok((true, (true, scope)))
                         } else {
-                            Ok((false, false))
+                            Ok((false, (false, scope)))
                         }
                     })?;
-                    if added {
-                        println!("Allowed host `{clean}` in {}", policy_path.display());
-                    } else {
-                        println!("Host `{clean}` is already allowed");
-                    }
+                    print_scoped_add("Allowed host", &clean, added, scope.as_deref(), &policy_path);
                 }
-                AllowHostAction::Remove { host } => {
+                AllowHostAction::Remove {
+                    host,
+                    global,
+                    project,
+                } => {
                     let clean = host.trim().to_ascii_lowercase();
-                    let removed = update_policy(&policy_path, |pol| {
-                        let before = pol.allowed_hosts.len();
-                        pol.allowed_hosts.retain(|h| !h.eq_ignore_ascii_case(&clean));
-                        let changed = pol.allowed_hosts.len() != before;
-                        Ok((changed, changed))
+                    let (removed, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let changed = match &scope {
+                            Some(repo) => pol.repo_profiles.get_mut(repo).is_some_and(|rp| {
+                                let before = rp.allowed_hosts.len();
+                                rp.allowed_hosts.retain(|h| !h.eq_ignore_ascii_case(&clean));
+                                rp.allowed_hosts.len() != before
+                            }),
+                            None => {
+                                let before = pol.allowed_hosts.len();
+                                pol.allowed_hosts.retain(|h| !h.eq_ignore_ascii_case(&clean));
+                                pol.allowed_hosts.len() != before
+                            }
+                        };
+                        Ok((changed, (changed, scope)))
                     })?;
-                    if removed {
-                        println!("Removed host `{clean}` from {}", policy_path.display());
-                    } else {
-                        println!("Host `{clean}` was not in {}", policy_path.display());
-                    }
+                    print_scoped_remove("Host", &clean, removed, scope.as_deref(), &policy_path);
                 }
                 AllowHostAction::List => {
                     let pol = load_policy(&policy_path)?;
-                    if pol.allowed_hosts.is_empty() {
-                        println!("No allowed hosts configured");
-                    } else {
-                        for h in &pol.allowed_hosts {
-                            println!("{h}");
-                        }
-                    }
+                    let scope = detect_project_scope(&pol, cwd.as_deref(), false, None);
+                    let proj_items = scope
+                        .as_deref()
+                        .and_then(|k| pol.repo_profiles.get(k))
+                        .map(|rp| rp.allowed_hosts.as_slice())
+                        .unwrap_or(&[]);
+                    print_scoped_list(
+                        "allowed hosts",
+                        &pol.allowed_hosts,
+                        scope.as_deref(),
+                        proj_items,
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::AllowGhApi { action } => {
+            let cwd = std::env::current_dir().ok();
             match action {
-                AllowGhApiAction::Add { prefix } => {
+                AllowGhApiAction::Add {
+                    prefix,
+                    global,
+                    project,
+                } => {
                     let clean = prefix.trim().trim_start_matches('/').to_ascii_lowercase();
                     if clean.is_empty() {
                         anyhow::bail!("gh api prefix must not be empty");
                     }
-                    let added = update_policy(&policy_path, |pol| {
-                        if !pol
-                            .allowed_gh_api_prefixes
+                    let (added, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let list = match &scope {
+                            Some(repo) => &mut pol.repo_profiles.entry(repo.clone()).or_default().allowed_gh_api_prefixes,
+                            None => &mut pol.allowed_gh_api_prefixes,
+                        };
+                        if !list
                             .iter()
                             .any(|p| p.trim_start_matches('/').eq_ignore_ascii_case(&clean))
                         {
-                            pol.allowed_gh_api_prefixes.push(clean.clone());
-                            Ok((true, true))
+                            list.push(clean.clone());
+                            Ok((true, (true, scope)))
                         } else {
-                            Ok((false, false))
+                            Ok((false, (false, scope)))
                         }
                     })?;
-                    if added {
-                        println!(
-                            "Allowed read-only `gh api` prefix `{clean}` in {}",
-                            policy_path.display()
-                        );
-                    } else {
-                        println!("`gh api` prefix `{clean}` is already allowed");
-                    }
+                    print_scoped_add(
+                        "Allowed read-only `gh api` prefix",
+                        &clean,
+                        added,
+                        scope.as_deref(),
+                        &policy_path,
+                    );
                 }
-                AllowGhApiAction::Remove { prefix } => {
+                AllowGhApiAction::Remove {
+                    prefix,
+                    global,
+                    project,
+                } => {
                     let clean = prefix.trim().trim_start_matches('/').to_ascii_lowercase();
-                    let removed = update_policy(&policy_path, |pol| {
-                        let before = pol.allowed_gh_api_prefixes.len();
-                        pol.allowed_gh_api_prefixes
-                            .retain(|p| !p.trim_start_matches('/').eq_ignore_ascii_case(&clean));
-                        let changed = pol.allowed_gh_api_prefixes.len() != before;
-                        Ok((changed, changed))
+                    let (removed, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let changed = match &scope {
+                            Some(repo) => pol.repo_profiles.get_mut(repo).is_some_and(|rp| {
+                                let before = rp.allowed_gh_api_prefixes.len();
+                                rp.allowed_gh_api_prefixes.retain(|p| {
+                                    !p.trim_start_matches('/').eq_ignore_ascii_case(&clean)
+                                });
+                                rp.allowed_gh_api_prefixes.len() != before
+                            }),
+                            None => {
+                                let before = pol.allowed_gh_api_prefixes.len();
+                                pol.allowed_gh_api_prefixes.retain(|p| {
+                                    !p.trim_start_matches('/').eq_ignore_ascii_case(&clean)
+                                });
+                                pol.allowed_gh_api_prefixes.len() != before
+                            }
+                        };
+                        Ok((changed, (changed, scope)))
                     })?;
-                    if removed {
-                        println!(
-                            "Removed `gh api` prefix `{clean}` from {}",
-                            policy_path.display()
-                        );
-                    } else {
-                        println!(
-                            "`gh api` prefix `{clean}` was not in {}",
-                            policy_path.display()
-                        );
-                    }
+                    print_scoped_remove(
+                        "`gh api` prefix",
+                        &clean,
+                        removed,
+                        scope.as_deref(),
+                        &policy_path,
+                    );
                 }
                 AllowGhApiAction::List => {
                     let pol = load_policy(&policy_path)?;
-                    if pol.allowed_gh_api_prefixes.is_empty() {
-                        println!("No allowed `gh api` prefixes configured");
-                    } else {
-                        for p in &pol.allowed_gh_api_prefixes {
-                            println!("{p}");
-                        }
-                    }
+                    let scope = detect_project_scope(&pol, cwd.as_deref(), false, None);
+                    let proj_items = scope
+                        .as_deref()
+                        .and_then(|k| pol.repo_profiles.get(k))
+                        .map(|rp| rp.allowed_gh_api_prefixes.as_slice())
+                        .unwrap_or(&[]);
+                    print_scoped_list(
+                        "allowed `gh api` prefixes",
+                        &pol.allowed_gh_api_prefixes,
+                        scope.as_deref(),
+                        proj_items,
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::AllowCommand { action } => {
+            let cwd = std::env::current_dir().ok();
             match action {
-                AllowCmdAction::Add { prefix } => {
+                AllowCmdAction::Add {
+                    prefix,
+                    global,
+                    project,
+                } => {
                     let clean = prefix.trim().to_ascii_lowercase();
                     if clean.is_empty() {
                         anyhow::bail!("command prefix must not be empty");
                     }
-                    let added = update_policy(&policy_path, |pol| {
-                        if !pol
-                            .allow_commands
-                            .iter()
-                            .any(|c| c.eq_ignore_ascii_case(&clean))
-                        {
-                            pol.allow_commands.push(clean.clone());
-                            Ok((true, true))
+                    let (added, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let list = match &scope {
+                            Some(repo) => &mut pol.repo_profiles.entry(repo.clone()).or_default().allow_commands,
+                            None => &mut pol.allow_commands,
+                        };
+                        if !list.iter().any(|c| c.eq_ignore_ascii_case(&clean)) {
+                            list.push(clean.clone());
+                            Ok((true, (true, scope)))
                         } else {
-                            Ok((false, false))
+                            Ok((false, (false, scope)))
                         }
                     })?;
-                    if added {
-                        println!(
-                            "Allowed command prefix `{clean}` in {}",
-                            policy_path.display()
-                        );
-                    } else {
-                        println!("Command prefix `{clean}` is already allowed");
-                    }
+                    print_scoped_add(
+                        "Allowed command prefix",
+                        &clean,
+                        added,
+                        scope.as_deref(),
+                        &policy_path,
+                    );
                 }
-                AllowCmdAction::Remove { prefix } => {
+                AllowCmdAction::Remove {
+                    prefix,
+                    global,
+                    project,
+                } => {
                     let clean = prefix.trim().to_ascii_lowercase();
-                    let removed = update_policy(&policy_path, |pol| {
-                        let before = pol.allow_commands.len();
-                        pol.allow_commands
-                            .retain(|c| !c.eq_ignore_ascii_case(&clean));
-                        let changed = pol.allow_commands.len() != before;
-                        Ok((changed, changed))
+                    let (removed, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let changed = match &scope {
+                            Some(repo) => pol.repo_profiles.get_mut(repo).is_some_and(|rp| {
+                                let before = rp.allow_commands.len();
+                                rp.allow_commands
+                                    .retain(|c| !c.eq_ignore_ascii_case(&clean));
+                                rp.allow_commands.len() != before
+                            }),
+                            None => {
+                                let before = pol.allow_commands.len();
+                                pol.allow_commands
+                                    .retain(|c| !c.eq_ignore_ascii_case(&clean));
+                                pol.allow_commands.len() != before
+                            }
+                        };
+                        Ok((changed, (changed, scope)))
                     })?;
-                    if removed {
-                        println!(
-                            "Removed command prefix `{clean}` from {}",
-                            policy_path.display()
-                        );
-                    } else {
-                        println!(
-                            "Command prefix `{clean}` was not in {}",
-                            policy_path.display()
-                        );
-                    }
+                    print_scoped_remove(
+                        "Command prefix",
+                        &clean,
+                        removed,
+                        scope.as_deref(),
+                        &policy_path,
+                    );
                 }
                 AllowCmdAction::List => {
                     let pol = load_policy(&policy_path)?;
-                    if pol.allow_commands.is_empty() {
-                        println!("No allowed command prefixes configured");
-                    } else {
-                        for c in &pol.allow_commands {
-                            println!("{c}");
-                        }
-                    }
+                    let scope = detect_project_scope(&pol, cwd.as_deref(), false, None);
+                    let proj_items = scope
+                        .as_deref()
+                        .and_then(|k| pol.repo_profiles.get(k))
+                        .map(|rp| rp.allow_commands.as_slice())
+                        .unwrap_or(&[]);
+                    print_scoped_list(
+                        "allowed command prefixes",
+                        &pol.allow_commands,
+                        scope.as_deref(),
+                        proj_items,
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -767,8 +929,22 @@ fn real_main() -> Result<ExitCode> {
             run_discover(&policy_path, &mut pol, apply_local_mcp, apply_ssh, json)?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Review { clear, json } => {
-            print_review(&state_dir, clear, json)?;
+        Cmd::Review {
+            clear,
+            json,
+            interactive,
+            nudge,
+        } => {
+            if nudge {
+                print_nudge(&state_dir, &policy_path)?;
+            } else if interactive {
+                let pol = load_policy(&policy_path)?;
+                let cwd = std::env::current_dir().ok();
+                let scope = detect_project_scope(&pol, cwd.as_deref(), false, None);
+                run_interactive_review(&state_dir, &policy_path, scope.as_deref())?;
+            } else {
+                print_review(&state_dir, clear, json)?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Mode { mode } => {
@@ -820,5 +996,193 @@ fn real_main() -> Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+/// Resolve whether an allowlist CLI action targets a per-project `repo_profile` or global policy:
+/// - `--global` -> `None` (explicit global)
+/// - `--project <dir>` -> `Some(canonical(<dir>))`
+/// - Otherwise inspect `cwd`:
+///   1. Longest matching existing `repo_profiles` entry in `pol`
+///   2. Nearest ancestor containing `.git`
+///   3. Otherwise `None` (global)
+fn detect_project_scope(
+    pol: &Policy,
+    cwd: Option<&Path>,
+    global: bool,
+    project: Option<&Path>,
+) -> Option<String> {
+    if global {
+        return None;
+    }
+    if let Some(p) = project {
+        let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        return Some(abs.to_string_lossy().to_string());
+    }
+    let cwd = cwd?;
+    let abs_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd_str = abs_cwd.to_string_lossy();
+
+    if let Some(existing) = pol
+        .repo_profiles
+        .keys()
+        .filter(|repo| {
+            !repo.is_empty()
+                && (cwd_str.as_ref() == repo.as_str()
+                    || cwd_str.starts_with(&format!("{repo}/")))
+        })
+        .max_by_key(|repo| repo.len())
+    {
+        return Some(existing.clone());
+    }
+
+    let mut cur: Option<&Path> = Some(abs_cwd.as_path());
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return Some(dir.to_string_lossy().to_string());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn print_scoped_add(
+    label: &str,
+    value: &str,
+    added: bool,
+    scope: Option<&str>,
+    policy_path: &Path,
+) {
+    match (added, scope) {
+        (true, Some(repo)) => println!(
+            "{label} `{value}` for project `{repo}` in {} (use --global to apply everywhere)",
+            policy_path.display()
+        ),
+        (true, None) => println!(
+            "{label} `{value}` globally in {}",
+            policy_path.display()
+        ),
+        (false, Some(repo)) => {
+            println!("{label} `{value}` is already configured for project `{repo}`")
+        }
+        (false, None) => println!("{label} `{value}` is already configured globally"),
+    }
+}
+
+fn print_scoped_remove(
+    label: &str,
+    value: &str,
+    removed: bool,
+    scope: Option<&str>,
+    policy_path: &Path,
+) {
+    match (removed, scope) {
+        (true, Some(repo)) => println!(
+            "Removed {label} `{value}` from project `{repo}` in {}",
+            policy_path.display()
+        ),
+        (true, None) => println!(
+            "Removed {label} `{value}` globally from {}",
+            policy_path.display()
+        ),
+        (false, Some(repo)) => println!(
+            "{label} `{value}` was not configured for project `{repo}` (pass --global to remove from global)"
+        ),
+        (false, None) => println!(
+            "{label} `{value}` was not in global {}",
+            policy_path.display()
+        ),
+    }
+}
+
+fn print_scoped_list(
+    label: &str,
+    global_items: &[String],
+    project_scope: Option<&str>,
+    project_items: &[String],
+) {
+    if global_items.is_empty() && project_items.is_empty() {
+        println!("No {label} configured");
+        return;
+    }
+    println!("[global]");
+    if global_items.is_empty() {
+        println!("  (none)");
+    } else {
+        for item in global_items {
+            println!("  {item}");
+        }
+    }
+    if let Some(repo) = project_scope {
+        println!("[project: {repo}]");
+        if project_items.is_empty() {
+            println!("  (none)");
+        } else {
+            for item in project_items {
+                println!("  {item}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::RepoProfile;
+
+    #[test]
+    fn detect_project_scope_prefers_existing_profile_then_git_root_and_respects_flags() {
+        let base = std::env::temp_dir().join(format!(
+            "agent-taint-scope-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("workspace");
+        let nested_repo = ws.join("subrepo");
+        let nested_sub = nested_repo.join("src");
+        let standalone = base.join("standalone");
+        let standalone_sub = standalone.join("pkg");
+        let plain = base.join("plain");
+        fs::create_dir_all(&nested_sub).unwrap();
+        fs::create_dir_all(nested_repo.join(".git")).unwrap();
+        fs::create_dir_all(&standalone_sub).unwrap();
+        fs::create_dir_all(standalone.join(".git")).unwrap();
+        fs::create_dir_all(&plain).unwrap();
+
+        let ws_canon = fs::canonicalize(&ws).unwrap().to_string_lossy().to_string();
+        let standalone_canon = fs::canonicalize(&standalone)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        let mut pol = Policy::default();
+        pol.repo_profiles
+            .insert(ws_canon.clone(), RepoProfile::default());
+
+        // 1. Existing parent repo_profile wins over nested .git dir
+        assert_eq!(
+            detect_project_scope(&pol, Some(&nested_sub), false, None).as_deref(),
+            Some(ws_canon.as_str())
+        );
+
+        // 2. Standalone git repo without profile detects .git root
+        assert_eq!(
+            detect_project_scope(&pol, Some(&standalone_sub), false, None).as_deref(),
+            Some(standalone_canon.as_str())
+        );
+
+        // 3. Explicit --global overrides repo detection
+        assert_eq!(detect_project_scope(&pol, Some(&standalone_sub), true, None), None);
+
+        // 4. Explicit --project overrides cwd
+        assert_eq!(
+            detect_project_scope(&pol, Some(&plain), false, Some(&standalone)).as_deref(),
+            Some(standalone_canon.as_str())
+        );
+
+        // 5. Plain non-repo directory falls back to global (None)
+        assert_eq!(detect_project_scope(&pol, Some(&plain), false, None), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

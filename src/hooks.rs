@@ -59,7 +59,10 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
                 .unwrap_or("")
                 .to_string();
             let args = payload.get("tool_input").cloned().unwrap_or(Value::Null);
-            let cwd = payload.get("cwd").and_then(|v| v.as_str()).map(String::from);
+            let cwd = payload
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(String::from);
             (
                 session_id,
                 ToolInvocation {
@@ -147,7 +150,10 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
                     }
                 })
                 .unwrap_or(Value::Null);
-            let cwd = payload.get("cwd").and_then(|v| v.as_str()).map(String::from);
+            let cwd = payload
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(String::from);
             (
                 session_id,
                 ToolInvocation {
@@ -244,6 +250,11 @@ pub fn run_hook(
             let mut dirty = false;
 
             if let Some(reason) = classify_taint_source(&inv, policy) {
+                let detail = if policy.audit_omit_detail {
+                    None
+                } else {
+                    summarize_invocation_detail(&inv.args)
+                };
                 record_taint(
                     state_dir,
                     &session_id,
@@ -252,7 +263,7 @@ pub fn run_hook(
                     &reason,
                     policy.audit_only,
                     inv.cwd.clone(),
-                    summarize_invocation_detail(&inv.args),
+                    detail,
                 );
                 state.tainted = true;
                 state.taint_events.push(TaintEvent {
@@ -289,6 +300,11 @@ pub fn run_hook(
                     Verdict::Deny => "deny",
                     Verdict::Allow => "allow",
                 };
+                let detail = if policy.audit_omit_detail {
+                    None
+                } else {
+                    summarize_invocation_detail(&inv.args)
+                };
                 record_block(
                     state_dir,
                     &session_id,
@@ -298,7 +314,7 @@ pub fn run_hook(
                     decision.reason.as_deref().unwrap_or(""),
                     policy.audit_only,
                     inv.cwd.clone(),
-                    summarize_invocation_detail(&inv.args),
+                    detail,
                 );
                 if policy.audit_only {
                     if harness == HookHarness::Agy {

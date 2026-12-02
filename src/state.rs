@@ -31,6 +31,9 @@ pub struct SessionState {
     /// Single-use remote approval grants verified via Ed25519 from the control plane
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_grants: Vec<ApprovedGrant>,
+    /// Most recently invoked/loaded skill in this session (for runtime skill attribution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_skill: Option<String>,
 }
 
 impl SessionState {
@@ -237,6 +240,7 @@ mod tests {
             }],
             secret_events: vec![],
             approved_grants: vec![],
+            active_skill: None,
         };
         save_session(&dir, &state).unwrap();
         let loaded = load_session(&dir, "sess-ok");

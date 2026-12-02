@@ -1658,8 +1658,8 @@ fn shell_weakens_agent_gate(cmd: &str) -> Option<&'static str> {
             .skip(1)
             .find(|t| !t.starts_with('-'))
             .map(String::as_str);
-        if base == "agent-gate" && matches!(sub, Some("approve" | "install")) {
-            return Some("approving agent config or installing agent-gate requires confirmation");
+        if base == "agent-gate" && matches!(sub, Some("approve" | "install" | "refresh-guards")) {
+            return Some("approving agent config, refreshing guard pins, or installing agent-gate requires confirmation");
         }
         if base == "cargo"
             && matches!(sub, Some("install" | "uninstall"))

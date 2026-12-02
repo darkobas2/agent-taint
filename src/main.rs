@@ -5,6 +5,7 @@ mod install;
 mod policy;
 mod sandbox;
 mod state;
+mod sync;
 
 use std::fs;
 use std::path::PathBuf;
@@ -23,6 +24,7 @@ use crate::state::{
     TaintEvent, clear_all_sessions, clear_session, default_state_dir, list_sessions, load_session,
     now_unix, save_session,
 };
+use crate::sync::run_sync;
 
 #[derive(Parser)]
 #[command(
@@ -167,6 +169,27 @@ enum Cmd {
         /// Skip the interactive guided setup wizard after installing
         #[arg(long)]
         no_setup: bool,
+    },
+    /// Verify & pull an Ed25519-signed fleet policy and optionally ship discover + audit snapshots
+    Sync {
+        /// Control plane base URL (e.g. https://taint.example.com)
+        #[arg(long)]
+        server: String,
+        /// Base64-encoded Ed25519 public key used to verify signed policies
+        #[arg(long)]
+        pubkey: String,
+        /// Optional Bearer API token (or set AGENT_TAINT_TOKEN env var)
+        #[arg(long)]
+        token: Option<String>,
+        /// Also push local discover posture & Shadow MCP snapshot to the control plane
+        #[arg(long)]
+        push_discover: bool,
+        /// Also push local audit.jsonl events to the control plane
+        #[arg(long)]
+        push_audit: bool,
+        /// Verify signature without modifying local policy.json or uploading data
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -774,6 +797,27 @@ fn real_main() -> Result<ExitCode> {
             no_setup,
         } => {
             install_harness(harness, strict, &policy_path, no_setup)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Sync {
+            server,
+            pubkey,
+            token,
+            push_discover,
+            push_audit,
+            dry_run,
+        } => {
+            let resolved_token = token.or_else(|| std::env::var("AGENT_TAINT_TOKEN").ok());
+            run_sync(
+                &server,
+                &pubkey,
+                resolved_token.as_deref(),
+                &policy_path,
+                &state_dir,
+                push_discover,
+                push_audit,
+                dry_run,
+            )?;
             Ok(ExitCode::SUCCESS)
         }
     }

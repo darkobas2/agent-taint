@@ -291,8 +291,20 @@ pub fn run_hook(
             ExitCode::SUCCESS
         }
         HookPhase::Pre => {
-            let state = load_session(state_dir, &session_id);
-            let decision = evaluate_pre_tool(&state, &inv, policy);
+            let mut state = load_session(state_dir, &session_id);
+            let mut decision = evaluate_pre_tool(&state, &inv, policy);
+
+            if decision.verdict != Verdict::Allow
+                && state.consume_matching_grant(
+                    &inv.tool_name,
+                    decision.reason.as_deref().unwrap_or(""),
+                    now_unix(),
+                )
+            {
+                let _ = save_session(state_dir, &state);
+                decision.verdict = Verdict::Allow;
+                decision.reason = None;
+            }
 
             if decision.verdict != Verdict::Allow {
                 let action = match decision.verdict {

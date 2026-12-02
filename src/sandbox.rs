@@ -15,6 +15,8 @@ const HIDDEN_HOME_DIRS: &[&str] = &[
     ".config/agent-taint",
     ".config/opencode",
     ".claude",
+    ".cursor",
+    ".copilot",
     ".gemini",
 ];
 
@@ -117,6 +119,44 @@ pub fn build_bwrap_args(
     args
 }
 
+/// Build a macOS Seatbelt (`sandbox-exec -p`) profile that blocks network egress (unless
+/// `allow_net` is true), denies read/write to credential & agent hook directories/files, and
+/// restricts writes to `cwd` and temp directories.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn build_seatbelt_profile(home: &Path, cwd: &Path, allow_net: bool) -> String {
+    fn escape_sb(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    let cwd_str = escape_sb(&cwd.to_string_lossy());
+    let mut lines = vec![
+        "(version 1)".to_string(),
+        "(allow default)".to_string(),
+    ];
+
+    if !allow_net {
+        lines.push("(deny network*)".to_string());
+    }
+
+    // Deny reads and writes to sensitive credential and agent-config directories/files
+    for rel in HIDDEN_HOME_DIRS {
+        let p = escape_sb(&home.join(rel).to_string_lossy());
+        lines.push(format!("(deny file-read* file-write* (subpath \"{p}\"))"));
+    }
+    for rel in HIDDEN_HOME_FILES {
+        let p = escape_sb(&home.join(rel).to_string_lossy());
+        lines.push(format!("(deny file-read* file-write* (literal \"{p}\"))"));
+    }
+
+    // Restrict file writes outside workspace + temp directories
+    lines.push("(deny file-write*)".to_string());
+    lines.push(format!("(allow file-write* (subpath \"{cwd_str}\"))"));
+    lines.push("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))".to_string());
+    lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))".to_string());
+
+    lines.join("\n")
+}
+
 pub fn run_sandbox(allow_net: bool, print_only: bool, cmd: &[String]) -> Result<ExitCode> {
     if cmd.is_empty() {
         bail!("pass a command to run inside the sandbox, e.g. `agent-taint sandbox -- cargo test`");
@@ -124,20 +164,43 @@ pub fn run_sandbox(allow_net: bool, print_only: bool, cmd: &[String]) -> Result<
 
     let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
     let cwd = std::env::current_dir().context("reading current directory")?;
-    let bwrap_args = build_bwrap_args(&home, &cwd, allow_net, cmd);
 
-    if print_only {
-        println!("bwrap {}", bwrap_args.join(" "));
-        return Ok(ExitCode::SUCCESS);
+    #[cfg(target_os = "macos")]
+    {
+        let profile = build_seatbelt_profile(&home, &cwd, allow_net);
+        if print_only {
+            println!("sandbox-exec -p '{profile}' {}", cmd.join(" "));
+            return Ok(ExitCode::SUCCESS);
+        }
+        let mut command = Command::new("sandbox-exec");
+        command.arg("-p").arg(&profile).args(cmd);
+        for var in SCRUBBED_ENV_VARS {
+            command.env_remove(var);
+        }
+        let status = command
+            .status()
+            .context("failed to execute macOS `sandbox-exec`")?;
+        let code = status.code().unwrap_or(1) as u8;
+        return Ok(ExitCode::from(code));
     }
 
-    let status = Command::new("bwrap")
-        .args(&bwrap_args)
-        .status()
-        .context("failed to execute `bwrap` (install bubblewrap, e.g. `zypper in bubblewrap` / `apt install bubblewrap`)")?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let bwrap_args = build_bwrap_args(&home, &cwd, allow_net, cmd);
 
-    let code = status.code().unwrap_or(1) as u8;
-    Ok(ExitCode::from(code))
+        if print_only {
+            println!("bwrap {}", bwrap_args.join(" "));
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        let status = Command::new("bwrap")
+            .args(&bwrap_args)
+            .status()
+            .context("failed to execute `bwrap` (install bubblewrap, e.g. `zypper in bubblewrap` / `apt install bubblewrap`)")?;
+
+        let code = status.code().unwrap_or(1) as u8;
+        Ok(ExitCode::from(code))
+    }
 }
 
 #[cfg(test)]
@@ -161,5 +224,21 @@ mod tests {
 
         let net_args = build_bwrap_args(home, cwd, true, &cmd);
         assert!(!net_args.contains(&"--unshare-net".to_string()));
+    }
+
+    #[test]
+    fn seatbelt_profile_denies_network_and_credentials_by_default() {
+        let home = Path::new("/Users/alice");
+        let cwd = Path::new("/Users/alice/work/app");
+
+        let profile = build_seatbelt_profile(home, cwd, false);
+        assert!(profile.contains("(deny network*)"));
+        assert!(profile.contains("(deny file-read* file-write* (subpath \"/Users/alice/.ssh\"))"));
+        assert!(profile.contains("(deny file-read* file-write* (subpath \"/Users/alice/.cursor\"))"));
+        assert!(profile.contains("(deny file-read* file-write* (literal \"/Users/alice/.vault-token\"))"));
+        assert!(profile.contains("(allow file-write* (subpath \"/Users/alice/work/app\"))"));
+
+        let net_profile = build_seatbelt_profile(home, cwd, true);
+        assert!(!net_profile.contains("(deny network*)"));
     }
 }

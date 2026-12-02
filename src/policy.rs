@@ -93,6 +93,9 @@ pub struct Policy {
     /// Audit/learn mode: log would-be blocks to audit.jsonl without blocking execution
     #[serde(default)]
     pub audit_only: bool,
+    /// Privacy directive: omit tool argument snippets (`detail`) from local audit.jsonl
+    #[serde(default)]
+    pub audit_omit_detail: bool,
     /// Mark session tainted whenever any MCP tool (`mcp__*` or `mcp_*`) runs
     #[serde(default = "default_true")]
     pub taint_all_mcp: bool,
@@ -308,6 +311,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             audit_only: false,
+            audit_omit_detail: false,
             taint_all_mcp: true,
             strict_shell: false,
             ask_on_git_push: true,

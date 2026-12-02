@@ -72,8 +72,9 @@ Inside Claude Code or Antigravity, you can manage everything via interactive che
 Or from the CLI:
 
 ```sh
-# 1. Discover your local stdio MCP servers and ~/.ssh/config hosts (read-only)
+# 1. Discover your local stdio MCP servers, Shadow MCPs, and ~/.ssh/config hosts (read-only)
 agent-taint discover
+agent-taint discover --json   # structured JSON output for MDM / fleet inventory
 
 # Optionally trust discovered local MCPs and/or explicit SSH hosts
 agent-taint discover --apply-local-mcp --apply-ssh
@@ -123,9 +124,13 @@ agent-taint repo-profile list
 agent-taint allow-cmd add "kubectl get"
 agent-taint allow-cmd list
 
-# Kernel-level OS sandbox via bubblewrap (`bwrap`): unshares network, hides ~/.ssh ~/.aws ~/.kube ~/.vault-token, scrubs secret env vars
+# Kernel-level OS sandbox (Linux `bwrap` / macOS `sandbox-exec` Seatbelt):
+# unshares/denies network, hides ~/.ssh ~/.aws ~/.kube ~/.vault-token & hook configs, scrubs secret env vars
 agent-taint sandbox -- cargo test
 agent-taint sandbox --print -- bash -c 'cat ~/.ssh/id_rsa'
+
+# Pull & verify an Ed25519-signed fleet policy (and optionally ship discover + audit snapshots)
+agent-taint sync --server https://taint.example.com --pubkey <base64-ed25519-pubkey> --push-discover --push-audit
 
 # Explicitly lift taint after manual review
 agent-taint clear <session-id>

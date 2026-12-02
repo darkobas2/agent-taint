@@ -506,4 +506,38 @@ mod tests {
         assert_eq!(oinv.tool_name, "bash");
         assert_eq!(oinv.args["command"], "echo hi");
     }
+
+    #[test]
+    fn opencode_camel_case_filepath_blocks_credentials_and_persistence() {
+        let policy = Policy::default();
+        let tainted = crate::state::SessionState {
+            session_id: "ses_oc1".to_string(),
+            tainted: true,
+            ..Default::default()
+        };
+
+        let (_, read_inv) = parse_invocation(
+            HookHarness::Opencode,
+            &json!({
+                "sessionID": "ses_oc1",
+                "tool": "read",
+                "args": {"filePath": "/home/user/.ssh/id_rsa"},
+                "directory": "/tmp/ws"
+            }),
+        );
+        let d = evaluate_pre_tool(&tainted, &read_inv, &policy);
+        assert_eq!(d.verdict, Verdict::Deny);
+
+        let (_, write_inv) = parse_invocation(
+            HookHarness::Opencode,
+            &json!({
+                "sessionID": "ses_oc1",
+                "tool": "write",
+                "args": {"filePath": "/home/user/.bashrc"},
+                "directory": "/tmp/ws"
+            }),
+        );
+        let d2 = evaluate_pre_tool(&tainted, &write_inv, &policy);
+        assert_eq!(d2.verdict, Verdict::Deny);
+    }
 }

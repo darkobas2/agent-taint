@@ -40,7 +40,7 @@ bash examples/demo.sh
 
 ```sh
 # Prebuilt binary (Linux/macOS x86_64 & arm64, SHA256-verified):
-curl -fsSL https://raw.githubusercontent.com/darkobas2/agent-taint/main/install.sh | bash
+curl -fsSL https://taintd.dev/install.sh | bash
 
 # Or build from crates.io:
 cargo install agent-taint
@@ -155,4 +155,4 @@ The single-developer CLI is open source (MIT / Apache-2.0). If your engineering 
 - **Centralized audit log streaming** (Datadog, Splunk, Elastic, S3) for SOC2 / ISO 27001
 - **Custom repo profiles, sandbox hardening, or 30-day hardening pilot support**
 
-See the [overview & pilot details](https://darkobas2.github.io/agent-taint/) or email [darkobas@gmail.com](mailto:darkobas@gmail.com) to get in touch.
+See [taintd.dev](https://taintd.dev) or email [hello@taintd.dev](mailto:hello@taintd.dev) to get in touch.

@@ -1,14 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::policy::is_valid_host;
+use crate::policy::{Policy, is_valid_host, load_policy, update_policy};
 use crate::state::now_unix;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +23,10 @@ pub struct AuditEntry {
     pub mcp_server: Option<String>,
     pub target_host: Option<String>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 pub fn audit_log_path(state_dir: &Path) -> PathBuf {
@@ -45,6 +50,101 @@ pub fn append_audit(state_dir: &Path, entry: &AuditEntry) {
     }
 }
 
+/// Extract a compact, single-line, secret-redacted summary of a tool invocation's arguments
+/// (command line, file path, URL, or subagent role) so `agent-taint review` shows *what* was blocked.
+pub fn summarize_invocation_detail(args: &Value) -> Option<String> {
+    let raw = [
+        "command",
+        "CommandLine",
+        "cmd",
+        "script",
+        "file_path",
+        "filePath",
+        "file",
+        "path",
+        "Path",
+        "AbsolutePath",
+        "TargetFile",
+        "url",
+        "query",
+        "description",
+        "Role",
+        "subagent_type",
+    ]
+    .iter()
+    .find_map(|k| args.get(*k).and_then(Value::as_str))
+    .map(str::trim)
+    .filter(|s| !s.is_empty())?;
+
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = redact_secrets(&collapsed);
+    Some(truncate_chars(&redacted, 120))
+}
+
+fn redact_secrets(s: &str) -> String {
+    let mut out_tokens = Vec::new();
+    let mut redact_next = false;
+    for tok in s.split(' ') {
+        if redact_next {
+            out_tokens.push("<REDACTED>".to_string());
+            redact_next = false;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if lower == "bearer" || lower == "basic" {
+            out_tokens.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some((k, _)) = tok.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("token")
+                || kl.contains("secret")
+                || kl.contains("password")
+                || kl.contains("passwd")
+                || kl.contains("api_key")
+                || kl.contains("apikey")
+            {
+                out_tokens.push(format!("{k}=<REDACTED>"));
+                continue;
+            }
+        }
+        if tok.starts_with("ghp_")
+            || tok.starts_with("gho_")
+            || tok.starts_with("github_pat_")
+            || tok.starts_with("sk-")
+            || tok.starts_with("xoxb-")
+            || tok.starts_with("xoxp-")
+            || tok.starts_with("AKIA")
+        {
+            out_tokens.push("<REDACTED>".to_string());
+            continue;
+        }
+        out_tokens.push(tok.to_string());
+    }
+    out_tokens.join(" ")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn shorten_home(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && let Some(rest) = path.strip_prefix(&home)
+    {
+        return format!("~{rest}");
+    }
+    path.to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn record_taint(
     state_dir: &Path,
     session_id: &str,
@@ -52,6 +152,8 @@ pub fn record_taint(
     mcp_server: Option<String>,
     reason: &str,
     audit_only: bool,
+    cwd: Option<String>,
+    detail: Option<String>,
 ) {
     append_audit(
         state_dir,
@@ -65,10 +167,13 @@ pub fn record_taint(
             mcp_server,
             target_host: None,
             reason: reason.to_string(),
+            cwd,
+            detail,
         },
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn record_block(
     state_dir: &Path,
     session_id: &str,
@@ -77,6 +182,8 @@ pub fn record_block(
     target_host: Option<String>,
     reason: &str,
     audit_only: bool,
+    cwd: Option<String>,
+    detail: Option<String>,
 ) {
     append_audit(
         state_dir,
@@ -90,6 +197,8 @@ pub fn record_block(
             mcp_server: None,
             target_host,
             reason: reason.to_string(),
+            cwd,
+            detail,
         },
     );
 }
@@ -123,6 +232,8 @@ fn normalize_block_reason(reason: &str) -> String {
 pub struct CountItem {
     pub value: String,
     pub count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +241,8 @@ pub struct TaintSourceItem {
     pub tool: String,
     pub reason: String,
     pub count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +251,8 @@ pub struct BlockItem {
     pub action: String,
     pub reason: String,
     pub count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +264,24 @@ pub struct ReviewSummary {
     pub blocked_hosts: Vec<CountItem>,
     pub blocked_gh_api_prefixes: Vec<CountItem>,
     pub other_blocks: Vec<BlockItem>,
+}
+
+fn format_example(cwd: Option<&str>, detail: Option<&str>) -> Option<String> {
+    match (cwd.filter(|s| !s.is_empty()), detail.filter(|s| !s.is_empty())) {
+        (Some(c), Some(d)) => Some(format!("[{}] {}", shorten_home(c), d)),
+        (None, Some(d)) => Some(d.to_string()),
+        (Some(c), None) => Some(format!("[{}]", shorten_home(c))),
+        (None, None) => None,
+    }
+}
+
+fn push_unique_capped(list: &mut Vec<String>, sample: Option<String>, cap: usize) {
+    if let Some(s) = sample
+        && list.len() < cap
+        && !list.iter().any(|x| x == &s)
+    {
+        list.push(s);
+    }
 }
 
 fn extract_suggested_gh_api_prefix(reason: &str) -> Option<String> {
@@ -164,36 +297,60 @@ fn extract_suggested_gh_api_prefix(reason: &str) -> Option<String> {
 }
 
 pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
-    let mut mcp_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut other_taints: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut host_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut gh_api_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut other_blocks: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut mcp_counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    let mut other_taints: BTreeMap<(String, String), (usize, Vec<String>)> = BTreeMap::new();
+    let mut host_counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    let mut gh_api_counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    let mut other_blocks: BTreeMap<(String, String, String), (usize, Vec<String>)> =
+        BTreeMap::new();
 
     for e in entries {
+        let short_cwd = e
+            .cwd
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(shorten_home);
+        let example = format_example(e.cwd.as_deref(), e.detail.as_deref());
+
         if let Some(ref srv) = e.mcp_server {
-            *mcp_counts.entry(srv.clone()).or_insert(0) += 1;
+            let slot = mcp_counts.entry(srv.clone()).or_default();
+            slot.0 += 1;
+            if let Some(ref c) = short_cwd {
+                slot.1.insert(c.clone());
+            }
         } else if e.phase == "post" {
             let reason = if e.reason.trim().is_empty() {
                 "(unspecified)".to_string()
             } else {
                 e.reason.trim().to_string()
             };
-            *other_taints.entry((e.tool.clone(), reason)).or_insert(0) += 1;
+            let slot = other_taints.entry((e.tool.clone(), reason)).or_default();
+            slot.0 += 1;
+            push_unique_capped(&mut slot.1, example.clone(), 3);
         }
 
         if let Some(ref host) = e.target_host
             && is_valid_host(host)
         {
-            *host_counts.entry(host.clone()).or_insert(0) += 1;
+            let slot = host_counts.entry(host.clone()).or_default();
+            slot.0 += 1;
+            if let Some(ref c) = short_cwd {
+                slot.1.insert(c.clone());
+            }
         } else if e.phase == "pre" {
             if let Some(prefix) = extract_suggested_gh_api_prefix(&e.reason) {
-                *gh_api_counts.entry(prefix).or_insert(0) += 1;
+                let slot = gh_api_counts.entry(prefix).or_default();
+                slot.0 += 1;
+                if let Some(ref c) = short_cwd {
+                    slot.1.insert(c.clone());
+                }
             } else {
                 let reason = normalize_block_reason(&e.reason);
-                *other_blocks
+                let slot = other_blocks
                     .entry((e.tool.clone(), e.action.clone(), reason))
-                    .or_insert(0) += 1;
+                    .or_default();
+                slot.0 += 1;
+                push_unique_capped(&mut slot.1, example, 3);
             }
         }
     }
@@ -203,33 +360,55 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
         total_events: entries.len(),
         mcp_servers: mcp_counts
             .into_iter()
-            .map(|(value, count)| CountItem { value, count })
+            .map(|(value, (count, projects))| CountItem {
+                value,
+                count,
+                projects: projects.into_iter().collect(),
+            })
             .collect(),
         other_taints: other_taints
             .into_iter()
-            .map(|((tool, reason), count)| TaintSourceItem {
+            .map(|((tool, reason), (count, examples))| TaintSourceItem {
                 tool,
                 reason,
                 count,
+                examples,
             })
             .collect(),
         blocked_hosts: host_counts
             .into_iter()
-            .map(|(value, count)| CountItem { value, count })
+            .map(|(value, (count, projects))| CountItem {
+                value,
+                count,
+                projects: projects.into_iter().collect(),
+            })
             .collect(),
         blocked_gh_api_prefixes: gh_api_counts
             .into_iter()
-            .map(|(value, count)| CountItem { value, count })
+            .map(|(value, (count, projects))| CountItem {
+                value,
+                count,
+                projects: projects.into_iter().collect(),
+            })
             .collect(),
         other_blocks: other_blocks
             .into_iter()
-            .map(|((tool, action, reason), count)| BlockItem {
+            .map(|((tool, action, reason), (count, examples))| BlockItem {
                 tool,
                 action,
                 reason,
                 count,
+                examples,
             })
             .collect(),
+    }
+}
+
+fn format_projects_tag(projects: &[String]) -> String {
+    if projects.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", projects.join(", "))
     }
 }
 
@@ -245,10 +424,11 @@ pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
     if !summary.mcp_servers.is_empty() {
         let _ = writeln!(out, "MCP servers that tainted sessions:");
         for item in &summary.mcp_servers {
+            let proj = format_projects_tag(&item.projects);
             let _ = writeln!(
                 out,
-                "  {} ({}x)  ->  agent-taint trusted-mcp add {}",
-                item.value, item.count, item.value
+                "  {} ({}x){}  ->  agent-taint trusted-mcp add {}",
+                item.value, item.count, proj, item.value
             );
         }
         out.push('\n');
@@ -258,6 +438,9 @@ pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
         let _ = writeln!(out, "Other taint sources (non-MCP):");
         for item in &summary.other_taints {
             let _ = writeln!(out, "  {} — {} ({}x)", item.tool, item.reason, item.count);
+            for ex in &item.examples {
+                let _ = writeln!(out, "      e.g. {ex}");
+            }
         }
         out.push('\n');
     }
@@ -265,10 +448,11 @@ pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
     if !summary.blocked_hosts.is_empty() {
         let _ = writeln!(out, "Blocked destination hosts:");
         for item in &summary.blocked_hosts {
+            let proj = format_projects_tag(&item.projects);
             let _ = writeln!(
                 out,
-                "  {} ({}x)  ->  agent-taint allow-host add {}",
-                item.value, item.count, item.value
+                "  {} ({}x){}  ->  agent-taint allow-host add {}",
+                item.value, item.count, proj, item.value
             );
         }
         out.push('\n');
@@ -277,10 +461,11 @@ pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
     if !summary.blocked_gh_api_prefixes.is_empty() {
         let _ = writeln!(out, "Blocked read-only `gh api` prefixes:");
         for item in &summary.blocked_gh_api_prefixes {
+            let proj = format_projects_tag(&item.projects);
             let _ = writeln!(
                 out,
-                "  {} ({}x)  ->  agent-taint allow-gh-api add {}",
-                item.value, item.count, item.value
+                "  {} ({}x){}  ->  agent-taint allow-gh-api add {}",
+                item.value, item.count, proj, item.value
             );
         }
         out.push('\n');
@@ -298,6 +483,9 @@ pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
                     item.tool, item.action, item.reason, item.count
                 );
             }
+            for ex in &item.examples {
+                let _ = writeln!(out, "      e.g. {ex}");
+            }
         }
         out.push('\n');
     }
@@ -305,7 +493,7 @@ pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
     out
 }
 
-pub fn print_review(state_dir: &Path, clear: bool, json_out: bool) -> Result<()> {
+pub fn load_audit_entries(state_dir: &Path) -> Result<(PathBuf, Vec<AuditEntry>)> {
     let path = audit_log_path(state_dir);
     let mut entries = Vec::new();
     if path.exists() {
@@ -317,6 +505,268 @@ pub fn print_review(state_dir: &Path, clear: bool, json_out: bool) -> Result<()>
             }
         }
     }
+    Ok((path, entries))
+}
+
+/// Build a concise 1-line startup nudge for recurring unapproved MCPs, hosts, or `gh api` prefixes.
+/// Returns `None` when nothing actionable is pending (silent on clean sessions).
+pub fn format_startup_nudge(
+    path: &Path,
+    entries: &[AuditEntry],
+    policy: &Policy,
+    cwd: Option<&str>,
+) -> Option<String> {
+    let eff = policy.effective_for_cwd(cwd);
+    let summary = summarize_review(path, entries);
+    let mut items: Vec<(usize, String)> = Vec::new();
+
+    for m in summary.mcp_servers {
+        if m.count >= 2
+            && !eff
+                .trusted_mcp_prefixes
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&m.value))
+        {
+            items.push((m.count, format!("mcp:{} ({}x)", m.value, m.count)));
+        }
+    }
+    for h in summary.blocked_hosts {
+        if h.count >= 2
+            && !eff
+                .allowed_hosts
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&h.value))
+        {
+            items.push((h.count, format!("host:{} ({}x)", h.value, h.count)));
+        }
+    }
+    for p in summary.blocked_gh_api_prefixes {
+        if p.count >= 2
+            && !eff
+                .allowed_gh_api_prefixes
+                .iter()
+                .any(|x| x.trim_start_matches('/').eq_ignore_ascii_case(&p.value))
+        {
+            items.push((p.count, format!("gh-api:{} ({}x)", p.value, p.count)));
+        }
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let top: Vec<String> = items.into_iter().take(4).map(|(_, s)| s).collect();
+    Some(format!(
+        "agent-taint: frequent unapproved taints/blocks ({}) — run `/taint-review` or `agent-taint review -i` to allow them",
+        top.join(", ")
+    ))
+}
+
+pub fn print_nudge(state_dir: &Path, policy_path: &Path) -> Result<()> {
+    let (path, entries) = load_audit_entries(state_dir)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let pol = load_policy(policy_path)?;
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    if let Some(msg) = format_startup_nudge(&path, &entries, &pol, cwd.as_deref()) {
+        println!("{msg}");
+    }
+    Ok(())
+}
+
+pub fn run_interactive_review(
+    state_dir: &Path,
+    policy_path: &Path,
+    default_project: Option<&str>,
+) -> Result<()> {
+    let (path, entries) = load_audit_entries(state_dir)?;
+    if entries.is_empty() {
+        println!("No audit events recorded yet ({}).", path.display());
+        return Ok(());
+    }
+    let pol = load_policy(policy_path)?;
+    let eff = pol.effective_for_cwd(default_project);
+    let summary = summarize_review(&path, &entries);
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Mcp,
+        Host,
+        GhApi,
+    }
+    struct Candidate {
+        kind: Kind,
+        value: String,
+        count: usize,
+        projects: Vec<String>,
+    }
+
+    let mut candidates = Vec::new();
+    for m in summary.mcp_servers {
+        if !eff
+            .trusted_mcp_prefixes
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&m.value))
+        {
+            candidates.push(Candidate {
+                kind: Kind::Mcp,
+                value: m.value,
+                count: m.count,
+                projects: m.projects,
+            });
+        }
+    }
+    for h in summary.blocked_hosts {
+        if !eff
+            .allowed_hosts
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(&h.value))
+        {
+            candidates.push(Candidate {
+                kind: Kind::Host,
+                value: h.value,
+                count: h.count,
+                projects: h.projects,
+            });
+        }
+    }
+    for p in summary.blocked_gh_api_prefixes {
+        if !eff
+            .allowed_gh_api_prefixes
+            .iter()
+            .any(|x| x.trim_start_matches('/').eq_ignore_ascii_case(&p.value))
+        {
+            candidates.push(Candidate {
+                kind: Kind::GhApi,
+                value: p.value,
+                count: p.count,
+                projects: p.projects,
+            });
+        }
+    }
+    candidates.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+
+    if candidates.is_empty() {
+        println!(
+            "All recurring MCPs, hosts, and `gh api` prefixes in audit.jsonl are already allowed."
+        );
+        return Ok(());
+    }
+
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut approved = 0usize;
+
+    println!(
+        "Reviewing {} unapproved item(s) from {} (sorted by frequency):\n",
+        candidates.len(),
+        path.display()
+    );
+
+    for cand in &candidates {
+        let kind_label = match cand.kind {
+            Kind::Mcp => "MCP server",
+            Kind::Host => "Host",
+            Kind::GhApi => "gh api prefix",
+        };
+        let proj_tag = format_projects_tag(&cand.projects);
+        println!("  {kind_label} `{}` ({}x){proj_tag}", cand.value, cand.count);
+        if let Some(proj) = default_project {
+            print!(
+                "  Allow? [p]roject ({}) / [g]lobal / [s]kip / [q]uit [s]: ",
+                shorten_home(proj)
+            );
+        } else {
+            print!("  Allow? [g]lobal / [s]kip / [q]uit [s]: ");
+        }
+        io::stdout().flush()?;
+
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let choice = line.trim().to_ascii_lowercase();
+        if choice == "q" || choice == "quit" {
+            break;
+        }
+        let target_scope = match choice.as_str() {
+            "p" | "project" => match default_project {
+                Some(proj) => Some(proj.to_string()),
+                None => {
+                    println!("  (no project detected for cwd — skipped)\n");
+                    continue;
+                }
+            },
+            "g" | "global" => None,
+            _ => {
+                println!();
+                continue;
+            }
+        };
+
+        let val = cand.value.clone();
+        let kind = cand.kind;
+        let scope_clone = target_scope.clone();
+        update_policy(policy_path, |pol| {
+            let list = match (kind, &scope_clone) {
+                (Kind::Mcp, Some(repo)) => {
+                    &mut pol
+                        .repo_profiles
+                        .entry(repo.clone())
+                        .or_default()
+                        .trusted_mcp_prefixes
+                }
+                (Kind::Mcp, None) => &mut pol.trusted_mcp_prefixes,
+                (Kind::Host, Some(repo)) => {
+                    &mut pol
+                        .repo_profiles
+                        .entry(repo.clone())
+                        .or_default()
+                        .allowed_hosts
+                }
+                (Kind::Host, None) => &mut pol.allowed_hosts,
+                (Kind::GhApi, Some(repo)) => {
+                    &mut pol
+                        .repo_profiles
+                        .entry(repo.clone())
+                        .or_default()
+                        .allowed_gh_api_prefixes
+                }
+                (Kind::GhApi, None) => &mut pol.allowed_gh_api_prefixes,
+            };
+            if !list.iter().any(|x| x.eq_ignore_ascii_case(&val)) {
+                list.push(val);
+                Ok((true, ()))
+            } else {
+                Ok((false, ()))
+            }
+        })?;
+        approved += 1;
+        match target_scope {
+            Some(repo) => println!("  -> Allowed for project `{}`\n", shorten_home(&repo)),
+            None => println!("  -> Allowed globally\n"),
+        }
+    }
+
+    if approved > 0 {
+        print!("Applied {approved} rule(s). Clear audit.jsonl now? [y/N]: ");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        if reader.read_line(&mut line)? > 0
+            && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        {
+            fs::remove_file(&path)?;
+            println!("Cleared {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+pub fn print_review(state_dir: &Path, clear: bool, json_out: bool) -> Result<()> {
+    let (path, entries) = load_audit_entries(state_dir)?;
 
     if json_out {
         let summary = summarize_review(&path, &entries);
@@ -342,7 +792,9 @@ pub fn print_review(state_dir: &Path, clear: bool, json_out: bool) -> Result<()>
         fs::remove_file(&path)?;
         println!("Cleared audit log {}", path.display());
     } else {
-        println!("Tip: run `agent-taint review --clear` after updating your allowlists.");
+        println!(
+            "Tip: run `agent-taint review -i` to approve interactively, or `agent-taint review --clear` after updating allowlists."
+        );
     }
 
     Ok(())
@@ -365,6 +817,8 @@ mod tests {
                 mcp_server: None,
                 target_host: None,
                 reason: "shell command retrieves external git/GitHub content".into(),
+                cwd: Some("/tmp/repo-a".into()),
+                detail: Some("gh pr view 123".into()),
             },
             AuditEntry {
                 timestamp_unix: 2,
@@ -376,6 +830,8 @@ mod tests {
                 mcp_server: None,
                 target_host: None,
                 reason: "agent-taint: BLOCKED (outbound publish/API command blocked in tainted session) (session `s1` tainted via `Bash` [1 event(s)]; or lift once with `agent-taint clear s1`)".into(),
+                cwd: Some("/tmp/repo-a".into()),
+                detail: Some("cargo publish".into()),
             },
             AuditEntry {
                 timestamp_unix: 3,
@@ -387,6 +843,8 @@ mod tests {
                 mcp_server: None,
                 target_host: Some("${levels".into()),
                 reason: "agent-taint: BLOCKED (network egress (`curl`) to untrusted host `${levels` blocked in tainted session) (session `s1` tainted via `Bash` [1 event(s)])".into(),
+                cwd: None,
+                detail: None,
             },
             AuditEntry {
                 timestamp_unix: 4,
@@ -398,16 +856,67 @@ mod tests {
                 mcp_server: None,
                 target_host: Some("198.51.100.10".into()),
                 reason: "agent-taint: BLOCKED (network egress (`wget`) to untrusted host `198.51.100.10` blocked in tainted session) (session `s1` tainted via `Bash` [1 event(s)])".into(),
+                cwd: Some("/tmp/repo-b".into()),
+                detail: Some("wget http://198.51.100.10/status".into()),
             },
         ];
 
         let summary = format_review(Path::new("/tmp/audit.jsonl"), &entries);
         assert!(summary.contains("Other taint sources (non-MCP):"));
         assert!(summary.contains("Bash — shell command retrieves external git/GitHub content (1x)"));
-        assert!(summary.contains("198.51.100.10 (1x)  ->  agent-taint allow-host add 198.51.100.10"));
+        assert!(summary.contains("e.g. [/tmp/repo-a] gh pr view 123"));
+        assert!(summary.contains(
+            "198.51.100.10 (1x) [/tmp/repo-b]  ->  agent-taint allow-host add 198.51.100.10"
+        ));
         assert!(!summary.contains("allow-host add ${levels"));
         assert!(summary.contains(
             "Bash (deny) — outbound publish/API command blocked in tainted session (1x)"
         ));
+        assert!(summary.contains("e.g. [/tmp/repo-a] cargo publish"));
+    }
+
+    #[test]
+    fn summarize_invocation_detail_redacts_secrets_and_collapses_newlines() {
+        let d = summarize_invocation_detail(&serde_json::json!({
+            "command": "curl -H 'Authorization: Bearer topsecret123'\n  https://api.example.com?token=abc123 ghp_deadbeef"
+        }))
+        .unwrap();
+        assert!(!d.contains("topsecret123"));
+        assert!(!d.contains("abc123"));
+        assert!(!d.contains("ghp_deadbeef"));
+        assert!(d.contains("Bearer <REDACTED>"));
+        assert!(d.contains("<REDACTED>"));
+        assert!(!d.contains('\n'));
+    }
+
+    #[test]
+    fn startup_nudge_surfaces_frequent_unapproved_items_and_skips_allowed() {
+        let mut entries = Vec::new();
+        for i in 0..3 {
+            entries.push(AuditEntry {
+                timestamp_unix: i,
+                session_id: "s1".into(),
+                phase: "post".into(),
+                tool: "mcp__grafana__query".into(),
+                action: "taint".into(),
+                audit_only: false,
+                mcp_server: Some("grafana".into()),
+                target_host: None,
+                reason: "MCP tool".into(),
+                cwd: Some("/tmp/proj".into()),
+                detail: None,
+            });
+        }
+        let mut pol = Policy::default();
+        let nudge = format_startup_nudge(Path::new("/tmp/a.jsonl"), &entries, &pol, Some("/tmp/proj"))
+            .expect("should nudge for 3x grafana");
+        assert!(nudge.contains("mcp:grafana (3x)"));
+        assert!(nudge.contains("agent-taint review -i"));
+
+        pol.trusted_mcp_prefixes.push("grafana".into());
+        assert!(
+            format_startup_nudge(Path::new("/tmp/a.jsonl"), &entries, &pol, Some("/tmp/proj"))
+                .is_none()
+        );
     }
 }

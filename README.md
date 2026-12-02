@@ -39,6 +39,10 @@ bash examples/demo.sh
 ## Install
 
 ```sh
+# Prebuilt binary (Linux/macOS x86_64 & arm64, SHA256-verified):
+curl -fsSL https://raw.githubusercontent.com/darkobas2/agent-taint/main/install.sh | bash
+
+# Or build from crates.io:
 cargo install agent-taint
 
 # Install global PreToolUse + PostToolUse hooks for your harness:

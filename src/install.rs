@@ -111,6 +111,7 @@ pub fn install_harness(
 
             let pre_cmd = claude_pre_command(strict_flag);
             let post_cmd = "agent-taint hook claude post";
+            let start_cmd = "agent-taint review --nudge";
 
             let hooks = doc
                 .as_object_mut()
@@ -120,13 +121,14 @@ pub fn install_harness(
                 .as_object_mut()
                 .context("hooks must be a JSON object")?;
 
+            let added_start = ensure_claude_event(hooks, "SessionStart", start_cmd)?;
             let added_pre = ensure_claude_event(hooks, "PreToolUse", &pre_cmd)?;
             let added_post = ensure_claude_event(hooks, "PostToolUse", post_cmd)?;
 
-            if added_pre || added_post {
+            if added_start || added_pre || added_post {
                 fs::write(&settings_path, serde_json::to_vec_pretty(&doc)?)?;
                 println!(
-                    "Installed Claude Code PreToolUse + PostToolUse hooks in {}",
+                    "Installed Claude Code SessionStart + PreToolUse + PostToolUse hooks in {}",
                     settings_path.display()
                 );
             } else {
@@ -162,6 +164,13 @@ pub fn install_harness(
             });
             let hooks_json = json!({
                 "agent-taint": {
+                    "SessionStart": [
+                        {
+                            "type": "command",
+                            "command": "agent-taint review --nudge",
+                            "timeout": 5
+                        }
+                    ],
                     "PreToolUse": [
                         {
                             "matcher": "*",

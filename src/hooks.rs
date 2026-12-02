@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::ValueEnum;
 use serde_json::{Value, json};
 
-use crate::audit::{record_block, record_taint};
+use crate::audit::{record_block, record_taint, summarize_invocation_detail};
 use crate::policy::{
     Policy, ToolInvocation, Verdict, classify_secret_access, classify_taint_source,
     evaluate_pre_tool, mcp_server_name,
@@ -251,6 +251,8 @@ pub fn run_hook(
                     mcp_server_name(&inv.tool_name),
                     &reason,
                     policy.audit_only,
+                    inv.cwd.clone(),
+                    summarize_invocation_detail(&inv.args),
                 );
                 state.tainted = true;
                 state.taint_events.push(TaintEvent {
@@ -295,6 +297,8 @@ pub fn run_hook(
                     decision.target_host.clone(),
                     decision.reason.as_deref().unwrap_or(""),
                     policy.audit_only,
+                    inv.cwd.clone(),
+                    summarize_invocation_detail(&inv.args),
                 );
                 if policy.audit_only {
                     if harness == HookHarness::Agy {

@@ -145,11 +145,11 @@ Pairs cleanly with [`agent-gate`](https://github.com/darkobas2/agent-gate) (whic
 
 ## Teams & Enterprise
 
-The single-developer CLI is open source (MIT / Apache-2.0). If your engineering or security team is rolling out Claude Code, OpenCode, or Antigravity and needs:
+The single-developer CLI is open source (MIT / Apache-2.0). If your engineering or security team is rolling out Claude Code, Cursor, VS Code / Copilot, Antigravity, or OpenCode and needs:
 
 - **Fleet-wide signed policies** deployed via MDM (Jamf / Kandji / Intune)
 - **Shadow MCP discovery** across developer machines
 - **Centralized audit log streaming** (Datadog, Splunk, Elastic, S3) for SOC2 / ISO 27001
-- **Custom repo profiles, sandbox hardening, or pilot support**
+- **Custom repo profiles, sandbox hardening, or 30-day hardening pilot support**
 
-Open a discussion or issue in [darkobas2/agent-taint](https://github.com/darkobas2/agent-taint/issues) to get in touch.
+See the [overview & pilot details](https://darkobas2.github.io/agent-taint/) or open an issue in [darkobas2/agent-taint](https://github.com/darkobas2/agent-taint/issues) to get in touch.

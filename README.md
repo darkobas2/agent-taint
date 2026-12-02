@@ -155,4 +155,4 @@ The single-developer CLI is open source (MIT / Apache-2.0). If your engineering 
 - **Centralized audit log streaming** (Datadog, Splunk, Elastic, S3) for SOC2 / ISO 27001
 - **Custom repo profiles, sandbox hardening, or 30-day hardening pilot support**
 
-See the [overview & pilot details](https://darkobas2.github.io/agent-taint/) or open an issue in [darkobas2/agent-taint](https://github.com/darkobas2/agent-taint/issues) to get in touch.
+See the [overview & pilot details](https://darkobas2.github.io/agent-taint/) or email [darkobas@gmail.com](mailto:darkobas@gmail.com) to get in touch.

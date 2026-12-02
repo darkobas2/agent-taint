@@ -137,6 +137,7 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
                 .get("tool_args")
                 .or_else(|| payload.get("toolArgs"))
                 .or_else(|| payload.get("tool_input"))
+                .or_else(|| payload.get("toolInput"))
                 .cloned()
                 .map(|v| {
                     if let Some(s) = v.as_str() {
@@ -448,5 +449,61 @@ mod tests {
             &json!({"conversation_id": "conv_123", "serverName": "github", "toolName": "get_issue", "arguments": {"id": 1}}),
         );
         assert_eq!(mcp_inv.tool_name, "mcp__github__get_issue");
+    }
+
+    #[test]
+    fn vscode_claude_agy_and_opencode_payload_parsing() {
+        let (sid, inv) = parse_invocation(
+            HookHarness::Vscode,
+            &json!({
+                "sessionId": "vs_42",
+                "toolName": "run_in_terminal",
+                "toolInput": {"command": "git status"},
+                "cwd": "/tmp/ws"
+            }),
+        );
+        assert_eq!(sid, "vs_42");
+        assert_eq!(inv.tool_name, "run_in_terminal");
+        assert_eq!(inv.args["command"], "git status");
+        assert_eq!(inv.cwd.as_deref(), Some("/tmp/ws"));
+
+        let (csid, cinv) = parse_invocation(
+            HookHarness::Claude,
+            &json!({
+                "session_id": "cl_99",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls -la"},
+                "cwd": "/tmp/cl"
+            }),
+        );
+        assert_eq!(csid, "cl_99");
+        assert_eq!(cinv.tool_name, "Bash");
+        assert_eq!(cinv.cwd.as_deref(), Some("/tmp/cl"));
+
+        let (asid, ainv) = parse_invocation(
+            HookHarness::Agy,
+            &json!({
+                "conversationId": "agy_7",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo check"}},
+                "workspacePaths": ["/tmp/agy"]
+            }),
+        );
+        assert_eq!(asid, "agy_7");
+        assert_eq!(ainv.tool_name, "run_command");
+        assert_eq!(ainv.args["CommandLine"], "cargo check");
+        assert_eq!(ainv.cwd.as_deref(), Some("/tmp/agy"));
+
+        let (osid, oinv) = parse_invocation(
+            HookHarness::Opencode,
+            &json!({
+                "sessionID": "oc_5",
+                "tool": "bash",
+                "args": {"command": "echo hi"},
+                "cwd": "/tmp/oc"
+            }),
+        );
+        assert_eq!(osid, "oc_5");
+        assert_eq!(oinv.tool_name, "bash");
+        assert_eq!(oinv.args["command"], "echo hi");
     }
 }

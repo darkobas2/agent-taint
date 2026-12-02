@@ -193,6 +193,12 @@ enum Cmd {
         /// Also push local audit.jsonl events to the control plane
         #[arg(long)]
         push_audit: bool,
+        /// Encrypt audit.jsonl client-side to an `age1...` or GPG recipient and push to /api/v1/ingest/encrypted-audit
+        #[arg(long)]
+        encrypt_audit: Option<String>,
+        /// Fetch, Ed25519-verify, and apply approved remote command/taint-clear grants for local sessions
+        #[arg(long)]
+        apply_grants: bool,
         /// Verify signature without modifying local policy.json or uploading data
         #[arg(long)]
         dry_run: bool,
@@ -981,6 +987,8 @@ fn real_main() -> Result<ExitCode> {
             token,
             push_discover,
             push_audit,
+            encrypt_audit,
+            apply_grants,
             dry_run,
         } => {
             let resolved_token = token.or_else(|| std::env::var("AGENT_TAINT_TOKEN").ok());
@@ -992,6 +1000,8 @@ fn real_main() -> Result<ExitCode> {
                 &state_dir,
                 push_discover,
                 push_audit,
+                encrypt_audit.as_deref(),
+                apply_grants,
                 dry_run,
             )?;
             Ok(ExitCode::SUCCESS)

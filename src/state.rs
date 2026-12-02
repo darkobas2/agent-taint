@@ -14,6 +14,13 @@ pub struct TaintEvent {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovedGrant {
+    pub rule: String,
+    pub exp_unix: u64,
+    pub nonce: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionState {
     pub session_id: String,
@@ -21,6 +28,26 @@ pub struct SessionState {
     pub secrets_accessed: bool,
     pub taint_events: Vec<TaintEvent>,
     pub secret_events: Vec<TaintEvent>,
+    /// Single-use remote approval grants verified via Ed25519 from the control plane
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_grants: Vec<ApprovedGrant>,
+}
+
+impl SessionState {
+    /// Consume one unexpired remote grant matching `tool` or `reason`, pruning expired grants.
+    pub fn consume_matching_grant(&mut self, tool: &str, reason: &str, now: u64) -> bool {
+        self.approved_grants.retain(|g| g.exp_unix > now);
+        let reason_l = reason.to_ascii_lowercase();
+        let tool_l = tool.to_ascii_lowercase();
+        if let Some(pos) = self.approved_grants.iter().position(|g| {
+            let r = g.rule.to_ascii_lowercase();
+            r == "*" || r == tool_l || reason_l.contains(&r)
+        }) {
+            self.approved_grants.remove(pos);
+            return true;
+        }
+        false
+    }
 }
 
 pub fn now_unix() -> u64 {
@@ -209,6 +236,7 @@ mod tests {
                 reason: "external fetch".into(),
             }],
             secret_events: vec![],
+            approved_grants: vec![],
         };
         save_session(&dir, &state).unwrap();
         let loaded = load_session(&dir, "sess-ok");

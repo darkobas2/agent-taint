@@ -69,6 +69,9 @@ mkdir -p "${INSTALL_DIR}"
 install -m 755 "${tmpdir}/${BIN}-${tag}-${target}/${BIN}" "${INSTALL_DIR}/${BIN}"
 
 echo "Installed ${BIN} ${tag} to ${INSTALL_DIR}/${BIN}"
+if command -v agent-gate >/dev/null 2>&1 && [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/agent-gate/approved.json" ]; then
+  echo "Note: agent-gate is installed — run 'agent-gate refresh-guards' to re-pin the upgraded ${BIN} binary."
+fi
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *) echo "Add ${INSTALL_DIR} to your PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;

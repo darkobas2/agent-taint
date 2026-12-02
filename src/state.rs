@@ -162,3 +162,62 @@ pub fn clear_all_sessions(state_dir: &Path) -> Result<usize> {
     }
     Ok(count)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_session_file_loads_as_tainted() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-corrupt-state-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = session_file_path(&dir, "sess-corrupt");
+        fs::write(&path, b"{not valid json!!!").unwrap();
+
+        let loaded = load_session(&dir, "sess-corrupt");
+        assert!(loaded.tainted, "corrupt session file must fail closed as tainted");
+        assert!(!loaded.taint_events.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_session_id_blocks_path_traversal() {
+        let clean = sanitize_session_id("../../etc/passwd");
+        assert!(!clean.contains('/'));
+        assert!(!clean.contains(".."));
+        assert_eq!(sanitize_session_id(""), "default");
+    }
+
+    #[test]
+    fn save_and_reload_session_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-roundtrip-state-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = SessionState {
+            session_id: "sess-ok".into(),
+            tainted: true,
+            secrets_accessed: true,
+            taint_events: vec![TaintEvent {
+                timestamp_unix: 42,
+                tool: "WebFetch".into(),
+                reason: "external fetch".into(),
+            }],
+            secret_events: vec![],
+        };
+        save_session(&dir, &state).unwrap();
+        let loaded = load_session(&dir, "sess-ok");
+        assert!(loaded.tainted);
+        assert!(loaded.secrets_accessed);
+        assert_eq!(loaded.taint_events.len(), 1);
+        assert!(clear_session(&dir, "sess-ok").unwrap());
+        let after_clear = load_session(&dir, "sess-ok");
+        assert!(!after_clear.tainted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

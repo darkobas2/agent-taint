@@ -201,6 +201,7 @@
         <a href="#agents">Developers vs. Agents</a>
         <a href="#learn">Learn → Enforce &amp; Grants</a>
         <a href="#cli">CLI Reference</a>
+        <a href="#roadmap">Roadmap</a>
       </div>
     </aside>
 
@@ -378,6 +379,19 @@ agent-taint repo-profile set &lt;path-or-glob&gt; [--strict-shell true] [--allow
 agent-taint sandbox [--allow-net] -- &lt;command...&gt;
 agent-taint enroll --server &lt;URL&gt; --join-token &lt;atj_...&gt; [--kind developer|agent]
 agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit &lt;age1...&gt;] [--apply-grants]</pre>
+      </section>
+
+      <section id="roadmap">
+        <h2>11. Roadmap — Defense Beyond Hooks</h2>
+        <p>
+          Hooks installed via <code class="in">agent-taint install</code> are user-global (so launching a supported harness in any folder is automatically guarded), but user-space hooks alone cannot stop an <em>unhooked</em> binary running as the same OS user. Upcoming milestones close that gap:
+        </p>
+        <ul>
+          <li><strong>System-wide Managed Settings (<code class="in">agent-taint install --system</code>)</strong>: generate root-owned managed configs (such as <code class="in">/etc/claude-code/managed-settings.json</code> with <code class="in">allowManagedHooksOnly: true</code>, plus MDM templates for Cursor &amp; VS Code) so hooks cannot be disabled per-folder or per-user.</li>
+          <li><strong>Workspace-Jailed Harness Wrapper (<code class="in">agent-taint wrap &lt;harness&gt;</code>)</strong>: run the entire agent process inside <code class="in">bwrap</code> / macOS Seatbelt with only the current repo bind-mounted RW and sibling folders / credential dirs hidden — works even for unhooked harnesses.</li>
+          <li><strong>Fleet Cloud Unhooked Harness &amp; Drift Alerts</strong>: webhook alerts when <code class="in">discover</code> detects an installed harness without active hooks or when an enrolled endpoint stops syncing.</li>
+          <li><strong>Linux Landlock / eBPF Kernel Enforcement</strong>: optional kernel-level path and egress rules so child processes cannot escape workspace or host allowlists even if renamed or statically compiled.</li>
+        </ul>
       </section>
     </article>
   </div>

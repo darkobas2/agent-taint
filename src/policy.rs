@@ -138,6 +138,16 @@ pub struct Policy {
     /// Additional path substrings considered untrusted taint sources
     #[serde(default)]
     pub extra_untrusted_paths: Vec<String>,
+    /// Optional path/glob patterns (e.g. `~/work/**`) scoping where `fleet-policy.json` applies.
+    /// When both `managed_paths` and `managed_remotes` are empty, the fleet policy applies globally.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_paths: Vec<String>,
+    /// Optional git remote patterns (e.g. `github.com/acme/*`) scoping where `fleet-policy.json` applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_remotes: Vec<String>,
+    /// When true in `fleet-policy.json`, ignore local `policy.json` inside managed scopes (strict cloud lockdown).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_local_policy: bool,
 }
 
 fn default_true() -> bool {
@@ -326,6 +336,9 @@ impl Default for Policy {
             extra_taint_tools: Vec::new(),
             extra_credential_paths: Vec::new(),
             extra_untrusted_paths: Vec::new(),
+            managed_paths: Vec::new(),
+            managed_remotes: Vec::new(),
+            lock_local_policy: false,
         }
     }
 }
@@ -590,18 +603,21 @@ pub fn load_policy(path: &Path) -> Result<Policy> {
                 fs::read(path).with_context(|| format!("reading {}", path.display()))?;
             let local_val: Value = serde_json::from_slice(&local_bytes)
                 .with_context(|| format!("parsing {}", path.display()))?;
-            let fleet: Policy = serde_json::from_value(fleet_val.clone())
-                .with_context(|| format!("parsing {}", fleet_path.display()))?;
-            let merged = merge_policy_json(&fleet_val, &local_val);
-            let mut p: Policy = serde_json::from_value(merged).with_context(|| {
-                format!(
-                    "merging {} with {}",
-                    fleet_path.display(),
-                    path.display()
-                )
-            })?;
-            apply_fleet_floor(&mut p, &fleet);
-            Ok(p)
+    let fleet: Policy = serde_json::from_value(fleet_val.clone())
+        .with_context(|| format!("parsing {}", fleet_path.display()))?;
+    if fleet.lock_local_policy {
+        return Ok(fleet);
+    }
+    let merged = merge_policy_json(&fleet_val, &local_val);
+    let mut p: Policy = serde_json::from_value(merged).with_context(|| {
+        format!(
+            "merging {} with {}",
+            fleet_path.display(),
+            path.display()
+        )
+    })?;
+    apply_fleet_floor(&mut p, &fleet);
+    Ok(p)
         }
     }
 }
@@ -626,6 +642,296 @@ fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
             }
         }
     }
+    // Scope & lockdown controls belong solely to the signed fleet policy.
+    merged.managed_paths = fleet.managed_paths.clone();
+    merged.managed_remotes = fleet.managed_remotes.clone();
+    merged.lock_local_policy = fleet.lock_local_policy;
+}
+
+/// Normalize a git remote URL (SSH, SCP-like, or HTTPS) into `host/path` (lowercase host, no `.git`).
+pub fn normalize_git_remote(url: &str) -> String {
+    let mut s = url.trim();
+    if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .or_else(|| s.strip_prefix("ssh://"))
+        .or_else(|| s.strip_prefix("git://"))
+    {
+        s = rest;
+        if let Some((_, after_at)) = s.split_once('@') {
+            s = after_at;
+        }
+        // Strip optional `:port` on host
+        if let Some((host_port, path)) = s.split_once('/') {
+            let host = host_port
+                .split_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(host_port)
+                .to_ascii_lowercase();
+            let clean_path = path.trim_end_matches('/').trim_end_matches(".git");
+            return format!("{host}/{clean_path}");
+        }
+    } else if let Some((left, path)) = s.split_once(':') {
+        // SCP-like: `git@github.com:org/repo.git`
+        let host = left
+            .split_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(left)
+            .to_ascii_lowercase();
+        let clean_path = path.trim_start_matches('/').trim_end_matches('/').trim_end_matches(".git");
+        return format!("{host}/{clean_path}");
+    }
+    let clean = s.trim_end_matches('/').trim_end_matches(".git");
+    if let Some((host, path)) = clean.split_once('/') {
+        format!("{}/{}", host.to_ascii_lowercase(), path)
+    } else {
+        clean.to_ascii_lowercase()
+    }
+}
+
+/// Match a configured remote pattern (e.g. `github.com/acme/*`, `gitlab.internal/**`) against a git remote URL.
+pub fn remote_pattern_matches(pattern: &str, remote_url: &str) -> bool {
+    let pat = normalize_git_remote(pattern);
+    let rem = normalize_git_remote(remote_url);
+    if pat.is_empty() || rem.is_empty() {
+        return false;
+    }
+    let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let rem_segs: Vec<&str> = rem.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() || rem_segs.is_empty() {
+        return false;
+    }
+    // Host segment must match (exact or glob), then path segments
+    path_segments_glob_match(&pat_segs, &rem_segs, false)
+}
+
+/// Read git remote URLs for `cwd` by walking up to `.git/config` without spawning `git`.
+pub fn discover_git_remotes_for_cwd(cwd: &str) -> Vec<String> {
+    let mut dir = Some(Path::new(cwd));
+    let mut git_config_path = None;
+    while let Some(d) = dir {
+        let dot_git = d.join(".git");
+        if dot_git.is_dir() {
+            let cfg = dot_git.join("config");
+            if cfg.is_file() {
+                git_config_path = Some(cfg);
+            }
+            break;
+        } else if dot_git.is_file() {
+            if let Ok(content) = fs::read_to_string(&dot_git)
+                && let Some(raw_dir) = content.trim().strip_prefix("gitdir:")
+            {
+                let gd = PathBuf::from(raw_dir.trim());
+                let resolved = if gd.is_absolute() { gd } else { d.join(gd) };
+                let cfg = resolved.join("config");
+                if cfg.is_file() {
+                    git_config_path = Some(cfg);
+                } else if let Ok(cd) = fs::read_to_string(resolved.join("commondir")) {
+                    let common = resolved.join(cd.trim()).join("config");
+                    if common.is_file() {
+                        git_config_path = Some(common);
+                    }
+                }
+            }
+            break;
+        }
+        dir = d.parent();
+    }
+    let Some(cfg_path) = git_config_path else {
+        return Vec::new();
+    };
+    let Ok(text) = fs::read_to_string(cfg_path) else {
+        return Vec::new();
+    };
+    let mut remotes = Vec::new();
+    let mut in_remote = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_remote = t.to_ascii_lowercase().starts_with("[remote ");
+        } else if in_remote
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+        {
+            let url = v.trim().to_string();
+            if !url.is_empty() {
+                remotes.push(url);
+            }
+        }
+    }
+    remotes
+}
+
+/// Check if a tool invocation's path or shell arguments reference any directory inside `managed_paths`
+/// (prevents starting in an unmanaged personal folder and reaching into a managed work folder).
+pub fn invocation_targets_managed_path(inv: &ToolInvocation, managed_paths: &[String]) -> bool {
+    if managed_paths.is_empty() {
+        return false;
+    }
+    let mut candidates = Vec::new();
+    fn collect_strings(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_strings(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values() {
+                    collect_strings(val, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    collect_strings(&inv.args, &mut candidates);
+    for raw in candidates {
+        // Direct path argument (e.g. Read/Edit/Write Path)
+        let expanded = expand_tilde_path(&raw);
+        if managed_paths
+            .iter()
+            .any(|pat| path_pattern_matches_cwd(pat, &expanded))
+        {
+            return true;
+        }
+        // Shell command tokens (e.g. `cat ~/work/acme/.env` or `grep foo /home/alice/work/bar`)
+        for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '|' | '&' | '=' | '(' | ')')) {
+            if tok.starts_with('/') || tok.starts_with("~/") {
+                let exp_tok = expand_tilde_path(tok);
+                if managed_paths
+                    .iter()
+                    .any(|pat| path_pattern_matches_cwd(pat, &exp_tok))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Result of resolving fleet + local policy for a specific hook invocation context.
+pub struct ResolvedPolicy {
+    pub policy: Policy,
+    /// True if the fleet policy governs this invocation (either unscoped, or matched `managed_paths`/`managed_remotes`, or cross-zone escalated).
+    pub fleet_managed: bool,
+    /// True if `fleet-policy.json` defines `managed_paths` or `managed_remotes`.
+    pub fleet_scoped: bool,
+    /// True if this invocation triggered cross-zone escalation (unmanaged `cwd` touching a managed path).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub escalated_from_path: bool,
+}
+
+/// Resolve the active policy for a hook invocation, respecting `managed_paths`, `managed_remotes`,
+/// and `lock_local_policy` in `fleet-policy.json`.
+/// - When `fleet-policy.json` has `managed_paths` or `managed_remotes` and neither `cwd`, its git remotes,
+///   the tool's target paths, nor `session_in_managed_zone` match, `fleet-policy.json` is skipped so
+///   developers keep full local autonomy (and zero cloud telemetry) in personal folders.
+/// - When inside a managed zone and `lock_local_policy` is true (or `kind == "agent"`), local `policy.json`
+///   is ignored completely.
+pub fn load_policy_for_context(
+    path: &Path,
+    cwd: Option<&str>,
+    inv: Option<&ToolInvocation>,
+    session_in_managed_zone: bool,
+) -> Result<ResolvedPolicy> {
+    let is_fleet_file = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == "fleet-policy.json");
+    let fleet_path = fleet_policy_path_for(path);
+    let has_fleet = !is_fleet_file && fleet_path.exists();
+
+    if !has_fleet {
+        return Ok(ResolvedPolicy {
+            policy: load_policy_raw(path)?,
+            fleet_managed: false,
+            fleet_scoped: false,
+            escalated_from_path: false,
+        });
+    }
+
+    if is_cloud_managed_agent(path) {
+        return Ok(ResolvedPolicy {
+            policy: load_policy_raw(&fleet_path)?,
+            fleet_managed: true,
+            fleet_scoped: false,
+            escalated_from_path: false,
+        });
+    }
+
+    let fleet_bytes =
+        fs::read(&fleet_path).with_context(|| format!("reading {}", fleet_path.display()))?;
+    let fleet_val: Value = serde_json::from_slice(&fleet_bytes)
+        .with_context(|| format!("parsing {}", fleet_path.display()))?;
+    let fleet: Policy = serde_json::from_value(fleet_val.clone())
+        .with_context(|| format!("parsing {}", fleet_path.display()))?;
+
+    let fleet_scoped = !fleet.managed_paths.is_empty() || !fleet.managed_remotes.is_empty();
+    let mut escalated_from_path = false;
+    let in_managed_zone = if !fleet_scoped || session_in_managed_zone {
+        true
+    } else {
+        let cwd_matches_path = cwd.is_some_and(|c| {
+            fleet
+                .managed_paths
+                .iter()
+                .any(|pat| path_pattern_matches_cwd(pat, c))
+        });
+        let cwd_matches_remote = !cwd_matches_path
+            && !fleet.managed_remotes.is_empty()
+            && cwd.is_some_and(|c| {
+                discover_git_remotes_for_cwd(c).iter().any(|rem| {
+                    fleet
+                        .managed_remotes
+                        .iter()
+                        .any(|pat| remote_pattern_matches(pat, rem))
+                })
+            });
+        if cwd_matches_path || cwd_matches_remote {
+            true
+        } else if let Some(invocation) = inv
+            && invocation_targets_managed_path(invocation, &fleet.managed_paths)
+        {
+            escalated_from_path = true;
+            true
+        } else {
+            false
+        }
+    };
+
+    if !in_managed_zone {
+        return Ok(ResolvedPolicy {
+            policy: load_policy_raw(path)?,
+            fleet_managed: false,
+            fleet_scoped: true,
+            escalated_from_path: false,
+        });
+    }
+
+    if fleet.lock_local_policy || !path.exists() {
+        return Ok(ResolvedPolicy {
+            policy: fleet,
+            fleet_managed: true,
+            fleet_scoped,
+            escalated_from_path,
+        });
+    }
+
+    let local_bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let local_val: Value =
+        serde_json::from_slice(&local_bytes).with_context(|| format!("parsing {}", path.display()))?;
+    let merged = merge_policy_json(&fleet_val, &local_val);
+    let mut p: Policy = serde_json::from_value(merged)
+        .with_context(|| format!("merging {} with {}", fleet_path.display(), path.display()))?;
+    apply_fleet_floor(&mut p, &fleet);
+    Ok(ResolvedPolicy {
+        policy: p,
+        fleet_managed: true,
+        fleet_scoped,
+        escalated_from_path,
+    })
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3853,6 +4159,159 @@ mod tests {
         // Non-matching path gets base policy
         let eff_other = policy.effective_for_cwd(Some("/tmp/random"));
         assert!(!eff_other.strict_shell);
+    }
+
+    #[test]
+    fn normalize_and_match_git_remotes() {
+        assert_eq!(
+            normalize_git_remote("git@github.com:Acme/Service-Api.git"),
+            "github.com/Acme/Service-Api"
+        );
+        assert_eq!(
+            normalize_git_remote("https://github.com/Acme/Service-Api.git"),
+            "github.com/Acme/Service-Api"
+        );
+        assert_eq!(
+            normalize_git_remote("ssh://git@gitlab.corp.internal:2222/team/app.git"),
+            "gitlab.corp.internal/team/app"
+        );
+        assert!(remote_pattern_matches(
+            "github.com/Acme/*",
+            "git@github.com:Acme/api.git"
+        ));
+        assert!(remote_pattern_matches(
+            "gitlab.corp.internal/**",
+            "https://user:tok@gitlab.corp.internal/platform/infra/k8s.git"
+        ));
+        assert!(!remote_pattern_matches(
+            "github.com/Acme/*",
+            "git@github.com:personal/toy.git"
+        ));
+    }
+
+    #[test]
+    fn scoped_fleet_policy_frees_personal_folders_and_locks_managed_zones() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-scoped-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("cfg");
+        let work_dir = dir.join("work/acme-api");
+        let personal_dir = dir.join("personal/toy");
+        let cloned_elsewhere = dir.join("scratch/acme-clone");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&personal_dir).unwrap();
+        fs::create_dir_all(cloned_elsewhere.join(".git")).unwrap();
+        fs::write(
+            cloned_elsewhere.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/secret-repo.git\n",
+        )
+        .unwrap();
+
+        let local_path = cfg_dir.join("policy.json");
+        let fleet_path = cfg_dir.join("fleet-policy.json");
+        let work_glob = format!("{}/work/**", dir.display());
+        fs::write(
+            &fleet_path,
+            serde_json::to_vec(&serde_json::json!({
+                "audit_only": false,
+                "strict_shell": true,
+                "lock_local_policy": true,
+                "managed_paths": [work_glob],
+                "managed_remotes": ["github.com/acme/*"],
+                "allowed_hosts": ["corp.internal"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &local_path,
+            serde_json::to_vec(&serde_json::json!({
+                "audit_only": true,
+                "strict_shell": false,
+                "allowed_hosts": ["my-personal-vps.example"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Inside personal folder -> fleet policy skipped, developer's local policy applies freely
+        let res_personal = load_policy_for_context(
+            &local_path,
+            Some(&personal_dir.to_string_lossy()),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(res_personal.fleet_scoped);
+        assert!(!res_personal.fleet_managed);
+        assert!(res_personal.policy.audit_only);
+        assert!(!res_personal.policy.strict_shell);
+        assert!(res_personal
+            .policy
+            .allowed_hosts
+            .contains(&"my-personal-vps.example".to_string()));
+
+        // 2. Inside managed_paths -> fleet policy applies and lock_local_policy ignores local overrides
+        let res_work = load_policy_for_context(
+            &local_path,
+            Some(&work_dir.to_string_lossy()),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(res_work.fleet_scoped);
+        assert!(res_work.fleet_managed);
+        assert!(!res_work.policy.audit_only);
+        assert!(res_work.policy.strict_shell);
+        assert!(!res_work
+            .policy
+            .allowed_hosts
+            .contains(&"my-personal-vps.example".to_string()));
+
+        // 3. Cloned outside managed_paths, but git remote matches managed_remotes -> fleet policy applies
+        let res_remote = load_policy_for_context(
+            &local_path,
+            Some(&cloned_elsewhere.to_string_lossy()),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(res_remote.fleet_managed);
+        assert!(!res_remote.policy.audit_only);
+        assert!(res_remote.policy.strict_shell);
+
+        // 4. Cross-zone escalation: personal cwd, but tool reads a file inside managed_paths
+        let cross_inv = ToolInvocation {
+            tool_name: "Read".to_string(),
+            args: serde_json::json!({ "file_path": format!("{}/work/acme-api/.env", dir.display()) }),
+            cwd: Some(personal_dir.to_string_lossy().to_string()),
+        };
+        let res_cross = load_policy_for_context(
+            &local_path,
+            Some(&personal_dir.to_string_lossy()),
+            Some(&cross_inv),
+            false,
+        )
+        .unwrap();
+        assert!(res_cross.fleet_managed);
+        assert!(res_cross.escalated_from_path);
+        assert!(!res_cross.policy.audit_only);
+
+        // 5. Once session is marked managed_zone=true, subsequent calls stay managed even in personal cwd
+        let res_sticky = load_policy_for_context(
+            &local_path,
+            Some(&personal_dir.to_string_lossy()),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(res_sticky.fleet_managed);
+        assert!(!res_sticky.policy.audit_only);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

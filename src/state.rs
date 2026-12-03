@@ -40,6 +40,10 @@ pub struct SessionState {
     /// Most recently invoked/loaded skill in this session (for runtime skill attribution).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_skill: Option<String>,
+    /// True once this session has entered or touched a `managed_paths`/`managed_remotes` zone
+    /// (prevents starting in an unmanaged folder, reading a managed file, and exfiltrating it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_zone: bool,
 }
 
 impl SessionState {
@@ -280,6 +284,7 @@ mod tests {
             secret_events: vec![],
             approved_grants: vec![],
             active_skill: None,
+            managed_zone: false,
         };
         save_session(&dir, &state).unwrap();
         let loaded = load_session(&dir, "sess-ok");

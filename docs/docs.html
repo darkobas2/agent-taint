@@ -520,6 +520,9 @@ agent-taint clear --all                   # reset all local session states</pre>
               <tr><td><code class="in">extra_taint_tools</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Additional tool name substrings that taint a session.</td></tr>
               <tr><td><code class="in">extra_credential_paths</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Additional path substrings treated as sensitive credentials.</td></tr>
               <tr><td><code class="in">extra_untrusted_paths</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Additional path substrings treated as untrusted taint sources.</td></tr>
+              <tr><td><code class="in">managed_paths</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Fleet-only: path/glob patterns (e.g. <code class="in">~/work/**</code>) scoping where <code class="in">fleet-policy.json</code> applies. Empty = global.</td></tr>
+              <tr><td><code class="in">managed_remotes</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Fleet-only: git remote globs (e.g. <code class="in">github.com/acme/*</code>) catching work repos even if cloned outside <code class="in">managed_paths</code>.</td></tr>
+              <tr><td><code class="in">lock_local_policy</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Fleet-only: ignore local <code class="in">policy.json</code> inside managed scopes (strict cloud-only lockdown).</td></tr>
             </tbody>
           </table>
         </div>
@@ -714,9 +717,21 @@ WantedBy=timers.target</pre>
             </tbody>
           </table>
         </div>
+        <h3>Workspace-Scoped Fleet Policies &amp; Developer Privacy</h3>
+        <p>When a company wants strict lockdown on work repos without restricting or monitoring personal projects on the same laptop, add <code class="in">managed_paths</code>, <code class="in">managed_remotes</code>, and optionally <code class="in">lock_local_policy: true</code> to <code class="in">fleet-policy.json</code>:</p>
+<pre>{
+  "audit_only": false,
+  "audit_omit_detail": true,
+  "lock_local_policy": true,
+  "managed_paths": ["~/work/**", "~/clients/acme/**"],
+  "managed_remotes": ["github.com/acme/*", "gitlab.acme.internal/**"]
+}</pre>
+        <ul>
+          <li><strong>Inside managed folders / remotes</strong>: <code class="in">fleet-policy.json</code> enforces (ignoring local <code class="in">policy.json</code> when <code class="in">lock_local_policy: true</code>), and decision metadata syncs to <code class="in">taintd cloud</code>.</li>
+          <li><strong>Outside managed folders</strong>: <code class="in">fleet-policy.json</code> is skipped completely. Developers keep full autonomy via their own local <code class="in">policy.json</code>, and events from unmanaged folders are tagged <code class="in">fleet_managed: false</code> and <strong>never uploaded</strong> by <code class="in">agent-taint sync</code> (neither plaintext nor E2EE).</li>
+          <li><strong>Cross-zone escalation</strong>: if an AI session started in an unmanaged personal folder reads or targets any path inside <code class="in">managed_paths</code>, <code class="in">agent-taint</code> immediately engages the managed fleet policy and marks the session <code class="in">managed_zone: true</code> for the remainder of the session.</li>
+        </ul>
       </section>
-
-      <!-- 11. LEARN -> ENFORCE & GRANTS -->
       <section id="learn">
         <h2>11. Learn → Confirm → Enforce, Remote Grants &amp; E2EE Audit</h2>
         <ul>

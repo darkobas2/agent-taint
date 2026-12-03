@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::audit::{record_block, record_taint, summarize_invocation_detail};
 use crate::policy::{
     Policy, ToolInvocation, Verdict, classify_secret_access, classify_taint_source,
-    evaluate_pre_tool, mcp_server_name,
+    evaluate_pre_tool, load_policy_for_context, mcp_server_name,
 };
 use crate::state::{TaintEvent, load_session, lock_session, now_unix, save_session};
 
@@ -282,16 +282,48 @@ pub fn run_hook(
     harness: HookHarness,
     phase: HookPhase,
     state_dir: &Path,
-    policy: &Policy,
+    policy_path: &Path,
+    strict_override: bool,
+    audit_override: bool,
 ) -> ExitCode {
     let payload = read_stdin_json();
     let (session_id, inv) = parse_invocation(harness, &payload);
     let _session_lock = lock_session(state_dir, &session_id);
 
+    let mut state = load_session(state_dir, &session_id);
+    let resolved = match load_policy_for_context(
+        policy_path,
+        inv.cwd.as_deref(),
+        Some(&inv),
+        state.managed_zone,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("agent-taint: policy load error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut pol = resolved.policy;
+    if strict_override {
+        pol.strict_shell = true;
+    }
+    if audit_override && !(resolved.fleet_managed && pol.lock_local_policy) {
+        pol.audit_only = true;
+    }
+    let policy: &Policy = &pol;
+    let fleet_managed_tag = if resolved.fleet_scoped {
+        Some(resolved.fleet_managed)
+    } else {
+        None
+    };
+
     match phase {
         HookPhase::Post => {
-            let mut state = load_session(state_dir, &session_id);
             let mut dirty = false;
+            if resolved.fleet_scoped && resolved.fleet_managed && !state.managed_zone {
+                state.managed_zone = true;
+                dirty = true;
+            }
 
             if let Some(skill) = detect_skill_activation(&inv)
                 && state.active_skill.as_deref() != Some(skill.as_str())
@@ -316,6 +348,7 @@ pub fn run_hook(
                     inv.cwd.clone(),
                     detail,
                     state.active_skill.clone(),
+                    fleet_managed_tag,
                 );
                 state.tainted = true;
                 state.taint_events.push(TaintEvent {
@@ -343,11 +376,18 @@ pub fn run_hook(
             ExitCode::SUCCESS
         }
         HookPhase::Pre => {
-            let mut state = load_session(state_dir, &session_id);
+            let mut dirty = false;
+            if resolved.fleet_scoped && resolved.fleet_managed && !state.managed_zone {
+                state.managed_zone = true;
+                dirty = true;
+            }
             if let Some(skill) = detect_skill_activation(&inv)
                 && state.active_skill.as_deref() != Some(skill.as_str())
             {
                 state.active_skill = Some(skill);
+                dirty = true;
+            }
+            if dirty {
                 let _ = save_session(state_dir, &state);
             }
             let mut decision = evaluate_pre_tool(&state, &inv, policy);
@@ -387,6 +427,7 @@ pub fn run_hook(
                     inv.cwd.clone(),
                     detail,
                     state.active_skill.clone(),
+                    fleet_managed_tag,
                 );
                 if policy.audit_only {
                     if harness == HookHarness::Agy {

@@ -29,6 +29,8 @@ pub struct AuditEntry {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     /// Present when `fleet-policy.json` is workspace-scoped (`managed_paths` / `managed_remotes`).
     /// Events with `Some(false)` come from unmanaged personal folders and are never synced to cloud.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,6 +163,7 @@ pub fn record_taint(
     cwd: Option<String>,
     detail: Option<String>,
     skill: Option<String>,
+    harness: Option<String>,
     fleet_managed: Option<bool>,
 ) {
     append_audit(
@@ -178,6 +181,7 @@ pub fn record_taint(
             cwd,
             detail,
             skill,
+            harness,
             fleet_managed,
         },
     );
@@ -195,6 +199,7 @@ pub fn record_block(
     cwd: Option<String>,
     detail: Option<String>,
     skill: Option<String>,
+    harness: Option<String>,
     fleet_managed: Option<bool>,
 ) {
     append_audit(
@@ -212,6 +217,7 @@ pub fn record_block(
             cwd,
             detail,
             skill,
+            harness,
             fleet_managed,
         },
     );
@@ -757,7 +763,9 @@ pub fn run_interactive_review(
         };
         let proj_tag = format_projects_tag(&cand.projects);
         println!("  {kind_label} `{}` ({}x){proj_tag}", cand.value, cand.count);
-        if let Some(proj) = default_project {
+        let candidate_project: Option<&str> = default_project
+            .or_else(|| cand.projects.first().map(String::as_str));
+        if let Some(proj) = candidate_project {
             print!(
                 "  Allow? [p]roject ({}) / [g]lobal / [s]kip / [q]uit [s]: ",
                 shorten_home(proj)
@@ -776,10 +784,10 @@ pub fn run_interactive_review(
             break;
         }
         let target_scope = match choice.as_str() {
-            "p" | "project" => match default_project {
+            "p" | "project" => match candidate_project {
                 Some(proj) => Some(proj.to_string()),
                 None => {
-                    println!("  (no project detected for cwd — skipped)\n");
+                    println!("  (no project detected for cwd or audit event — skipped)\n");
                     continue;
                 }
             },
@@ -903,6 +911,7 @@ mod tests {
                 cwd: Some("/tmp/repo-a".into()),
                 detail: Some("gh pr view 123".into()),
                 skill: Some("pr-review".into()),
+                harness: None,
                 fleet_managed: None,
             },
             AuditEntry {
@@ -918,6 +927,7 @@ mod tests {
                 cwd: Some("/tmp/repo-a".into()),
                 detail: Some("cargo publish".into()),
                 skill: Some("pr-review".into()),
+                harness: None,
                 fleet_managed: None,
             },
             AuditEntry {
@@ -933,6 +943,7 @@ mod tests {
                 cwd: None,
                 detail: None,
                 skill: None,
+                harness: None,
                 fleet_managed: None,
             },
             AuditEntry {
@@ -948,6 +959,7 @@ mod tests {
                 cwd: Some("/tmp/repo-b".into()),
                 detail: Some("wget http://198.51.100.10/status".into()),
                 skill: Some("pr-review".into()),
+                harness: None,
                 fleet_managed: None,
             },
         ];
@@ -1000,6 +1012,7 @@ mod tests {
                 cwd: Some("/tmp/proj".into()),
                 detail: None,
                 skill: None,
+                harness: None,
                 fleet_managed: None,
             });
         }

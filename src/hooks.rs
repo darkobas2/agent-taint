@@ -10,7 +10,7 @@ use crate::policy::{
     Policy, ToolInvocation, Verdict, classify_secret_access, classify_taint_source,
     evaluate_pre_tool, mcp_server_name,
 };
-use crate::state::{TaintEvent, load_session, now_unix, save_session};
+use crate::state::{TaintEvent, load_session, lock_session, now_unix, save_session};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HookHarness {
@@ -286,6 +286,7 @@ pub fn run_hook(
 ) -> ExitCode {
     let payload = read_stdin_json();
     let (session_id, inv) = parse_invocation(harness, &payload);
+    let _session_lock = lock_session(state_dir, &session_id);
 
     match phase {
         HookPhase::Post => {
@@ -355,6 +356,7 @@ pub fn run_hook(
                 && state.consume_matching_grant(
                     &inv.tool_name,
                     decision.reason.as_deref().unwrap_or(""),
+                    decision.target_host.as_deref(),
                     now_unix(),
                 )
             {

@@ -16,7 +16,13 @@ pub struct TaintEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApprovedGrant {
+    /// Tool the blocked call used; a grant without one (written by an older version) matches nothing.
+    #[serde(default)]
+    pub tool: String,
     pub rule: String,
+    /// Host or MCP server the operator approved, when the request named one.
+    #[serde(default)]
+    pub target: String,
     pub exp_unix: u64,
     pub nonce: String,
 }
@@ -37,14 +43,29 @@ pub struct SessionState {
 }
 
 impl SessionState {
-    /// Consume one unexpired remote grant matching `tool` or `reason`, pruning expired grants.
-    pub fn consume_matching_grant(&mut self, tool: &str, reason: &str, now: u64) -> bool {
+    /// Consume one unexpired remote grant for this blocked call, pruning expired grants. A grant covers a call
+    /// only when all of what the operator approved matches: the same tool, a rule that is a meaningful part of
+    /// the block reason (not empty, not a wildcard), and the same target when the grant names one.
+    pub fn consume_matching_grant(
+        &mut self,
+        tool: &str,
+        reason: &str,
+        target: Option<&str>,
+        now: u64,
+    ) -> bool {
+        const MIN_RULE_LEN: usize = 6;
         self.approved_grants.retain(|g| g.exp_unix > now);
         let reason_l = reason.to_ascii_lowercase();
-        let tool_l = tool.to_ascii_lowercase();
         if let Some(pos) = self.approved_grants.iter().position(|g| {
-            let r = g.rule.to_ascii_lowercase();
-            r == "*" || r == tool_l || reason_l.contains(&r)
+            let rule = g.rule.trim().to_ascii_lowercase();
+            let grant_target = g.target.trim();
+            !g.tool.is_empty()
+                && g.tool.eq_ignore_ascii_case(tool)
+                && rule.len() >= MIN_RULE_LEN
+                && reason_l.contains(&rule)
+                && (grant_target.is_empty()
+                    || grant_target == "-"
+                    || target.is_some_and(|t| t.eq_ignore_ascii_case(grant_target)))
         }) {
             self.approved_grants.remove(pos);
             return true;
@@ -123,6 +144,24 @@ fn tainted_unreadable(mut s: SessionState) -> SessionState {
         reason: "session state file unreadable or corrupt".into(),
     });
     s
+}
+
+/// Exclusive lock on one session's state, held by a hook from loading the state to saving it, so two tool calls
+/// running in parallel cannot overwrite each other's update (one of them marking the session tainted). Released
+/// when dropped. `None` when the lock cannot be taken; the hook then runs unlocked rather than not at all.
+pub fn lock_session(state_dir: &Path, session_id: &str) -> Option<fs::File> {
+    fs::create_dir_all(state_dir).ok()?;
+    let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+    let path = state_dir.join(format!(".{}.lock", sanitize_session_id(session_id)));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);

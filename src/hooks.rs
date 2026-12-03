@@ -26,6 +26,18 @@ pub enum HookHarness {
     Opencode,
 }
 
+impl HookHarness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookHarness::Claude => "claude",
+            HookHarness::Cursor => "cursor",
+            HookHarness::Vscode => "vscode",
+            HookHarness::Agy => "agy",
+            HookHarness::Opencode => "opencode",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HookPhase {
     /// Before tool execution (enforces policy when tainted)
@@ -348,6 +360,7 @@ pub fn run_hook(
                     inv.cwd.clone(),
                     detail,
                     state.active_skill.clone(),
+                    Some(harness.as_str().to_string()),
                     fleet_managed_tag,
                 );
                 state.tainted = true;
@@ -427,6 +440,7 @@ pub fn run_hook(
                     inv.cwd.clone(),
                     detail,
                     state.active_skill.clone(),
+                    Some(harness.as_str().to_string()),
                     fleet_managed_tag,
                 );
                 if policy.audit_only {

@@ -642,6 +642,82 @@ Contact: hello@taintd.dev
       border-color: var(--border-hi);
     }
 
+    /* Bento coverage grid */
+    .bento {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+    }
+    .bento-card {
+      background: var(--bg-panel);
+      background-image: var(--sheen);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+      box-shadow: var(--card-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color 0.18s ease, transform 0.18s ease;
+    }
+    .bento-card:hover {
+      border-color: var(--border-hi);
+      transform: translateY(-1px);
+    }
+    .bento-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .bento-title {
+      font-weight: 700;
+      font-size: 0.94rem;
+      letter-spacing: -0.015em;
+    }
+    .bento-tag {
+      font-family: var(--mono);
+      font-size: 0.67rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--green-soft);
+      color: var(--green-hi);
+      border: 1px solid rgba(16, 185, 129, 0.28);
+    }
+    .bento-tag.red {
+      background: var(--red-soft);
+      color: var(--red-hi);
+      border-color: rgba(239, 68, 68, 0.3);
+    }
+    .bento-tag.blue {
+      background: rgba(59, 130, 246, 0.13);
+      color: #60a5fa;
+      border-color: rgba(59, 130, 246, 0.3);
+    }
+    .bento-card p {
+      font-size: 0.84rem;
+      color: var(--text-2);
+      line-height: 1.5;
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: auto;
+      padding-top: 2px;
+    }
+    .chip {
+      font-family: var(--mono);
+      font-size: 0.71rem;
+      color: var(--text-2);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
+      border-radius: 5px;
+    }
+
     .tool-box {
       position: relative;
       background: var(--bg-panel);
@@ -873,6 +949,7 @@ Contact: hello@taintd.dev
       .hero-grid,
       .two-col,
       .three-col,
+      .bento,
       .tier-grid,
       .teams-grid {
         grid-template-columns: 1fr;
@@ -1076,58 +1153,93 @@ Contact: hello@taintd.dev
     <section id="coverage" class="block">
       <div class="container">
         <div class="section-head">
-          <h2>What it covers</h2>
-          <span class="sub">deterministic · local-first</span>
+          <h2>Defense in depth, hook to kernel</h2>
+          <a class="sub" href="/docs.html" style="color: var(--green-hi);">Full spec &amp; threat model →</a>
         </div>
 
-        <table class="spec">
-          <tbody>
-            <tr>
-              <th>Harnesses</th>
-              <td>Claude Code, Cursor, VS Code / GitHub Copilot, Antigravity (<code class="in">agy</code>), OpenCode</td>
-            </tr>
-            <tr>
-              <th>Taint sources</th>
-              <td><code class="in">WebFetch</code>, <code class="in">WebSearch</code>, untrusted MCP servers, external git/GitHub issue &amp; PR reads, unapproved repositories</td>
-            </tr>
-            <tr>
-              <th>Credential files</th>
-              <td><code class="in">~/.ssh</code>, <code class="in">~/.aws</code>, <code class="in">~/.gnupg</code>, <code class="in">~/.kube</code>, <code class="in">.env*</code>, <code class="in">.netrc</code>, <code class="in">.npmrc</code>, <code class="in">.cargo/credentials</code>, <code class="in">.git-credentials</code>, <code class="in">/proc/*/environ</code></td>
-            </tr>
-            <tr>
-              <th>Env &amp; vaults</th>
-              <td><code class="in">env</code>, <code class="in">printenv</code>, <code class="in">export -p</code>, <code class="in">declare -p</code>, <code class="in">os.environ</code>, <code class="in">process.env</code>, <code class="in">$*_TOKEN</code> / <code class="in">_SECRET</code> / <code class="in">_API_KEY</code> / <code class="in">_PASSWORD</code>, vault CLIs (<code class="in">bws</code>, <code class="in">bw</code>, <code class="in">op</code>, <code class="in">vault</code>, <code class="in">sops -d</code>, <code class="in">gpg -d</code>, <code class="in">kubectl get secret -o</code>), plus OS sandbox env-scrubbing</td>
-            </tr>
-            <tr>
-              <th>Network &amp; publish</th>
-              <td><code class="in">curl</code>, <code class="in">wget</code>, <code class="in">ssh</code>, <code class="in">scp</code>, <code class="in">rsync</code>, <code class="in">nc</code>, <code class="in">gh</code> writes, <code class="in">cargo</code>/<code class="in">npm</code>/<code class="in">poetry</code> publish, inline Python/Node/Ruby HTTP egress — with <code class="in">*.internal.example</code> subdomain wildcards and <code class="in">*</code>/<code class="in">**</code> repo profile globs</td>
-            </tr>
-            <tr>
-              <th>Persistence &amp; evasion</th>
-              <td>Shell rc/profile files, git hooks, harness hooks &amp; policy self-protection, <code class="in">base64 -d | sh</code>, <code class="in">eval $(...)</code>, <code class="in">${!...}</code> indirect expansion</td>
-            </tr>
-            <tr>
-              <th>Skill profiling</th>
-              <td>Static capability, CLI, host, and risk profiling in <code class="in">agent-gate scan</code>; runtime skill attribution of taints and blocks in <code class="in">agent-taint review</code></td>
-            </tr>
-            <tr>
-              <th>Safe rollout</th>
-              <td><code class="in">agent-taint mode audit</code> and <code class="in">agent-gate --audit</code> log would-be blocks to local <code class="in">audit.jsonl</code> before enforcing; Learn Mode auto-synthesizes draft allowlists for one-click promotion</td>
-            </tr>
-            <tr>
-              <th>Device identity</th>
-              <td>One-time join tokens (<code class="in">agent-taint enroll</code>) mint per-machine Ed25519 keys stored in macOS Keychain or Linux <code class="in">systemd-creds</code> — zero plaintext API tokens on disk, nonce-protected signed sync, instant revocation</td>
-            </tr>
-            <tr>
-              <th>Standalone agents</th>
-              <td>Headless bots &amp; relays enrolled as <code class="in">--kind agent</code> run in strict cloud-managed mode: local <code class="in">policy.json</code> overrides are ignored and local allowlist mutations are refused</td>
-            </tr>
-            <tr>
-              <th>Privacy</th>
-              <td>100% local by default. Optional fleet sync never transmits free-text prompts or tool arguments — only structured metadata, or client-side E2EE (<code class="in">age</code> / GPG) audit logs</td>
-            </tr>
-          </tbody>
-        </table>
+        <div class="bento">
+          <div class="bento-card">
+            <div class="bento-top">
+              <span class="bento-title">Taint &amp; Reverse Trifecta</span>
+              <span class="bento-tag red">SESSION</span>
+            </div>
+            <p>Marks sessions on untrusted web, MCP, PR/issue reads, or untrusted repos — and blocks egress after any secret read.</p>
+            <div class="chips">
+              <span class="chip">WebFetch</span>
+              <span class="chip">MCP</span>
+              <span class="chip">gh pr diff</span>
+              <span class="chip">Claude · Cursor · VS Code · agy · OpenCode</span>
+            </div>
+          </div>
+
+          <div class="bento-card">
+            <div class="bento-top">
+              <span class="bento-title">Credentials &amp; Vault CLIs</span>
+              <span class="bento-tag red">SECRETS</span>
+            </div>
+            <p>Stops reads of keyfiles, <code class="in">.env*</code>, <code class="in">/proc/*/environ</code>, env dumps, and secret managers once tainted.</p>
+            <div class="chips">
+              <span class="chip">~/.ssh</span>
+              <span class="chip">~/.aws</span>
+              <span class="chip">~/.kube</span>
+              <span class="chip">bws · bw · op · vault · sops</span>
+            </div>
+          </div>
+
+          <div class="bento-card">
+            <div class="bento-top">
+              <span class="bento-title">Egress, Wildcards &amp; Strict Mode</span>
+              <span class="bento-tag">POLICY</span>
+            </div>
+            <p>Blocks outbound tools &amp; inline HTTP scripts, or flips to allowlist-only <code class="in">strict_shell</code> with subdomain &amp; path globs.</p>
+            <div class="chips">
+              <span class="chip">*.internal.example</span>
+              <span class="chip">/home/*/work/**</span>
+              <span class="chip">strict_shell</span>
+              <span class="chip">mode audit</span>
+            </div>
+          </div>
+
+          <div class="bento-card">
+            <div class="bento-top">
+              <span class="bento-title">OS Kernel Sandbox</span>
+              <span class="bento-tag">KERNEL</span>
+            </div>
+            <p>Enforces network &amp; credential boundaries in the kernel so renamed or compiled binaries cannot escape.</p>
+            <div class="chips">
+              <span class="chip">bwrap --unshare-net</span>
+              <span class="chip">macOS Seatbelt</span>
+              <span class="chip">env scrub</span>
+            </div>
+          </div>
+
+          <div class="bento-card">
+            <div class="bento-top">
+              <span class="bento-title">Signed Repo Supply Chain</span>
+              <span class="bento-tag">GATE</span>
+            </div>
+            <p>Pins repo hooks, <code class="in">.mcp.json</code>, and <code class="in">SKILL.md</code> with GPG/SSH signatures, static skill risk profiling, and binary hashing.</p>
+            <div class="chips">
+              <span class="chip">BLAKE3</span>
+              <span class="chip">gpgv / YubiKey</span>
+              <span class="chip">skill scan</span>
+            </div>
+          </div>
+
+          <div class="bento-card">
+            <div class="bento-top">
+              <span class="bento-title">Zero-Token Fleet &amp; Bot Lockdown</span>
+              <span class="bento-tag blue">CLOUD</span>
+            </div>
+            <p>One-time join tokens mint Ed25519 keys in OS secret storage. Standalone bots lock strictly to signed cloud policy.</p>
+            <div class="chips">
+              <span class="chip">systemd-creds</span>
+              <span class="chip">macOS Keychain</span>
+              <span class="chip">--kind agent</span>
+              <span class="chip">E2EE age/GPG</span>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 

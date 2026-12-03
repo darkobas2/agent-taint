@@ -330,10 +330,95 @@ impl Default for Policy {
     }
 }
 
+fn expand_tilde_path(pat: &str) -> String {
+    let trimmed = pat.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return format!("{}/{}", home.trim_end_matches('/'), rest);
+    }
+    trimmed.to_string()
+}
+
+fn segment_glob_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn path_segments_glob_match(pat_segs: &[&str], cwd_segs: &[&str], allow_descendants: bool) -> bool {
+    fn rec(p: &[&str], c: &[&str], allow_desc: bool) -> bool {
+        if p.is_empty() {
+            return allow_desc || c.is_empty();
+        }
+        if p[0] == "**" {
+            // `**` matches 0 or more path components
+            if rec(&p[1..], c, allow_desc) {
+                return true;
+            }
+            if !c.is_empty() {
+                return rec(p, &c[1..], allow_desc);
+            }
+            return false;
+        }
+        if c.is_empty() {
+            return false;
+        }
+        segment_glob_match(p[0], c[0]) && rec(&p[1..], &c[1..], allow_desc)
+    }
+    rec(pat_segs, cwd_segs, allow_descendants)
+}
+
+/// Match a configured repo/directory pattern against `cwd`.
+/// Supports exact/prefix paths, leading `~/`, `*` (single path segment), and `**` (any depth).
+/// Matching a directory also covers its subdirectories.
+pub fn path_pattern_matches_cwd(pattern: &str, cwd: &str) -> bool {
+    let expanded = expand_tilde_path(pattern);
+    let pat = expanded.trim_end_matches('/');
+    let cwd_norm = cwd.trim_end_matches('/');
+    if pat.is_empty() || cwd_norm.is_empty() {
+        return false;
+    }
+    if !pat.contains('*') && !pat.contains('?') {
+        return cwd_norm == pat || cwd_norm.starts_with(&format!("{pat}/"));
+    }
+    if pat.starts_with('/') != cwd_norm.starts_with('/') {
+        return false;
+    }
+    let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let cwd_segs: Vec<&str> = cwd_norm.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() {
+        return false;
+    }
+    path_segments_glob_match(&pat_segs, &cwd_segs, true)
+}
+
 impl Policy {
-    /// Resolve the effective policy for a given working directory by applying the longest
-    /// matching entry from `repo_profiles` (if any). Profiles live only in user policy.json,
-    /// never inside the repo itself.
+    /// Resolve the effective policy for a given working directory by applying the most specific
+    /// matching entry from `repo_profiles` (exact/prefix matches outrank glob wildcards, then
+    /// longest pattern wins). Profiles live only in user policy.json, never inside the repo itself.
     pub fn effective_for_cwd(&self, cwd: Option<&str>) -> std::borrow::Cow<'_, Policy> {
         let Some(cwd) = cwd else {
             return std::borrow::Cow::Borrowed(self);
@@ -341,10 +426,11 @@ impl Policy {
         let matched = self
             .repo_profiles
             .iter()
-            .filter(|(repo, _)| {
-                !repo.is_empty() && (cwd == repo.as_str() || cwd.starts_with(&format!("{repo}/")))
-            })
-            .max_by_key(|(repo, _)| repo.len());
+            .filter(|(repo, _)| path_pattern_matches_cwd(repo, cwd))
+            .max_by_key(|(repo, _)| {
+                let is_exact = !repo.contains('*') && !repo.contains('?');
+                (is_exact, repo.len())
+            });
 
         let Some((repo, profile)) = matched else {
             return std::borrow::Cow::Borrowed(self);
@@ -623,7 +709,7 @@ fn is_subagent_tool(name_lower: &str) -> bool {
 pub fn cwd_is_untrusted_repo(cwd: Option<&str>, policy: &Policy) -> Option<String> {
     let cwd = cwd?;
     for repo in &policy.untrusted_repos {
-        if !repo.is_empty() && (cwd == repo || cwd.starts_with(&format!("{repo}/"))) {
+        if path_pattern_matches_cwd(repo, cwd) {
             return Some(repo.clone());
         }
     }
@@ -1909,6 +1995,22 @@ fn extract_egress_hosts(cmd: &str, tool: &str) -> Vec<String> {
     hosts
 }
 
+fn host_pattern_matches(pattern: &str, host_lower: &str) -> bool {
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        // Require at least two DNS labels in suffix (e.g. `*.internal.example`), rejecting `*` or `*.com`.
+        if !suffix.contains('.') || !is_valid_host(suffix) {
+            return false;
+        }
+        let dot_suffix = format!(".{suffix}");
+        return host_lower.len() > dot_suffix.len() && host_lower.ends_with(&dot_suffix);
+    }
+    pat == host_lower
+}
+
 fn host_is_allowed(host: &str, policy: &Policy) -> bool {
     if !is_valid_host(host) {
         return false;
@@ -1917,7 +2019,7 @@ fn host_is_allowed(host: &str, policy: &Policy) -> bool {
     policy
         .allowed_hosts
         .iter()
-        .any(|allowed| allowed.trim().eq_ignore_ascii_case(&h))
+        .any(|allowed| host_pattern_matches(allowed, &h))
 }
 
 fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Option<String>)> {
@@ -3709,6 +3811,48 @@ mod tests {
         });
         assert!(err.is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_hosts_and_repo_profiles_support_safe_wildcards() {
+        let mut policy = Policy::default();
+        policy.allowed_hosts.push("*.internal.example".into());
+        policy.allowed_hosts.push("*.com".into()); // too broad, must be ignored
+        policy.allowed_hosts.push("*".into()); // bare wildcard, must be ignored
+
+        assert!(host_is_allowed("api.internal.example", &policy));
+        assert!(host_is_allowed("a.b.internal.example", &policy));
+        assert!(!host_is_allowed("internal.example", &policy));
+        assert!(!host_is_allowed("evil-internal.example", &policy));
+        assert!(!host_is_allowed("attacker.com", &policy));
+
+        policy.repo_profiles.insert(
+            "/home/*/work/**".into(),
+            RepoProfile {
+                allowed_hosts: vec!["*.corp.internal".into()],
+                strict_shell: Some(true),
+                ..Default::default()
+            },
+        );
+        policy.repo_profiles.insert(
+            "/home/alice/work/open-source".into(),
+            RepoProfile {
+                strict_shell: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let eff_glob = policy.effective_for_cwd(Some("/home/alice/work/service-a/src"));
+        assert!(eff_glob.strict_shell);
+        assert!(host_is_allowed("db.corp.internal", &eff_glob));
+
+        // Exact/prefix profile outranks glob wildcard
+        let eff_exact = policy.effective_for_cwd(Some("/home/alice/work/open-source/pkg"));
+        assert!(!eff_exact.strict_shell);
+
+        // Non-matching path gets base policy
+        let eff_other = policy.effective_for_cwd(Some("/tmp/random"));
+        assert!(!eff_other.strict_shell);
     }
 }
 

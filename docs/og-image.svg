@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <radialGradient id="g1" cx="18%" cy="15%" r="55%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#080a0e" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g2" cx="85%" cy="20%" r="55%">
+      <stop offset="0%" stop-color="#ef4444" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#080a0e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="55%" stop-color="#6ee7b7"/>
+      <stop offset="100%" stop-color="#f87171"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="#080a0e"/>
+  <rect width="1200" height="630" fill="url(#g1)"/>
+  <rect width="1200" height="630" fill="url(#g2)"/>
+  <rect x="28" y="28" width="1144" height="574" rx="20" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="2"/>
+
+  <!-- Brand icon + name -->
+  <rect x="76" y="74" width="54" height="54" rx="12" fill="#090c10" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1.5"/>
+  <line x1="89" y1="91" x2="117" y2="91" stroke="#f3f4f6" stroke-width="3.5" stroke-linecap="round"/>
+  <line x1="103" y1="91" x2="103" y2="115" stroke="#f3f4f6" stroke-width="3.5" stroke-linecap="round"/>
+  <circle cx="93" cy="105" r="3.5" fill="#10b981"/>
+  <circle cx="113" cy="105" r="3.5" fill="#ef4444"/>
+  <text x="148" y="110" fill="#eef2f6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="30" font-weight="700">taintd.dev</text>
+
+  <!-- Pill -->
+  <rect x="820" y="82" width="304" height="36" rx="18" fill="#10b981" fill-opacity="0.14" stroke="#10b981" stroke-opacity="0.4"/>
+  <text x="972" y="105" text-anchor="middle" fill="#34d399" font-family="ui-monospace, monospace" font-size="16" font-weight="600">&lt;5ms Rust hook · 0 daemons</text>
+
+  <!-- Headline -->
+  <text x="76" y="240" fill="#eef2f6" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="68" font-weight="700" letter-spacing="-2">Least privilege for</text>
+  <text x="76" y="320" fill="url(#accent)" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="68" font-weight="700" letter-spacing="-2">AI coding agents.</text>
+
+  <!-- Subtitle -->
+  <text x="76" y="388" fill="#9aa4b2" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="26">Runtime taint tracking, kernel sandboxing, signed repo gates,</text>
+  <text x="76" y="424" fill="#9aa4b2" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="26">and a zero-token Ed25519 fleet control plane.</text>
+
+  <!-- Bottom terminal bar -->
+  <rect x="76" y="482" width="1048" height="72" rx="12" fill="#06080c" stroke="#ffffff" stroke-opacity="0.14"/>
+  <text x="106" y="526" fill="#687385" font-family="ui-monospace, monospace" font-size="22">$</text>
+  <text x="132" y="526" fill="#e5e9f0" font-family="ui-monospace, monospace" font-size="22">curl -fsSL </text>
+  <text x="272" y="526" fill="#34d399" font-family="ui-monospace, monospace" font-size="22">https://taintd.dev/install.sh</text>
+  <text x="660" y="526" fill="#e5e9f0" font-family="ui-monospace, monospace" font-size="22"> | bash</text>
+  <text x="1096" y="525" text-anchor="end" fill="#687385" font-family="ui-monospace, monospace" font-size="18">Claude · Cursor · VS Code · agy · OpenCode</text>
+</svg>

@@ -4,9 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark light">
-  <title>Docs — taintd (agent-taint, agent-gate &amp; taintd cloud)</title>
+  <title>Documentation — taintd.dev</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <meta name="description" content="Documentation for agent-taint, agent-gate, and taintd cloud: threat model, defense layers, policy wildcards, OS sandboxing, and zero-token Ed25519 fleet enrollment.">
+  <meta name="description" content="Complete technical documentation for agent-taint, agent-gate, and taintd cloud: harness hooks, taint model, policy schema, OS sandboxing, Ed25519 fleet enrollment, and CLI reference.">
   <style>
     :root {
       --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -15,19 +15,22 @@
       --bg-panel: #10141b;
       --bg-code: #06080c;
       --border: rgba(255, 255, 255, 0.08);
-      --border-hi: rgba(255, 255, 255, 0.15);
+      --border-hi: rgba(255, 255, 255, 0.14);
       --text: #eef2f6;
       --text-2: #9aa4b2;
       --text-3: #667080;
       --green: #10b981;
       --green-hi: #34d399;
-      --green-soft: rgba(16, 185, 129, 0.13);
+      --green-soft: rgba(16, 185, 129, 0.14);
       --red: #ef4444;
       --red-hi: #f87171;
-      --red-soft: rgba(239, 68, 68, 0.13);
-      --blue: #60a5fa;
+      --red-soft: rgba(239, 68, 68, 0.14);
+      --blue: #3b82f6;
+      --blue-hi: #60a5fa;
       --blue-soft: rgba(59, 130, 246, 0.14);
-      --header-bg: rgba(8, 10, 14, 0.84);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --header-bg: rgba(8, 10, 14, 0.85);
     }
     @media (prefers-color-scheme: light) {
       :root {
@@ -46,115 +49,222 @@
         --red-hi: #b91c1c;
         --red-soft: rgba(220, 38, 38, 0.1);
         --blue: #2563eb;
+        --blue-hi: #1d4ed8;
         --blue-soft: rgba(37, 99, 235, 0.1);
+        --amber: #d97706;
+        --amber-soft: rgba(217, 119, 6, 0.1);
         --header-bg: rgba(246, 248, 250, 0.88);
       }
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html { scroll-behavior: smooth; }
     body {
-      background: var(--bg); color: var(--text);
-      font-family: var(--sans); font-size: 15px; line-height: 1.62;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 15px;
+      line-height: 1.65;
       -webkit-font-smoothing: antialiased;
     }
     a { color: inherit; text-decoration: none; }
     header {
-      position: sticky; top: 0; z-index: 40;
-      background: var(--header-bg); backdrop-filter: blur(12px);
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--header-bg);
+      backdrop-filter: blur(14px);
       border-bottom: 1px solid var(--border);
     }
     .nav {
-      max-width: 1180px; margin: 0 auto; padding: 0 24px; height: 56px;
-      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 0 24px;
+      height: 58px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
     }
     .brand {
-      display: inline-flex; align-items: center; gap: 10px;
-      font-family: var(--mono); font-weight: 700; font-size: 0.95rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 0.96rem;
     }
-    .brand svg { width: 24px; height: 24px; }
-    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 0.87rem; color: var(--text-2); }
+    .brand-icon { width: 24px; height: 24px; display: block; }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 0.88rem;
+      color: var(--text-2);
+    }
     .nav-links a:hover, .nav-links a.active { color: var(--text); }
     .nav-pill {
-      font-family: var(--mono); font-size: 0.76rem; color: var(--green-hi);
-      background: var(--green-soft); border: 1px solid rgba(16, 185, 129, 0.3);
-      padding: 4px 10px; border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      color: var(--green-hi);
+      background: var(--green-soft);
+      border: 1px solid rgba(16, 185, 129, 0.28);
+      padding: 4px 10px;
+      border-radius: 999px;
     }
-
     .layout {
-      max-width: 1180px; margin: 0 auto; padding: 28px 24px 64px;
-      display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 36px;
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 32px 24px 80px;
+      display: grid;
+      grid-template-columns: 240px minmax(0, 1fr);
+      gap: 44px;
+      align-items: start;
     }
-    aside {
-      position: sticky; top: 76px; align-self: start;
-      border-right: 1px solid var(--border); padding-right: 18px;
+    aside.toc {
+      position: sticky;
+      top: 80px;
+      font-size: 0.84rem;
+      border-right: 1px solid var(--border);
+      padding-right: 16px;
+      max-height: calc(100vh - 104px);
+      overflow-y: auto;
     }
     .toc-group { margin-bottom: 18px; }
     .toc-title {
-      font-family: var(--mono); font-size: 0.7rem; text-transform: uppercase;
-      letter-spacing: 0.06em; color: var(--text-3); margin-bottom: 6px;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-3);
+      margin-bottom: 6px;
     }
     .toc a {
-      display: block; padding: 4px 8px; border-radius: 6px;
-      font-size: 0.85rem; color: var(--text-2);
+      display: block;
+      padding: 4px 0;
+      color: var(--text-2);
+      transition: color 0.12s;
     }
-    .toc a:hover { color: var(--text); background: var(--bg-panel); }
-
-    article { min-width: 0; }
-    article h1 { font-size: 2rem; letter-spacing: -0.025em; margin-bottom: 8px; }
-    .lead { color: var(--text-2); font-size: 1rem; margin-bottom: 28px; }
-    section { padding-top: 28px; margin-top: 28px; border-top: 1px solid var(--border); }
-    section:first-of-type { margin-top: 0; padding-top: 0; border-top: none; }
-    h2 { font-size: 1.32rem; letter-spacing: -0.02em; margin-bottom: 12px; }
-    h3 { font-size: 1rem; margin: 18px 0 8px; color: var(--text); }
-    p { margin-bottom: 12px; color: var(--text-2); }
-    p strong { color: var(--text); }
-    ul { margin: 0 0 14px 20px; color: var(--text-2); }
-    li { margin-bottom: 6px; }
-    li strong { color: var(--text); }
-
+    .toc a:hover { color: var(--green-hi); }
+    article h1 {
+      font-size: 2rem;
+      letter-spacing: -0.03em;
+      margin-bottom: 10px;
+    }
+    article .lead {
+      font-size: 1.02rem;
+      color: var(--text-2);
+      margin-bottom: 28px;
+      max-width: 72ch;
+    }
+    article section {
+      padding-top: 28px;
+      margin-top: 28px;
+      border-top: 1px solid var(--border);
+      scroll-margin-top: 76px;
+    }
+    article h2 {
+      font-size: 1.32rem;
+      letter-spacing: -0.02em;
+      margin-bottom: 12px;
+    }
+    article h3 {
+      font-size: 0.98rem;
+      font-weight: 700;
+      margin: 20px 0 8px;
+    }
+    article p {
+      color: var(--text-2);
+      margin-bottom: 12px;
+    }
+    article ul, article ol {
+      color: var(--text-2);
+      margin: 0 0 14px 20px;
+    }
+    article li { margin-bottom: 6px; }
+    article strong { color: var(--text); }
+    article a.link { color: var(--green-hi); text-decoration: underline; text-underline-offset: 3px; }
     code.in {
-      font-family: var(--mono); font-size: 0.82em;
-      background: var(--bg-panel); border: 1px solid var(--border);
-      padding: 1px 5px; border-radius: 4px; color: var(--text);
+      font-family: var(--mono);
+      font-size: 0.84em;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: var(--text);
     }
     pre {
-      background: var(--bg-code); color: #e2e8f0;
-      border: 1px solid var(--border-hi); border-radius: 8px;
-      padding: 14px 16px; overflow-x: auto; margin: 10px 0 16px;
-      font-family: var(--mono); font-size: 0.8rem; line-height: 1.55;
+      background: var(--bg-code);
+      color: #e5e9f0;
+      border: 1px solid var(--border-hi);
+      border-radius: 8px;
+      padding: 14px 16px;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      line-height: 1.62;
+      overflow-x: auto;
+      margin: 12px 0 16px;
     }
     .callout {
-      background: var(--bg-panel); border: 1px solid var(--border);
-      border-left: 3px solid var(--green); border-radius: 8px;
-      padding: 12px 15px; margin: 14px 0; font-size: 0.9rem; color: var(--text-2);
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin: 14px 0 16px;
+      font-size: 0.9rem;
+      border: 1px solid var(--border-hi);
+      background: var(--bg-panel);
     }
-    .callout.warn { border-left-color: var(--red); }
-    .callout.info { border-left-color: var(--blue); }
-    .callout strong { color: var(--text); }
-
+    .callout.warn {
+      border-color: rgba(239, 68, 68, 0.35);
+      background: var(--red-soft);
+    }
+    .callout.info {
+      border-color: rgba(16, 185, 129, 0.35);
+      background: var(--green-soft);
+    }
+    .callout.note {
+      border-color: rgba(59, 130, 246, 0.35);
+      background: var(--blue-soft);
+    }
+    .table-wrap { overflow-x: auto; margin: 12px 0 18px; }
     table {
-      width: 100%; border-collapse: collapse; margin: 12px 0 18px;
-      font-size: 0.86rem; background: var(--bg-panel);
-      border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
     }
-    th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    tr:last-child td { border-bottom: none; }
+    th, td {
+      text-align: left;
+      vertical-align: top;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+    }
     th {
-      font-family: var(--mono); font-size: 0.72rem; text-transform: uppercase;
-      letter-spacing: 0.04em; color: var(--text-3); background: rgba(255,255,255,0.02);
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-3);
+      background: var(--bg-panel);
+      white-space: nowrap;
     }
     td { color: var(--text-2); }
     .badge {
-      display: inline-block; font-family: var(--mono); font-size: 0.7rem; font-weight: 700;
-      padding: 2px 7px; border-radius: 999px;
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 0.69rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 4px;
+      white-space: nowrap;
     }
     .b-g { background: var(--green-soft); color: var(--green-hi); }
     .b-r { background: var(--red-soft); color: var(--red-hi); }
-    .b-b { background: var(--blue-soft); color: var(--blue); }
-
-    @media (max-width: 860px) {
-      .layout { grid-template-columns: 1fr; }
-      aside { position: static; border-right: none; border-bottom: 1px solid var(--border); padding: 0 0 14px; }
+    .b-b { background: var(--blue-soft); color: var(--blue-hi); }
+    .b-a { background: var(--amber-soft); color: var(--amber); }
+    @media (max-width: 880px) {
+      .layout { grid-template-columns: 1fr; gap: 24px; }
+      aside.toc { position: static; border-right: none; border-bottom: 1px solid var(--border); padding: 0 0 16px; max-height: none; }
+    }
+    @media (max-width: 600px) {
+      .nav-links { display: none; }
     }
   </style>
 </head>
@@ -162,7 +272,7 @@
   <header>
     <div class="nav">
       <a class="brand" href="/">
-        <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <svg class="brand-icon" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
           <rect width="64" height="64" rx="14" fill="#090c10"/>
           <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" stroke="#ffffff" stroke-opacity="0.16" stroke-width="2"/>
           <line x1="16" y1="20" x2="48" y2="20" stroke="#f3f4f6" stroke-width="4" stroke-linecap="round"/>
@@ -185,102 +295,244 @@
     <aside class="toc">
       <div class="toc-group">
         <div class="toc-title">Getting Started</div>
-        <a href="#quickstart">Quickstart &amp; Rollout</a>
-        <a href="#layers">Threat Model &amp; Layers</a>
-        <a href="#trust-boundaries">Repo Approval vs. PR Reads</a>
+        <a href="#quickstart">1. Install &amp; Harness Matrix</a>
+        <a href="#lifecycle">2. How Taint Tracking Works</a>
+        <a href="#layers">3. Threat Model &amp; 3 Layers</a>
+        <a href="#trust-boundaries">4. Repo Approval vs. PR Reads</a>
       </div>
       <div class="toc-group">
-        <div class="toc-title">Configuration</div>
-        <a href="#policy">Policy &amp; Wildcards</a>
-        <a href="#sandbox">OS Kernel Sandbox</a>
-        <a href="#agent-gate">Signed Repo Gate</a>
+        <div class="toc-title">Policy &amp; Local Hardening</div>
+        <a href="#policy">5. Policy Schema &amp; Wildcards</a>
+        <a href="#rules">6. Built-in Sources &amp; Blocks</a>
+        <a href="#sandbox">7. OS Kernel Sandbox</a>
+        <a href="#agent-gate">8. Signed Repo Gate</a>
       </div>
       <div class="toc-group">
         <div class="toc-title">Fleet Control Plane</div>
-        <a href="#enroll">Zero-Token Enrollment</a>
-        <a href="#agents">Developers vs. Agents</a>
-        <a href="#learn">Learn → Enforce &amp; Grants</a>
-        <a href="#cli">CLI Reference</a>
-        <a href="#roadmap">Roadmap</a>
+        <a href="#enroll">9. Zero-Token Enrollment</a>
+        <a href="#agents">10. Developers vs. Agents</a>
+        <a href="#learn">11. Learn → Enforce &amp; Grants</a>
+      </div>
+      <div class="toc-group">
+        <div class="toc-title">Reference &amp; Ops</div>
+        <a href="#files">12. Files &amp; Disk Layout</a>
+        <a href="#cli">13. Full CLI Reference</a>
+        <a href="#troubleshooting">14. Troubleshooting &amp; FAQ</a>
+        <a href="#roadmap">15. Roadmap</a>
       </div>
     </aside>
 
     <article>
       <h1>taintd Documentation</h1>
       <p class="lead">
-        Runtime information-flow guard (<code class="in">agent-taint</code>), signed repo config gate (<code class="in">agent-gate</code>), and self-hosted fleet control plane (<code class="in">taintd cloud</code>).
+        Complete technical guide to <code class="in">agent-taint</code> (deterministic runtime information-flow guard), <code class="in">agent-gate</code> (cryptographically signed repo config gate), and <code class="in">taintd cloud</code> (self-hosted Ed25519 fleet control plane).
       </p>
 
+      <!-- 1. INSTALL & HARNESS MATRIX -->
       <section id="quickstart">
-        <h2>1. Quickstart &amp; Safe Rollout</h2>
-        <p>Install the binary and wire hooks into your coding harness (Claude Code, Cursor, VS Code Copilot, Antigravity, or OpenCode):</p>
-<pre>curl -fsSL https://taintd.dev/install.sh | bash
-agent-taint install claude    # or: cursor | vscode | agy | opencode</pre>
-        <p>Start in non-blocking <strong>audit / learn mode</strong>, review what would have been blocked, approve legitimate hosts/MCPs, then switch to enforce:</p>
-<pre>agent-taint mode audit
-# ... work normally for a day ...
-agent-taint review -i         # interactively approve frequent hosts / MCPs
-agent-taint mode enforce</pre>
-        <p>Optionally add pre-session repo supply-chain verification with <code class="in">agent-gate</code>:</p>
-<pre>cargo install agent-gate
-agent-gate approve .
-agent-gate install claude</pre>
-      </section>
+        <h2>1. Install &amp; Harness Matrix</h2>
+        <p>Install the static Rust binary (Linux &amp; macOS, <code class="in">x86_64</code> / <code class="in">arm64</code>, SHA256-verified) or build from crates.io:</p>
+<pre># Prebuilt release binary (recommended)
+curl -fsSL https://taintd.dev/install.sh | bash
 
-      <section id="layers">
-        <h2>2. Threat Model &amp; Defense Layers</h2>
+# Or build from crates.io
+cargo install agent-taint
+cargo install agent-gate   # optional signed repo config gate</pre>
+
+        <h3>Wire hooks into your coding harness</h3>
         <p>
-          AI coding agents fail catastrophically when the <strong>lethal trifecta</strong> meets in one session: untrusted input + access to secrets + outbound egress (or the reverse: secret read followed by untrusted egress). <code class="in">agent-taint</code> defends across three progressive layers:
+          <code class="in">agent-taint install &lt;harness&gt;</code> installs hooks <strong>globally at the user level</strong> (not per repository), so launching your harness in any folder is automatically guarded. It also installs the in-harness <code class="in">/taint-setup</code> and <code class="in">/taint-review</code> checklists and runs a short onboarding wizard (pass <code class="in">--no-setup</code> for non-interactive/MDM installs).
         </p>
-        <table>
-          <thead><tr><th>Layer</th><th>Mechanism</th><th>What it stops</th><th>Name-bound?</th></tr></thead>
-          <tbody>
-            <tr>
-              <td><span class="badge b-b">Layer 1</span><br><strong>Default Hook</strong></td>
-              <td><code class="in">strict_shell: false</code></td>
-              <td>Credential reads (<code class="in">~/.ssh</code>, <code class="in">.env</code>, <code class="in">/proc/*/environ</code>), vault CLIs (<code class="in">bws</code>, <code class="in">bw</code>, <code class="in">op</code>, <code class="in">vault</code>, <code class="in">kubectl get secret -o</code>), persistence writes, and known egress tools (<code class="in">curl</code>, <code class="in">ssh</code>, <code class="in">nc</code>, inline Python/Node HTTP) once tainted.</td>
-              <td>Yes — fast, low-friction defense-in-depth; a renamed binary or freshly written script is not caught by name alone.</td>
-            </tr>
-            <tr>
-              <td><span class="badge b-g">Layer 2</span><br><strong>Strict Allowlist</strong></td>
-              <td><code class="in">strict_shell: true</code></td>
-              <td>Flips tainted sessions to <strong>default-deny</strong>: every shell command is blocked/asked unless it matches a small read-only/build allowlist (<code class="in">git status</code>, <code class="in">cargo test</code>, <code class="in">ls</code>, <code class="in">rg</code>). Stops renamed binaries and custom scripts.</td>
-              <td><strong>No</strong> (allowlist-only when tainted).</td>
-            </tr>
-            <tr>
-              <td><span class="badge b-r">Layer 3</span><br><strong>OS Kernel Sandbox</strong></td>
-              <td><code class="in">agent-taint sandbox</code></td>
-              <td>Linux <code class="in">bwrap --unshare-net</code> or macOS Seatbelt <code class="in">(deny network*)</code>: strips network namespace, masks credential dirs, scrubs secret env vars at the kernel boundary.</td>
-              <td><strong>No</strong> (kernel-enforced — renaming or compiling binaries cannot escape).</td>
-            </tr>
-          </tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Harness</th><th>Command</th><th>Installed Files</th><th>Fail-Closed?</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Claude Code</strong></td>
+                <td><code class="in">agent-taint install claude</code></td>
+                <td><code class="in">~/.claude/settings.json</code> (<code class="in">PreToolUse</code>, <code class="in">PostToolUse</code>, <code class="in">SessionStart</code>) + <code class="in">/taint-setup</code>, <code class="in">/taint-review</code> commands</td>
+                <td><span class="badge b-g">YES</span> Non-zero exit or missing binary exits <code class="in">2</code> (block)</td>
+              </tr>
+              <tr>
+                <td><strong>Cursor</strong></td>
+                <td><code class="in">agent-taint install cursor</code></td>
+                <td><code class="in">~/.cursor/hooks.json</code> (<code class="in">preToolUse</code>, <code class="in">postToolUse</code>)</td>
+                <td><span class="badge b-g">YES</span> <code class="in">failClosed: true</code></td>
+              </tr>
+              <tr>
+                <td><strong>VS Code / Copilot</strong></td>
+                <td><code class="in">agent-taint install vscode</code></td>
+                <td><code class="in">~/.copilot/hooks/agent-taint.json</code></td>
+                <td><span class="badge b-g">YES</span> Hook deny payload on block</td>
+              </tr>
+              <tr>
+                <td><strong>Antigravity</strong></td>
+                <td><code class="in">agent-taint install agy</code></td>
+                <td><code class="in">~/.gemini/config/plugins/agent-taint/</code> (native plugin + <code class="in">taint-setup</code> / <code class="in">taint-review</code> skills)</td>
+                <td><span class="badge b-g">YES</span> Native <code class="in">deny</code> / <code class="in">force_ask</code></td>
+              </tr>
+              <tr>
+                <td><strong>OpenCode</strong></td>
+                <td><code class="in">agent-taint install opencode</code></td>
+                <td><code class="in">~/.config/opencode/plugins/agent-taint.ts</code></td>
+                <td><span class="badge b-g">YES</span> Throws on non-zero exit or spawn error</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Recommended zero-friction rollout</h3>
+<pre># 1. Start in non-blocking audit/learn mode for a day
+agent-taint mode audit
+
+# 2. Discover local stdio MCPs &amp; ~/.ssh/config hosts (read-only)
+agent-taint discover
+
+# 3. Review what would have been tainted/blocked &amp; interactively approve
+agent-taint review -i
+
+# 4. Flip to blocking enforcement
+agent-taint mode enforce</pre>
       </section>
 
+      <!-- 2. HOW TAINT TRACKING WORKS -->
+      <section id="lifecycle">
+        <h2>2. How Taint Tracking Works</h2>
+        <p>
+          Instead of scanning prompts with brittle regexes or a second LLM, <code class="in">agent-taint</code> maintains a tiny per-session state file in <code class="in">~/.cache/agent-taint/sessions/&lt;session-id&gt;.json</code> and enforces deterministic information-flow rules on every tool call in <code class="in">&lt;5ms</code>.
+        </p>
+
+        <h3>Two-phase hook lifecycle</h3>
+        <ol>
+          <li><strong><code class="in">PostToolUse</code> (<code class="in">agent-taint hook &lt;harness&gt; post</code>)</strong> records state transitions after a tool runs:
+            <ul>
+              <li>If the tool fetched untrusted external content (web, untrusted MCP, PR/issue read, <code class="in">git fetch</code>/<code class="in">pull</code>, untrusted path/repo), the session is marked <code class="in">tainted = true</code> with timestamp and reason.</li>
+              <li>If the tool read a credential file or secret manager in a clean session, the session is marked <code class="in">secrets_accessed = true</code>.</li>
+            </ul>
+          </li>
+          <li><strong><code class="in">PreToolUse</code> (<code class="in">agent-taint hook &lt;harness&gt; pre</code>)</strong> evaluates every subsequent tool call before execution:
+            <ul>
+              <li><strong>Clean session (<code class="in">tainted == false</code>, <code class="in">secrets_accessed == false</code>)</strong>: normal dev work runs untouched. <em>Self-protection still applies</em> (an agent cannot silently disable hooks, edit <code class="in">policy.json</code>, or clear taint without confirmation).</li>
+              <li><strong>Tainted session (<code class="in">tainted == true</code>)</strong>: blocks credential reads, vault CLIs, persistence edits, untrusted egress, and obfuscated shell execution. Spawning subagents (<code class="in">Agent</code>, <code class="in">Task</code>, <code class="in">invoke_subagent</code>, <code class="in">swarm</code>, <code class="in">run_workflow</code>) and <code class="in">git push</code> / <code class="in">gh pr|issue</code> require explicit confirmation (<code class="in">Ask</code>) to prevent subagent taint laundering.</li>
+              <li><strong>Reverse trifecta (<code class="in">secrets_accessed == true</code>)</strong>: even if the session was clean when it read <code class="in">.env</code> or a key, any later untrusted web fetch, untrusted MCP call, or outbound egress to a non-allowlisted host is blocked — stopping secret-first exfiltration chains.</li>
+              <li><strong>Corrupt / unreadable state file</strong>: always loads as <strong>tainted</strong> (fail closed).</li>
+            </ul>
+          </li>
+        </ol>
+
+        <h3>Inspecting &amp; clearing session state</h3>
+<pre>agent-taint status                        # list all active sessions &amp; taint/secret flags
+agent-taint status &lt;session-id&gt;           # show full taint event history for one session
+agent-taint taint &lt;session-id&gt; --reason "pasted external log"
+agent-taint clear &lt;session-id&gt;            # clear after manual review
+agent-taint clear --all                   # reset all local session states</pre>
+      </section>
+
+      <!-- 3. THREAT MODEL & 3 LAYERS -->
+      <section id="layers">
+        <h2>3. Threat Model &amp; 3 Defense Layers</h2>
+        <p>
+          Prompt injection becomes dangerous when the <strong>lethal trifecta</strong> converges in one session: untrusted input + access to secrets + outbound egress. <code class="in">agent-taint</code> provides three progressive defense layers so you can match enforcement strength to the risk of each repository:
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Layer</th><th>How to Enable</th><th>What It Stops</th><th>Name-Bound?</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="badge b-b">Layer 1</span><br><strong>Default Hook</strong></td>
+                <td>Default (<code class="in">strict_shell: false</code>)</td>
+                <td>Credential file reads (<code class="in">~/.ssh</code>, <code class="in">.env*</code>, <code class="in">/proc/*/environ</code>), vault CLIs (<code class="in">bws</code>, <code class="in">bw</code>, <code class="in">op</code>, <code class="in">vault</code>, <code class="in">sops</code>, <code class="in">kubectl get secret -o</code>), persistence edits, obfuscated exec (<code class="in">base64 -d | sh</code>, <code class="in">eval</code>), and known egress tools (<code class="in">curl</code>, <code class="in">wget</code>, <code class="in">ssh</code>, <code class="in">scp</code>, <code class="in">rsync</code>, <code class="in">nc</code>, inline Python/Node/Ruby HTTP) once tainted.</td>
+                <td><strong>Yes</strong> — low-friction day-to-day guard; a renamed binary (<code class="in">cp /usr/bin/curl /tmp/x</code>) or freshly compiled Go/Rust binary is not caught by command name alone.</td>
+              </tr>
+              <tr>
+                <td><span class="badge b-g">Layer 2</span><br><strong>Strict Allowlist</strong></td>
+                <td><code class="in">strict_shell: true</code> (global or per-repo profile) or <code class="in">install --strict</code></td>
+                <td>Flips tainted sessions to <strong>default-deny</strong> for shell commands: every command is blocked/asked unless its prefix is in <code class="in">allow_commands</code> (<code class="in">git status</code>, <code class="in">cargo test</code>, <code class="in">ls</code>, <code class="in">rg</code>, etc.). Stops renamed binaries and custom scripts.</td>
+                <td><strong>No</strong> (allowlist-only when tainted).</td>
+              </tr>
+              <tr>
+                <td><span class="badge b-r">Layer 3</span><br><strong>OS Kernel Sandbox</strong></td>
+                <td><code class="in">agent-taint sandbox -- &lt;cmd&gt;</code></td>
+                <td>Linux <code class="in">bwrap --unshare-net</code> or macOS Seatbelt <code class="in">(deny network*)</code>: removes network namespace, masks credential directories, and scrubs secret env vars at the kernel boundary.</td>
+                <td><strong>No</strong> (kernel-enforced — renamed or compiled binaries cannot escape).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 4. REPO APPROVAL VS PR READS -->
       <section id="trust-boundaries">
-        <h2>3. Repo Approval vs. PR / Issue Reads</h2>
+        <h2>4. Repo Approval vs. PR / Issue Reads</h2>
         <div class="callout info">
-          <strong>Approving a repo in <code class="in">agent-gate</code> does NOT exempt GitHub PR or issue reads from tainting the session.</strong>
+          <strong>Approving a repository in <code class="in">agent-gate</code> does NOT exempt GitHub PR or issue reads from tainting the session.</strong>
         </div>
         <ul>
-          <li><strong><code class="in">agent-gate approve</code></strong> cryptographically pins the local repo's checked-out config files (<code class="in">CLAUDE.md</code>, <code class="in">.mcp.json</code>, hooks, <code class="in">SKILL.md</code>). Clean subdirectories inherit approval automatically; nested <code class="in">.git</code> repos or subdirs with their own agent configs still require explicit approval.</li>
-          <li><strong><code class="in">gh pr view</code> / <code class="in">gh pr diff</code> / <code class="in">gh issue view</code></strong> are allowed to run (even under <code class="in">strict_shell: true</code>), and they <strong>always taint the session</strong> — because a PR description or comment on an approved repo can still come from an external contributor and carry prompt injection.</li>
-          <li>After reading an untrusted PR/page, run <code class="in">agent-taint clear</code> only once you've verified the session is clean (or start a fresh session).</li>
+          <li><strong><code class="in">agent-gate approve .</code></strong> cryptographically pins your local checked-out config files (<code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">.mcp.json</code>, hooks, <code class="in">SKILL.md</code>) using BLAKE3 + GPG/SSH. Clean subdirectories inside an approved repo inherit approval automatically; nested <code class="in">.git</code> repos or subdirectories carrying their own agent configs still require explicit approval.</li>
+          <li><strong><code class="in">gh pr view</code>, <code class="in">gh pr diff</code>, <code class="in">gh issue view</code>, <code class="in">gh api</code></strong> are allowed to execute (even under <code class="in">strict_shell: true</code>), and they <strong>always taint the session</strong> — because PR descriptions, reviews, and issue comments on an approved repo can come from external contributors and carry hidden prompt injection.</li>
+          <li>After reading an external PR or web page, either finish your read-only review in the tainted session, start a fresh session, or run <code class="in">agent-taint clear</code> once you've verified no untrusted instructions remain.</li>
         </ul>
       </section>
 
+      <!-- 5. POLICY SCHEMA & WILDCARDS -->
       <section id="policy">
-        <h2>4. Policy &amp; Wildcards</h2>
-        <p>User policy lives at <code class="in">~/.config/agent-taint/policy.json</code>. When synced with a fleet control plane, signed fleet policy is stored in sibling <code class="in">fleet-policy.json</code> and merged additively with a <strong>fleet enforcement floor</strong> (local config can tighten or add allowlists on developer workstations, never weaken <code class="in">strict_shell</code> or <code class="in">audit_only</code>).</p>
+        <h2>5. Policy Schema, Precedence &amp; Wildcards</h2>
+        <p>
+          Local user policy lives at <code class="in">~/.config/agent-taint/policy.json</code> (generate a starter file with <code class="in">agent-taint init-policy</code>).
+        </p>
+
+        <h3>Top-level <code class="in">policy.json</code> fields</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Field</th><th>Type &amp; Default</th><th>Behavior</th></tr></thead>
+            <tbody>
+              <tr><td><code class="in">audit_only</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Log would-be blocks to <code class="in">audit.jsonl</code> without blocking tool execution.</td></tr>
+              <tr><td><code class="in">audit_omit_detail</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Privacy mode: strip command/argument snippets from local <code class="in">audit.jsonl</code>.</td></tr>
+              <tr><td><code class="in">taint_all_mcp</code></td><td><code class="in">bool</code> (<code class="in">true</code>)</td><td>Treat every <code class="in">mcp__*</code> / <code class="in">mcp_*</code> tool as a taint source unless its prefix is in <code class="in">trusted_mcp_prefixes</code>.</td></tr>
+              <tr><td><code class="in">strict_shell</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Layer 2 default-deny: when tainted, block/ask on all shell commands except <code class="in">allow_commands</code>.</td></tr>
+              <tr><td><code class="in">ask_on_git_push</code></td><td><code class="in">bool</code> (<code class="in">true</code>)</td><td>Downgrade <code class="in">git push</code> / <code class="in">gh pr|issue</code> to confirmation (<code class="in">Ask</code>) instead of hard <code class="in">Deny</code> when tainted.</td></tr>
+              <tr><td><code class="in">allowed_hosts</code></td><td><code class="in">string[]</code> (<code class="in">["localhost","127.0.0.1","::1"]</code>)</td><td>Destination hosts/IPs (or <code class="in">*.domain.tld</code> wildcards) allowed for egress even when tainted. Credential reads stay blocked.</td></tr>
+              <tr><td><code class="in">trusted_mcp_prefixes</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Local MCP server prefixes (e.g. <code class="in">"plur"</code>, <code class="in">"mcp__plur__"</code>) that do not taint sessions.</td></tr>
+              <tr><td><code class="in">allowed_gh_api_prefixes</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Read-only <code class="in">gh api</code> GET endpoint prefixes allowed when tainted (e.g. <code class="in">"repos/myorg/"</code>). Mutating calls stay denied.</td></tr>
+              <tr><td><code class="in">untrusted_repos</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Repo paths or globs (<code class="in">/tmp/*</code>, <code class="in">~/external/**</code>) where sessions start tainted automatically.</td></tr>
+              <tr><td><code class="in">repo_profiles</code></td><td><code class="in">map&lt;path, RepoProfile&gt;</code></td><td>Per-repository capability overrides (exact/prefix or <code class="in">*</code>/<code class="in">**</code> glob).</td></tr>
+              <tr><td><code class="in">deny_commands</code></td><td><code class="in">string[]</code> (built-in list)</td><td>Command prefixes hard-denied in tainted sessions (e.g. <code class="in">gh secret</code>, <code class="in">kubectl delete</code>).</td></tr>
+              <tr><td><code class="in">ask_commands</code></td><td><code class="in">string[]</code> (built-in list)</td><td>Command prefixes requiring confirmation in tainted sessions (e.g. <code class="in">git push</code>, <code class="in">kubectl apply</code>).</td></tr>
+              <tr><td><code class="in">allow_commands</code></td><td><code class="in">string[]</code> (built-in list)</td><td>Safe read-only/build prefixes allowed without confirmation under <code class="in">strict_shell: true</code>.</td></tr>
+              <tr><td><code class="in">extra_taint_tools</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Additional tool name substrings that taint a session.</td></tr>
+              <tr><td><code class="in">extra_credential_paths</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Additional path substrings treated as sensitive credentials.</td></tr>
+              <tr><td><code class="in">extra_untrusted_paths</code></td><td><code class="in">string[]</code> (<code class="in">[]</code>)</td><td>Additional path substrings treated as untrusted taint sources.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Per-repository <code class="in">RepoProfile</code> fields</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Field</th><th>Type</th><th>Effect inside matching repo</th></tr></thead>
+            <tbody>
+              <tr><td><code class="in">untrusted</code></td><td><code class="in">bool</code></td><td>Session starts tainted automatically.</td></tr>
+              <tr><td><code class="in">strict_shell</code></td><td><code class="in">bool?</code></td><td>Override global <code class="in">strict_shell</code> for this repo.</td></tr>
+              <tr><td><code class="in">deny_network</code></td><td><code class="in">bool</code></td><td>Clears global <code class="in">allowed_hosts</code> and <code class="in">allowed_gh_api_prefixes</code> when tainted (total egress lockdown).</td></tr>
+              <tr><td><code class="in">allowed_hosts</code></td><td><code class="in">string[]</code></td><td>Extra hosts/subdomains allowed only in this repo.</td></tr>
+              <tr><td><code class="in">allowed_gh_api_prefixes</code></td><td><code class="in">string[]</code></td><td>Extra read-only <code class="in">gh api</code> prefixes allowed only in this repo.</td></tr>
+              <tr><td><code class="in">trusted_mcp_prefixes</code></td><td><code class="in">string[]</code></td><td>Extra trusted MCP prefixes allowed only in this repo.</td></tr>
+              <tr><td><code class="in">deny_commands</code> / <code class="in">ask_commands</code> / <code class="in">allow_commands</code></td><td><code class="in">string[]</code></td><td>Repo-scoped additions to the global command lists.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Complete example <code class="in">policy.json</code></h3>
 <pre>{
   "audit_only": false,
   "taint_all_mcp": true,
   "strict_shell": false,
   "ask_on_git_push": true,
-  "allowed_hosts": [
-    "localhost",
-    "*.internal.example"
-  ],
+  "allowed_hosts": ["localhost", "127.0.0.1", "::1", "*.internal.example"],
   "trusted_mcp_prefixes": ["plur"],
   "allowed_gh_api_prefixes": ["repos/myorg/"],
   "untrusted_repos": ["/tmp/*", "~/external/**"],
@@ -295,100 +547,249 @@ agent-gate install claude</pre>
     }
   }
 }</pre>
-        <h3>Wildcard Rules</h3>
+
+        <h3>Wildcard &amp; precedence rules</h3>
         <ul>
-          <li><strong><code class="in">allowed_hosts</code></strong>: exact host match, or <code class="in">*.domain.tld</code> subdomain wildcard (requires at least two DNS labels after <code class="in">*.</code> — bare <code class="in">*</code> and <code class="in">*.com</code> are rejected).</li>
-          <li><strong><code class="in">repo_profiles</code> &amp; <code class="in">untrusted_repos</code></strong>: supports leading <code class="in">~/</code>, single-segment <code class="in">*</code>, and multi-segment <code class="in">**</code>. Exact/prefix profiles always outrank wildcard profiles; ties break by longest pattern.</li>
-          <li><strong>Credential paths</strong>: intentionally kept to explicit patterns &amp; substrings (no broad wildcards) to avoid accidental bypasses.</li>
+          <li><strong>Host wildcards (<code class="in">allowed_hosts</code>)</strong>: exact match or <code class="in">*.domain.tld</code> subdomain wildcard. Requires <strong>at least two DNS labels</strong> after <code class="in">*.</code> — bare <code class="in">*</code> and <code class="in">*.com</code> are rejected to prevent accidental open egress.</li>
+          <li><strong>Path globs (<code class="in">repo_profiles</code> &amp; <code class="in">untrusted_repos</code>)</strong>: supports leading <code class="in">~/</code>, single-segment <code class="in">*</code>, and multi-segment <code class="in">**</code>. <strong>Exact/prefix matches always outrank wildcard globs</strong>; ties break by longest pattern.</li>
+          <li><strong>Credential paths</strong>: intentionally kept to explicit patterns and substrings (no broad wildcards) to prevent bypasses.</li>
+          <li><strong>Fleet merge floor</strong>: on enrolled developer workstations, signed <code class="in">fleet-policy.json</code> is merged with local <code class="in">policy.json</code> so local config can tighten rules or add personal allowlists, but can <strong>never weaken</strong> fleet <code class="in">strict_shell: true</code> or flip fleet enforce back to <code class="in">audit_only</code>. On standalone agents (<code class="in">--kind agent</code>), local <code class="in">policy.json</code> is ignored completely.</li>
         </ul>
       </section>
 
+      <!-- 6. BUILT-IN SOURCES & BLOCKS -->
+      <section id="rules">
+        <h2>6. Built-in Sources, Credentials &amp; Egress Rules</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Category</th><th>Built-in Coverage</th></tr></thead>
+            <tbody>
+              <tr>
+                <td><strong>Taint sources</strong></td>
+                <td><code class="in">WebFetch</code>, <code class="in">WebSearch</code>, <code class="in">search_web</code>, <code class="in">browser_*</code>; all <code class="in">mcp__*</code>/<code class="in">mcp_*</code> tools (unless in <code class="in">trusted_mcp_prefixes</code>); shell fetches (<code class="in">curl</code>, <code class="in">wget</code>, <code class="in">git fetch</code>, <code class="in">git pull</code>, <code class="in">gh pr/issue view|diff</code>, <code class="in">gh api</code>); untrusted paths (<code class="in">node_modules/</code>, <code class="in">/tmp/</code>, <code class="in">vendor/</code>) and <code class="in">untrusted_repos</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Protected credentials</strong></td>
+                <td><code class="in">~/.ssh</code>, <code class="in">~/.aws</code>, <code class="in">~/.gnupg</code>, <code class="in">~/.kube</code>, <code class="in">.env</code> / <code class="in">.env.*</code>, <code class="in">*.key</code>, <code class="in">*.pem</code>, <code class="in">id_rsa</code>/<code class="in">id_ed25519</code>, <code class="in">.netrc</code>, <code class="in">.npmrc</code>, <code class="in">.pypirc</code>, <code class="in">/proc/*/environ</code>, <code class="in">agent-taint/sync.env</code>, <code class="in">agent-taint/device.key</code>, env dumps (<code class="in">env</code>, <code class="in">printenv</code>, <code class="in">export -p</code>), and secret CLIs (<code class="in">bws</code>, <code class="in">bw</code>, <code class="in">op</code>, <code class="in">vault</code>, <code class="in">sops</code>, <code class="in">kubectl get secret -o</code>).</td>
+              </tr>
+              <tr>
+                <td><strong>Egress &amp; obfuscation</strong></td>
+                <td><code class="in">curl</code>, <code class="in">wget</code>, <code class="in">ssh</code>, <code class="in">scp</code>, <code class="in">rsync</code>, <code class="in">nc</code>/<code class="in">ncat</code>/<code class="in">socat</code>, <code class="in">/dev/tcp/</code>, <code class="in">cargo/npm/poetry publish</code>, inline <code class="in">python</code>/<code class="in">node</code>/<code class="in">ruby</code> HTTP/socket calls, <code class="in">base64 -d | sh</code>, <code class="in">eval $(...)</code>, and side-effecting <code class="in">gh</code> writes (<code class="in">gh secret</code>, <code class="in">gh ssh-key</code>, <code class="in">gh auth token</code>, <code class="in">gh repo delete</code>, <code class="in">gh release create</code>).</td>
+              </tr>
+              <tr>
+                <td><strong>Persistence &amp; self-protection</strong></td>
+                <td>Blocks tainted edits to <code class="in">~/.bashrc</code>, <code class="in">~/.zshrc</code>, <code class="in">~/.profile</code>, <code class="in">authorized_keys</code>, <code class="in">crontab</code>, and harness configs (<code class="in">~/.claude/</code>, <code class="in">~/.cursor/</code>, <code class="in">~/.gemini/</code>, <code class="in">~/.config/opencode/</code>). Even in clean sessions, modifying <code class="in">agent-taint</code> / <code class="in">agent-gate</code> binaries, policies, state, or hooks requires confirmation.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 7. OS KERNEL SANDBOX -->
       <section id="sandbox">
-        <h2>5. OS Kernel Sandbox</h2>
-        <p>Wrap untrusted builds, test runs, or subagents in a kernel-enforced sandbox with zero network access, masked credential directories, and scrubbed secret environment variables:</p>
-<pre># Default: network disabled, ~/.ssh ~/.aws ~/.gnupg ~/.kube masked, secret env scrubbed
+        <h2>7. OS Kernel Sandbox (<code class="in">agent-taint sandbox</code>)</h2>
+        <p>
+          Layer 3 enforces network and credential boundaries in the OS kernel using <strong>bubblewrap (<code class="in">bwrap</code>)</strong> on Linux and <strong>Seatbelt (<code class="in">sandbox-exec</code>)</strong> on macOS.
+        </p>
+<pre># Default: network disabled (--unshare-net), credential dirs masked, secret env scrubbed
 agent-taint sandbox -- cargo test
 
-# Allow network if needed while keeping credentials masked
-agent-taint sandbox --allow-net -- npm test</pre>
-        <p>Uses <code class="in">bwrap</code> (bubblewrap) on Linux and <code class="in">sandbox-exec</code> (Seatbelt) on macOS.</p>
+# Allow network when tests need it, while keeping credentials &amp; secret env isolated
+agent-taint sandbox --allow-net -- npm test
+
+# Inspect the exact bwrap / sandbox-exec invocation without running it
+agent-taint sandbox --print -- python3 script.py</pre>
+        <ul>
+          <li><strong>Network</strong>: isolated via <code class="in">--unshare-net</code> (Linux) or <code class="in">(deny network*)</code> (macOS) unless <code class="in">--allow-net</code> is passed.</li>
+          <li><strong>Filesystem</strong>: bind-mounts the current workspace while masking <code class="in">~/.ssh</code>, <code class="in">~/.aws</code>, <code class="in">~/.gnupg</code>, <code class="in">~/.kube</code>, and agent-taint device keys with empty read-only tmpfs mounts.</li>
+          <li><strong>Environment</strong>: scrubs secret-bearing variables (<code class="in">*TOKEN*</code>, <code class="in">*SECRET*</code>, <code class="in">*API_KEY*</code>, <code class="in">AWS_*</code>, <code class="in">GITHUB_TOKEN</code>, <code class="in">BWS_*</code>, etc.) before exec.</li>
+        </ul>
       </section>
 
+      <!-- 8. AGENT-GATE -->
       <section id="agent-gate">
-        <h2>6. Signed Repo Config Gate (<code class="in">agent-gate</code>)</h2>
-        <p>Prevents repo-level supply-chain attacks where a cloned repository hides malicious commands in <code class="in">.claude/settings.json</code>, <code class="in">.mcp.json</code>, or <code class="in">SKILL.md</code>. Whenever <code class="in">agent-taint</code> is on <code class="in">PATH</code>, <code class="in">agent-gate approve</code> <strong>automatically pins</strong> the <code class="in">agent-taint</code> binary, hooks, and plugin files against tampering by default:</p>
-<pre>agent-gate scan .             # inspect agent configs + static skill capability risk
-agent-gate approve .          # hash &amp; sign with GPG/SSH + auto-pin agent-taint binary &amp; hooks
-agent-gate check .            # verified automatically on PreToolUse / SessionStart
-agent-gate refresh-guards     # re-pin after upgrading agent-taint</pre>
+        <h2>8. Signed Repo Config Gate (<code class="in">agent-gate</code>)</h2>
+        <p>
+          Prevents repository-level supply-chain attacks where a cloned repo hides malicious shell commands or exfiltration MCPs inside <code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">.claude/settings.json</code>, <code class="in">.mcp.json</code>, or <code class="in">SKILL.md</code>.
+        </p>
+        <p>
+          Whenever <code class="in">agent-taint</code> is on <code class="in">PATH</code>, <code class="in">agent-gate approve</code> <strong>automatically pins</strong> the <code class="in">agent-taint</code> binary BLAKE3 hash, hooks, and plugin files against tampering by default.
+        </p>
+<pre>agent-gate scan .             # inspect agent configs + static skill capability risk (INFO/MED/HIGH)
+agent-gate approve .          # BLAKE3 hash + GPG/SSH sign + auto-pin agent-taint binary &amp; hooks
+agent-gate install claude     # wire PreToolUse / SessionStart verification into Claude Code
+agent-gate check .            # verify repo signature &amp; pinned guard hashes (agent-free via gpgv)
+
+# After upgrading agent-taint to a new version, re-pin the new binary hash:
+agent-gate refresh-guards
+agent-gate refresh-guards --allow-hash &lt;64-char-blake3&gt;   # pre-approve an upgrade hash</pre>
+        <div class="callout note">
+          <strong>Agent-free signature verification:</strong> <code class="in">agent-gate</code> verifies GPG approvals with <code class="in">gpgv</code> against a dedicated exported keyring (never touching <code class="in">gpg-agent</code> or your private key during hook checks) and supports SSH signing with hardware YubiKey / FIDO2 keys.
+        </div>
       </section>
 
+      <!-- 9. ZERO-TOKEN FLEET ENROLLMENT -->
       <section id="enroll">
-        <h2>7. Zero-Token Fleet Enrollment (<code class="in">taintd cloud</code>)</h2>
+        <h2>9. Zero-Token Fleet Enrollment (<code class="in">taintd cloud</code>)</h2>
         <p>
-          Enrolled endpoints never store a long-lived plaintext API bearer token on disk. Instead, an operator mints a short-lived, single-use <strong>join token</strong> (<code class="in">atj_…</code>) in the control plane, and <code class="in">agent-taint enroll</code> generates a per-machine Ed25519 keypair in OS-native secret storage:
+          Enrolled endpoints never store a long-lived plaintext API bearer token on disk. An operator mints a short-lived, single-use <strong>join token</strong> (<code class="in">atj_…</code>, default 15m TTL) in the SSO-gated Cloud UI, and <code class="in">agent-taint enroll</code> generates a per-machine Ed25519 keypair in OS-native secret storage:
         </p>
-        <table>
-          <thead><tr><th>Platform</th><th>Secret Store Prerequisite</th><th>How the Private Key is Stored</th></tr></thead>
-          <tbody>
-            <tr><td><strong>macOS</strong></td><td><code class="in">/usr/bin/security</code> (built-in)</td><td>macOS Keychain (piped via <code class="in">security -i</code> stdin — zero key file on disk, never in argv)</td></tr>
-            <tr><td><strong>Linux (systemd)</strong></td><td><code class="in">systemd-creds</code> (systemd ≥ 256)</td><td>Encrypted at rest in <code class="in">device.key.cred</code>; decrypted into ephemeral RAM-only <code class="in">$CREDENTIALS_DIRECTORY/device_key</code> via <code class="in">LoadCredentialEncrypted=</code></td></tr>
-            <tr><td><strong>Linux desktop</strong></td><td><code class="in">secret-tool</code> (libsecret)</td><td>GNOME Keyring / KWallet via stdin</td></tr>
-            <tr><td><strong>Containers / CI</strong></td><td>Explicit <code class="in">--allow-file-key</code> flag</td><td><code class="in">0600</code> key file protected by <code class="in">agent-taint</code>'s built-in credential denylist</td></tr>
-          </tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Platform</th><th>Secret Store Prerequisite</th><th>How the Private Key Is Stored</th></tr></thead>
+            <tbody>
+              <tr><td><strong>macOS</strong></td><td><code class="in">/usr/bin/security</code> (built-in)</td><td>macOS Keychain (piped via <code class="in">security -i</code> stdin — zero key file on disk, never in argv)</td></tr>
+              <tr><td><strong>Linux (systemd)</strong></td><td><code class="in">systemd-creds</code> (systemd ≥ 256)</td><td>Sealed in <code class="in">~/.config/agent-taint/device.key.cred</code>; decrypted into ephemeral RAM-only <code class="in">$CREDENTIALS_DIRECTORY/device_key</code> via <code class="in">LoadCredentialEncrypted=</code></td></tr>
+              <tr><td><strong>Linux desktop</strong></td><td><code class="in">secret-tool</code> (libsecret)</td><td>GNOME Keyring / KWallet via stdin</td></tr>
+              <tr><td><strong>Containers / CI</strong></td><td>Explicit <code class="in">--allow-file-key</code> flag</td><td><code class="in">0600</code> key file protected by <code class="in">agent-taint</code>'s built-in credential denylist</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Enroll &amp; verify sync</h3>
 <pre># 1. Enroll once using a single-use join token from the Cloud UI
 agent-taint enroll \
   --server https://taint.corp.example \
-  --join-token atj_... \
-  --kind developer
+  --kind developer \
+  --join-token atj_...
 
-# 2. Subsequent syncs require zero tokens and zero flags
+# 2. Zero-flag sync (reads cloud.json + OS secret store automatically)
 agent-taint sync --push-discover --push-audit --apply-grants</pre>
-        <p>Every request is signed with Ed25519 over <code class="in">device:v2:[METHOD, path?query, timestamp, nonce, sha256(body)]</code>, preventing replay attacks, cross-machine spoofing, and unauthorized profile switching. Compromised machines can be revoked in one click from the console.</p>
+
+        <h3>Protocol security (<code class="in">device:v2</code> / <code class="in">policy:v2</code> / <code class="in">grant:v2</code>)</h3>
+        <ul>
+          <li>Every sync request is signed with the endpoint's Ed25519 device key over <code class="in">method + path + query + body SHA-256 + timestamp + random nonce</code> (replay window + nonce cache enforced server-side).</li>
+          <li>Every downloaded policy and remote grant is signed by the control plane's Ed25519 key with monotonic version binding (anti-rollback).</li>
+          <li>Lost or compromised endpoints can be revoked in one click from the Fleet UI (<code class="in">POST /api/v1/machines/{machine}/revoke</code>), immediately invalidating their device key.</li>
+        </ul>
+
+        <h3>Linux systemd user timer (recommended)</h3>
+<pre># ~/.config/systemd/user/agent-taint-sync.service
+[Unit]
+Description=Sync agent-taint fleet policy and telemetry
+
+[Service]
+Type=oneshot
+LoadCredentialEncrypted=device_key:%h/.config/agent-taint/device.key.cred
+ExecStart=%h/.local/bin/agent-taint sync --push-discover --push-audit --apply-grants
+
+# ~/.config/systemd/user/agent-taint-sync.timer
+[Unit]
+Description=Run agent-taint-sync every 5 minutes
+
+[Timer]
+OnBootSec=1m
+OnUnitActiveSec=5m
+
+[Install]
+WantedBy=timers.target</pre>
       </section>
 
+      <!-- 10. DEVELOPERS VS AGENTS -->
       <section id="agents">
-        <h2>8. Developers vs. Standalone Agents</h2>
-        <p><code class="in">taintd cloud</code> separates human developer workstations from headless bots, chat relays, and CI runners:</p>
-        <ul>
-          <li><strong>Developers (<code class="in">--kind developer</code>)</strong>: grouped by user in the <strong>Developers</strong> view. Local <code class="in">policy.json</code> layers additively on top of signed <code class="in">fleet-policy.json</code>, with the fleet enforcement floor enforced.</li>
-          <li><strong>Standalone Agents (<code class="in">--kind agent</code>)</strong>: grouped in the <strong>Standalone Agents</strong> view. Runs in <strong>strict cloud-managed mode</strong>: local <code class="in">policy.json</code> is completely ignored and local mutating CLI commands (<code class="in">allow-host</code>, <code class="in">trusted-mcp</code>, <code class="in">mode</code>, etc.) are refused. Everything is controlled exclusively via Ed25519-signed cloud policy.</li>
-        </ul>
+        <h2>10. Developers vs. Standalone Agents</h2>
+        <p><code class="in">taintd cloud</code> models human workstations and autonomous bots as distinct entity classes:</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Property</th><th>Developer (<code class="in">--kind developer</code>)</th><th>Standalone Agent (<code class="in">--kind agent</code>)</th></tr></thead>
+            <tbody>
+              <tr><td><strong>Console view</strong></td><td>Developers tab (grouped by user)</td><td>Standalone Agents tab (grouped by bot + Owner)</td></tr>
+              <tr><td><strong>Local <code class="in">policy.json</code></strong></td><td>Merged additively under the fleet floor (can tighten or add personal hosts/MCPs)</td><td><strong>Ignored completely</strong> — only signed <code class="in">fleet-policy.json</code> is loaded</td></tr>
+              <tr><td><strong>Local mutating CLIs</strong></td><td>Allowed (cannot weaken fleet floor)</td><td><strong>Refused</strong> (<code class="in">allow-host</code>, <code class="in">trusted-mcp</code>, <code class="in">mode</code>, <code class="in">repo-profile</code>, etc.)</td></tr>
+              <tr><td><strong>Owner field</strong></td><td>Developer OS username (<code class="in">$USER</code>)</td><td>OS user running the bot service (<code class="in">$USER</code>)</td></tr>
+            </tbody>
+          </table>
+        </div>
       </section>
 
+      <!-- 11. LEARN -> ENFORCE & GRANTS -->
       <section id="learn">
-        <h2>9. Learn → Confirm → Enforce &amp; Remote Grants</h2>
+        <h2>11. Learn → Confirm → Enforce, Remote Grants &amp; E2EE Audit</h2>
         <ul>
-          <li><strong>Starter Policy Templates</strong>: one-click overlays for <em>Audit/Learn</em>, <em>Developer Balanced/Strict</em>, <em>Standalone Agent Audit/Enforce</em>, and <em>CI Lockdown</em>.</li>
-          <li><strong>Auto-Synthesized Policy Drafts</strong>: while an endpoint runs in <code class="in">audit_only</code>, the control plane analyzes its observed hosts and Shadow MCPs and builds a checkbox draft overlay. Confirm and publish an Ed25519-signed enforce profile in one click.</li>
-          <li><strong>Remote Control Queue</strong>: blocked headless agents can submit metadata-only approval requests (never free-text prompts). Operators approve via the SSO-gated UI (or webhook alert), issuing a short-lived Ed25519-signed single-use <code class="in">allow_once</code> or <code class="in">clear_taint</code> grant scoped to the exact machine, tool, and target host.</li>
-          <li><strong>Zero-Trust E2EE Audit &amp; Dedup</strong>: <code class="in">agent-taint sync --push-audit</code> tracks a byte offset cursor (<code class="in">audit_sync.offset</code>) so events are never duplicated, and <code class="in">--encrypt-audit age1…</code> encrypts audit logs client-side before upload.</li>
+          <li><strong>Starter Policy Templates</strong>: one-click profiles for <em>Audit/Learn</em>, <em>Developer Balanced/Strict</em>, <em>Standalone Agent Audit/Enforce</em>, and <em>CI Lockdown</em>.</li>
+          <li><strong>Learn → Confirm → Enforce</strong>: while endpoints run in <code class="in">audit_only</code>, the control plane aggregates observed hosts and <strong>Shadow MCPs</strong> into a checkbox draft. Operators review, check off legitimate items, and publish a new Ed25519-signed enforce profile in one click.</li>
+          <li><strong>Remote Control Queue</strong>: blocked headless agents submit metadata-only approval requests (endpoint, tool, target host — never prompt text or file contents). Operators approve in the SSO UI (with Slack / Mattermost / Discord webhook notifications), issuing a short-lived Ed25519-signed single-use <code class="in">allow_once</code> or <code class="in">clear_taint</code> grant.</li>
+          <li><strong>Deduplicated E2EE Audit</strong>: <code class="in">agent-taint sync --push-audit</code> tracks a byte watermark in <code class="in">~/.cache/agent-taint/audit_sync.offset</code> (with truncation reset) so events are never duplicated. Pass <code class="in">--encrypt-audit age1…</code> to encrypt audit blobs client-side before upload; the server stores ciphertext only and supports formula-safe SOC2 CSV export.</li>
         </ul>
       </section>
 
+      <!-- 12. FILES & DISK LAYOUT -->
+      <section id="files">
+        <h2>12. Files &amp; Disk Layout</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Path</th><th>Purpose</th></tr></thead>
+            <tbody>
+              <tr><td><code class="in">~/.config/agent-taint/policy.json</code></td><td>Local user policy (ignored when enrolled as <code class="in">--kind agent</code>).</td></tr>
+              <tr><td><code class="in">~/.config/agent-taint/fleet-policy.json</code></td><td>Ed25519-verified fleet policy written by <code class="in">agent-taint sync</code>.</td></tr>
+              <tr><td><code class="in">~/.config/agent-taint/cloud.json</code></td><td>Enrollment metadata (server URL, pinned server pubkey, machine ID, kind, secret-store backend).</td></tr>
+              <tr><td><code class="in">~/.config/agent-taint/device.key.cred</code></td><td><code class="in">systemd-creds</code> encrypted Ed25519 device key (Linux).</td></tr>
+              <tr><td><code class="in">~/.cache/agent-taint/sessions/*.json</code></td><td>Per-session taint &amp; <code class="in">secrets_accessed</code> state files.</td></tr>
+              <tr><td><code class="in">~/.cache/agent-taint/audit.jsonl</code></td><td>Local append-only audit log of taint events and blocks.</td></tr>
+              <tr><td><code class="in">~/.cache/agent-taint/audit_sync.offset</code></td><td>Byte cursor used by <code class="in">sync --push-audit</code> to prevent duplicate uploads.</td></tr>
+              <tr><td><code class="in">~/.config/agent-gate/approvals.json</code> (+ <code class="in">.asc</code>/<code class="in">.sig</code>)</td><td>Signed repo config hashes &amp; pinned <code class="in">agent-taint</code> binary/hook hashes.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 13. FULL CLI REFERENCE -->
       <section id="cli">
-        <h2>10. CLI Quick Reference</h2>
-<pre>agent-taint install &lt;claude|cursor|vscode|agy|opencode&gt;
+        <h2>13. Full CLI Reference</h2>
+        <h3><code class="in">agent-taint</code></h3>
+<pre># Install &amp; onboarding
+agent-taint install &lt;claude|cursor|vscode|agy|opencode&gt; [--strict] [--no-setup]
+agent-taint discover [--apply-local-mcp] [--apply-ssh] [--json]
+agent-taint init-policy [-o &lt;path&gt;]
 agent-taint mode &lt;audit|enforce&gt;
-agent-taint status | clear [--all]
-agent-taint review [-i] [--clear] [--json]
+
+# Session inspection &amp; audit review
+agent-taint status [session-id]
+agent-taint taint &lt;session-id&gt; [--reason "..."]
+agent-taint clear [session-id | --all]
+agent-taint review [-i] [--clear] [--json] [--nudge]
+
+# Local policy allowlists &amp; repo profiles
 agent-taint allow-host &lt;add|remove|list&gt; &lt;host-or-*.domain&gt; [--global]
 agent-taint trusted-mcp &lt;add|remove|list&gt; &lt;prefix&gt; [--global]
-agent-taint repo-profile set &lt;path-or-glob&gt; [--strict-shell true] [--allow-host ...]
-agent-taint sandbox [--allow-net] -- &lt;command...&gt;
-agent-taint enroll --server &lt;URL&gt; --join-token &lt;atj_...&gt; [--kind developer|agent]
-agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit &lt;age1...&gt;] [--apply-grants]</pre>
+agent-taint allow-gh-api &lt;add|remove|list&gt; &lt;prefix&gt; [--global]
+agent-taint allow-cmd &lt;add|remove|list&gt; &lt;prefix&gt;
+agent-taint untrusted-repo &lt;add|remove|list&gt; &lt;path-or-glob&gt;
+agent-taint repo-profile &lt;set|remove|list&gt; &lt;path-or-glob&gt; [--strict-shell true|false] [--deny-network] [--allow-host ...]
+
+# OS kernel sandbox
+agent-taint sandbox [--allow-net] [--print] -- &lt;command...&gt;
+
+# Fleet control plane
+agent-taint enroll --server &lt;URL&gt; --join-token &lt;atj_...&gt; [--kind developer|agent] [--machine &lt;name&gt;] [--allow-file-key]
+agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit &lt;age1...&gt;] [--apply-grants] [--dry-run]</pre>
+
+        <h3><code class="in">agent-gate</code></h3>
+<pre>agent-gate scan [path]
+agent-gate approve [path] [--sign gpg|ssh|none] [--force]
+agent-gate check [path]
+agent-gate install &lt;claude|cursor|vscode|agy&gt;
+agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
       </section>
 
-      <section id="roadmap">
-        <h2>11. Roadmap — Defense Beyond Hooks</h2>
-        <p>
-          Hooks installed via <code class="in">agent-taint install</code> are user-global (so launching a supported harness in any folder is automatically guarded), but user-space hooks alone cannot stop an <em>unhooked</em> binary running as the same OS user. Upcoming milestones close that gap:
-        </p>
+      <!-- 14. TROUBLESHOOTING & FAQ -->
+      <section id="troubleshooting">
+        <h2>14. Troubleshooting &amp; FAQ</h2>
         <ul>
-          <li><strong>System-wide Managed Settings (<code class="in">agent-taint install --system</code>)</strong>: generate root-owned managed configs (such as <code class="in">/etc/claude-code/managed-settings.json</code> with <code class="in">allowManagedHooksOnly: true</code>, plus MDM templates for Cursor &amp; VS Code) so hooks cannot be disabled per-folder or per-user.</li>
-          <li><strong>Workspace-Jailed Harness Wrapper (<code class="in">agent-taint wrap &lt;harness&gt;</code>)</strong>: run the entire agent process inside <code class="in">bwrap</code> / macOS Seatbelt with only the current repo bind-mounted RW and sibling folders / credential dirs hidden — works even for unhooked harnesses.</li>
+          <li><strong>Every tool call is blocked after upgrading <code class="in">agent-taint</code>:</strong> <code class="in">agent-gate</code> detected that the <code class="in">agent-taint</code> binary hash changed. Run <code class="in">agent-gate refresh-guards</code> to re-pin the upgraded binary.</li>
+          <li><strong>Why was my session tainted?</strong> Run <code class="in">agent-taint status</code> (or <code class="in">/taint-review</code> inside Claude Code / Antigravity) to see the exact tool call that triggered taint and approve trusted local MCPs or hosts.</li>
+          <li><strong>Standalone agent refuses <code class="in">allow-host</code> / <code class="in">mode</code> locally:</strong> Expected behavior for <code class="in">--kind agent</code>. Manage its policy from the <code class="in">taintd cloud</code> console so a compromised bot cannot weaken its own guard.</li>
+          <li><strong>Reverse proxy / SSO in front of <code class="in">taintd cloud</code>:</strong> Keep the web UI and admin endpoints behind Google/OIDC SSO, and allow <code class="in">/api/v1/enroll</code> plus requests carrying an <code class="in">X-Taintd-Signature</code> header to reach the backend directly (always strip <code class="in">X-Auth-Request-Email</code> on bypassed routes).</li>
+          <li><strong>What if someone runs an unhooked CLI in another folder?</strong> <code class="in">agent-taint install</code> hooks are user-global for supported harnesses, so launching Claude/Cursor/VS Code/agy/OpenCode in any folder is covered. Preventing an arbitrary unhooked binary from reading sibling folders requires OS-level isolation (dedicated UID, <code class="in">agent-taint sandbox</code>, or container) — see the Roadmap below.</li>
+        </ul>
+      </section>
+
+      <!-- 15. ROADMAP -->
+      <section id="roadmap">
+        <h2>15. Roadmap — Defense Beyond Hooks</h2>
+        <ul>
+          <li><strong>System-wide Managed Settings (<code class="in">agent-taint install --system</code>)</strong>: generate root-owned managed configs (e.g. <code class="in">/etc/claude-code/managed-settings.json</code> with <code class="in">allowManagedHooksOnly: true</code>, plus MDM templates for Cursor &amp; VS Code) so hooks cannot be disabled per-folder or per-user.</li>
+          <li><strong>Workspace-Jailed Harness Wrapper (<code class="in">agent-taint wrap &lt;harness&gt;</code>)</strong>: run the entire agent process inside <code class="in">bwrap</code> / macOS Seatbelt with only the active repo bind-mounted RW and sibling folders / credential dirs hidden — works even for unhooked harnesses.</li>
           <li><strong>Fleet Cloud Unhooked Harness &amp; Drift Alerts</strong>: webhook alerts when <code class="in">discover</code> detects an installed harness without active hooks or when an enrolled endpoint stops syncing.</li>
           <li><strong>Linux Landlock / eBPF Kernel Enforcement</strong>: optional kernel-level path and egress rules so child processes cannot escape workspace or host allowlists even if renamed or statically compiled.</li>
         </ul>

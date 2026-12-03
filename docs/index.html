@@ -9,8 +9,12 @@ QUICK INSTALL (Linux & macOS):
   agent-taint install claude      # or: cursor | vscode | agy | opencode
 
 START NON-BLOCKING (audit/learn mode):
-  agent-taint policy --audit-only
+  agent-taint mode audit
   agent-taint review -i
+
+FLEET ENROLLMENT (zero static tokens):
+  agent-taint enroll --server https://your-control-plane --join-token atj_...
+  agent-taint sync --push-discover --push-audit --apply-grants
 
 REPO CONFIG GATE (optional):
   cargo install agent-gate
@@ -881,7 +885,7 @@ Contact: hello@taintd.dev
 <span class="ps">$</span><span id="step2">agent-taint install claude</span></div>
           </div>
           <p class="hero-footnote">
-            Start non-blocking: <code>agent-taint policy --audit-only</code> → <code>agent-taint review -i</code>
+            Start non-blocking: <code>agent-taint mode audit</code> → <code>agent-taint review -i</code>
           </p>
         </div>
 
@@ -1036,7 +1040,15 @@ Contact: hello@taintd.dev
             </tr>
             <tr>
               <th>Safe rollout</th>
-              <td><code class="in">--audit-only</code> (<code class="in">agent-taint</code>) and <code class="in">--audit</code> (<code class="in">agent-gate</code>) log would-be blocks to local <code class="in">audit.jsonl</code> before enforcing; fleet-safe binary upgrades via <code class="in">agent-gate refresh-guards --allow-hash</code></td>
+              <td><code class="in">agent-taint mode audit</code> and <code class="in">agent-gate --audit</code> log would-be blocks to local <code class="in">audit.jsonl</code> before enforcing; Learn Mode auto-synthesizes draft allowlists for one-click promotion</td>
+            </tr>
+            <tr>
+              <th>Device identity</th>
+              <td>One-time join tokens (<code class="in">agent-taint enroll</code>) mint per-machine Ed25519 keys stored in macOS Keychain or Linux <code class="in">systemd-creds</code> — zero plaintext API tokens on disk, nonce-protected signed sync, instant revocation</td>
+            </tr>
+            <tr>
+              <th>Standalone agents</th>
+              <td>Headless bots &amp; relays enrolled as <code class="in">--kind agent</code> run in strict cloud-managed mode: local <code class="in">policy.json</code> overrides are ignored and local allowlist mutations are refused</td>
             </tr>
             <tr>
               <th>Privacy</th>
@@ -1066,11 +1078,11 @@ Contact: hello@taintd.dev
         </div>
 
         <ul class="fleet-list">
-          <li><span class="idx">01</span><span>Ed25519-signed fleet policy distribution and version drift tracking via <code class="in">agent-taint sync</code></span></li>
-          <li><span class="idx">02</span><span>Shadow MCP discovery across developer workstations</span></li>
-          <li><span class="idx">03</span><span>Remote single-use approvals (<code class="in">allow_once</code> / <code class="in">clear_taint</code>) with Ed25519 verification, TTL, and nonce replay protection</span></li>
-          <li><span class="idx">04</span><span>Zero-trust client-side E2EE audit ingestion (<code class="in">age</code> / GPG) and SIEM export</span></li>
-          <li><span class="idx">05</span><span>Fleet-safe guard upgrades and MDM rollout packages (Jamf, Kandji, systemd)</span></li>
+          <li><span class="idx">01</span><span>Zero-token endpoint enrollment (<code class="in">agent-taint enroll</code>) with per-machine Ed25519 keys in macOS Keychain or Linux <code class="in">systemd-creds</code> and instant revocation</span></li>
+          <li><span class="idx">02</span><span>Separate views &amp; starter templates for <strong>Developers</strong> (additive fleet floor) and <strong>Standalone Agents</strong> (strict cloud-only lockdown)</span></li>
+          <li><span class="idx">03</span><span><strong>Learn → Confirm → Enforce</strong>: auto-synthesize additive policy drafts from observed hosts &amp; Shadow MCPs and publish Ed25519-signed profiles</span></li>
+          <li><span class="idx">04</span><span>Remote single-use approvals (<code class="in">allow_once</code> / <code class="in">clear_taint</code>) scoped to machine, tool &amp; target host with Ed25519 verification, TTL, and nonce replay protection</span></li>
+          <li><span class="idx">05</span><span>Zero-trust client-side E2EE audit ingestion (<code class="in">age</code> / GPG), deduplicated audit sync, and formula-safe SOC2 CSV export</span></li>
         </ul>
       </div>
     </section>

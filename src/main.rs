@@ -18,13 +18,15 @@ use crate::audit::{print_nudge, print_review, run_interactive_review};
 use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
 use crate::install::{Harness, install_harness};
-use crate::policy::{Policy, default_policy_path, load_policy, save_policy, update_policy};
+use crate::policy::{
+    Policy, default_policy_path, fleet_policy_path_for, load_policy, save_policy, update_policy,
+};
 use crate::sandbox::run_sandbox;
 use crate::state::{
     TaintEvent, clear_all_sessions, clear_session, default_state_dir, list_sessions, load_session,
     now_unix, save_session,
 };
-use crate::sync::run_sync;
+use crate::sync::{run_enroll, run_sync};
 
 #[derive(Parser)]
 #[command(
@@ -176,17 +178,44 @@ enum Cmd {
         #[arg(long)]
         no_setup: bool,
     },
-    /// Verify & pull an Ed25519-signed fleet policy and optionally ship discover + audit snapshots
-    Sync {
+    /// Enroll this endpoint with a one-time join token and store its Ed25519 device key in OS secret storage
+    Enroll {
         /// Control plane base URL (e.g. https://taint.example.com)
         #[arg(long)]
         server: String,
-        /// Base64-encoded Ed25519 public key used to verify signed policies
+        /// One-time join token (`atj_...`) generated in the control plane (or set AGENT_TAINT_JOIN_TOKEN)
         #[arg(long)]
-        pubkey: String,
-        /// Optional Bearer API token (or set AGENT_TAINT_TOKEN env var)
+        join_token: Option<String>,
+        /// Endpoint entity kind (`developer` workstation or `agent` standalone bot/service)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Optional machine/agent identifier override (default: system hostname)
+        #[arg(long)]
+        machine: Option<String>,
+        /// Allow 0600 file key fallback on containers/headless hosts without systemd-creds, Keychain, or secret-tool
+        #[arg(long)]
+        allow_file_key: bool,
+    },
+    /// Verify & pull an Ed25519-signed fleet policy and optionally ship discover + audit snapshots
+    Sync {
+        /// Control plane base URL (omit if enrolled via `agent-taint enroll`)
+        #[arg(long)]
+        server: Option<String>,
+        /// Base64-encoded Ed25519 public key used to verify signed policies (omit if enrolled)
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Optional legacy Bearer API token (or set AGENT_TAINT_TOKEN env var; not needed when enrolled)
         #[arg(long)]
         token: Option<String>,
+        /// Optional fleet policy profile name (e.g. `audit`, `laptop`; omit to use server-assigned profile)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Endpoint entity kind (`developer` workstation or `agent` standalone bot/service)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Optional machine/agent identifier override (default: system hostname)
+        #[arg(long)]
+        machine: Option<String>,
         /// Also push local discover posture & Shadow MCP snapshot to the control plane
         #[arg(long)]
         push_discover: bool,
@@ -383,6 +412,7 @@ fn real_main() -> Result<ExitCode> {
         Some(p) => p,
         None => default_state_dir()?,
     };
+    let explicit_policy = cli.policy.is_some();
     let policy_path = match cli.policy {
         Some(p) => p,
         None => default_policy_path()?,
@@ -981,10 +1011,38 @@ fn real_main() -> Result<ExitCode> {
             install_harness(harness, strict, &policy_path, no_setup)?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Enroll {
+            server,
+            join_token,
+            kind,
+            machine,
+            allow_file_key,
+        } => {
+            let tok = join_token
+                .or_else(|| std::env::var("AGENT_TAINT_JOIN_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing --join-token (or AGENT_TAINT_JOIN_TOKEN env var)"
+                    )
+                })?;
+            run_enroll(
+                &server,
+                &tok,
+                kind.as_deref(),
+                machine.as_deref(),
+                &policy_path,
+                allow_file_key,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Sync {
             server,
             pubkey,
             token,
+            profile,
+            kind,
+            machine,
             push_discover,
             push_audit,
             encrypt_audit,
@@ -992,11 +1050,21 @@ fn real_main() -> Result<ExitCode> {
             dry_run,
         } => {
             let resolved_token = token.or_else(|| std::env::var("AGENT_TAINT_TOKEN").ok());
+            // Write synced fleet policy to sibling `fleet-policy.json` by default so local
+            // `policy.json` allowlists/overrides are layered additively instead of clobbered.
+            let sync_target = if explicit_policy {
+                policy_path
+            } else {
+                fleet_policy_path_for(&policy_path)
+            };
             run_sync(
-                &server,
-                &pubkey,
+                server.as_deref(),
+                pubkey.as_deref(),
                 resolved_token.as_deref(),
-                &policy_path,
+                profile.as_deref(),
+                kind.as_deref(),
+                machine.as_deref(),
+                &sync_target,
                 &state_dir,
                 push_discover,
                 push_audit,

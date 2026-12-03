@@ -315,11 +315,11 @@ agent-taint sandbox --allow-net -- npm test</pre>
 
       <section id="agent-gate">
         <h2>6. Signed Repo Config Gate (<code class="in">agent-gate</code>)</h2>
-        <p>Prevents repo-level supply-chain attacks where a cloned repository hides malicious commands in <code class="in">.claude/settings.json</code>, <code class="in">.mcp.json</code>, or <code class="in">SKILL.md</code>:</p>
+        <p>Prevents repo-level supply-chain attacks where a cloned repository hides malicious commands in <code class="in">.claude/settings.json</code>, <code class="in">.mcp.json</code>, or <code class="in">SKILL.md</code>. Whenever <code class="in">agent-taint</code> is on <code class="in">PATH</code>, <code class="in">agent-gate approve</code> <strong>automatically pins</strong> the <code class="in">agent-taint</code> binary, hooks, and plugin files against tampering by default:</p>
 <pre>agent-gate scan .             # inspect agent configs + static skill capability risk
-agent-gate approve .          # hash &amp; sign with GPG or SSH (YubiKey / FIDO2)
+agent-gate approve .          # hash &amp; sign with GPG/SSH + auto-pin agent-taint binary &amp; hooks
 agent-gate check .            # verified automatically on PreToolUse / SessionStart
-agent-gate pin-guards         # pin agent-taint binary hash against tampering</pre>
+agent-gate refresh-guards     # re-pin after upgrading agent-taint</pre>
       </section>
 
       <section id="enroll">

@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::audit::{print_nudge, print_review, run_interactive_review};
 use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
-use crate::install::{Harness, install_harness};
+use crate::install::{Harness, install_harness, run_interactive_setup};
 use crate::policy::{
     Policy, default_policy_path, fleet_policy_path_for, load_policy, save_policy, update_policy,
 };
@@ -166,6 +166,8 @@ enum Cmd {
         #[arg(long, short = 'o')]
         out: Option<PathBuf>,
     },
+    /// Run the interactive guided setup walkthrough to configure mode, folders, MCPs, and hosts
+    Setup,
     /// Install user-level PreToolUse + PostToolUse hooks and /taint-review, /taint-setup commands
     Install {
         /// Target AI coding harness
@@ -992,6 +994,10 @@ fn real_main() -> Result<ExitCode> {
             let path = out.unwrap_or(policy_path);
             save_policy(&path, &Policy::default())?;
             println!("Wrote default policy to {}", path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Setup => {
+            run_interactive_setup(&policy_path)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Install {

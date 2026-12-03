@@ -7,7 +7,7 @@ use clap::ValueEnum;
 use serde_json::{Value, json};
 
 use crate::discover::discover_local;
-use crate::policy::{load_policy, save_policy};
+use crate::policy::{RepoProfile, is_cloud_managed_agent, load_policy, save_policy};
 
 const CLAUDE_CMD_REVIEW: &str = include_str!("../plugins/claude-code/commands/taint-review.md");
 const CLAUDE_CMD_SETUP: &str = include_str!("../plugins/claude-code/commands/taint-setup.md");
@@ -434,12 +434,90 @@ fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
     Ok(matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
-fn run_interactive_setup(policy_path: &Path) -> Result<()> {
+pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
+    if is_cloud_managed_agent(policy_path) {
+        anyhow::bail!(
+            "cannot run local setup on a cloud-managed standalone agent (kind=agent); update policies in taintd cloud instead"
+        );
+    }
+
     println!("\n--- agent-taint guided setup ---");
     let report = discover_local()?;
+    let is_first_run = !policy_path.exists();
     let mut pol = load_policy(policy_path)?;
-    let mut changed = !policy_path.exists();
+    let mut changed = is_first_run;
 
+    // 1. Mode & enforcement decisions
+    println!("\n[1/4] Enforcement mode & decisions");
+    let default_audit = if is_first_run { true } else { pol.audit_only };
+    let audit_mode = prompt_yes_no(
+        "  Start in audit (learn) mode first (logs without blocking until you run `agent-taint review -i`)?",
+        default_audit,
+    )?;
+    if pol.audit_only != audit_mode {
+        pol.audit_only = audit_mode;
+        changed = true;
+    }
+
+    let strict_shell = prompt_yes_no(
+        "  Enable strict_shell globally (default-deny shell commands when tainted; only allow_commands run)?",
+        pol.strict_shell,
+    )?;
+    if pol.strict_shell != strict_shell {
+        pol.strict_shell = strict_shell;
+        changed = true;
+    }
+
+    let ask_push = prompt_yes_no(
+        "  Ask for confirmation on `git push` / `gh pr|issue` when tainted (No = hard deny)?",
+        pol.ask_on_git_push,
+    )?;
+    if pol.ask_on_git_push != ask_push {
+        pol.ask_on_git_push = ask_push;
+        changed = true;
+    }
+
+    // 2. Folders & per-project profiles
+    println!("\n[2/4] Folders & project boundaries (supports ~/ and * / ** globs)");
+    let untrusted_input = prompt_line(
+        "  Untrusted folders that always start tainted (e.g. /tmp/*,~/Downloads/**, or Enter to skip): ",
+    )?;
+    if !untrusted_input.is_empty() {
+        for raw in untrusted_input.split(',') {
+            let p = raw.trim().to_string();
+            if !p.is_empty() && !pol.untrusted_repos.contains(&p) {
+                pol.untrusted_repos.push(p);
+                changed = true;
+            }
+        }
+    }
+
+    let strict_folders = prompt_line(
+        "  High-security / work folders to lock down with a repo_profile (e.g. ~/work/prod/**, or Enter to skip): ",
+    )?;
+    if !strict_folders.is_empty() {
+        let deny_net = prompt_yes_no(
+            "  Deny all network egress when tainted inside those folder(s)?",
+            false,
+        )?;
+        for raw in strict_folders.split(',') {
+            let p = raw.trim().to_string();
+            if !p.is_empty() {
+                let entry = pol
+                    .repo_profiles
+                    .entry(p)
+                    .or_insert_with(RepoProfile::default);
+                entry.strict_shell = Some(true);
+                if deny_net {
+                    entry.deny_network = true;
+                }
+                changed = true;
+            }
+        }
+    }
+
+    // 3. Discovered MCP servers
+    println!("\n[3/4] MCP servers & network allowlists");
     let new_mcps: Vec<&String> = report
         .local_mcps
         .iter()
@@ -451,7 +529,7 @@ fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         .collect();
     if !new_mcps.is_empty() {
         println!(
-            "Local stdio MCP servers found: {}",
+            "  Local stdio MCP servers found: {}",
             new_mcps
                 .iter()
                 .map(|s| s.as_str())
@@ -459,7 +537,7 @@ fn run_interactive_setup(policy_path: &Path) -> Result<()> {
                 .join(", ")
         );
         if prompt_yes_no(
-            "Trust these local stdio MCP servers so they don't taint sessions?",
+            "  Trust these local stdio MCP servers so they don't taint sessions?",
             false,
         )? {
             for m in new_mcps {
@@ -467,6 +545,8 @@ fn run_interactive_setup(policy_path: &Path) -> Result<()> {
             }
             changed = true;
         }
+    } else {
+        println!("  No new local stdio MCP servers discovered.");
     }
 
     let new_hosts: Vec<&String> = report
@@ -476,7 +556,7 @@ fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         .collect();
     if !new_hosts.is_empty() {
         println!(
-            "SSH hosts found in ~/.ssh/config ({}): {}",
+            "  SSH hosts found in ~/.ssh/config ({}): {}",
             new_hosts.len(),
             new_hosts
                 .iter()
@@ -485,7 +565,7 @@ fn run_interactive_setup(policy_path: &Path) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        if prompt_yes_no("Allow these SSH hosts even in tainted sessions?", false)? {
+        if prompt_yes_no("  Allow these SSH hosts globally even in tainted sessions?", false)? {
             for h in new_hosts {
                 pol.allowed_hosts.push(h.clone());
             }
@@ -493,8 +573,10 @@ fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         }
     }
 
+    // 4. Optional gh api prefixes
+    println!("\n[4/4] GitHub API allowlist");
     let gh_input = prompt_line(
-        "Optional read-only `gh api` prefixes to allow (comma-separated, e.g. repos/myorg/,orgs/myorg/, or Enter to skip): ",
+        "  Optional read-only `gh api` prefixes to allow (e.g. repos/myorg/,orgs/myorg/, or Enter to skip): ",
     )?;
     if !gh_input.is_empty() {
         for raw in gh_input.split(',') {
@@ -511,21 +593,12 @@ fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         }
     }
 
-    let audit_mode = prompt_yes_no(
-        "Start in audit (learn) mode first (logs without blocking until you run /taint-review)?",
-        false,
-    )?;
-    if pol.audit_only != audit_mode {
-        pol.audit_only = audit_mode;
-        changed = true;
-    }
-
     if changed {
         save_policy(policy_path, &pol)?;
-        println!("Saved policy to {}", policy_path.display());
+        println!("\nSaved policy to {}", policy_path.display());
     }
     println!(
-        "Setup complete. Inside your harness, use `/taint-review` to approve new hosts/MCPs via checklist or `/taint-setup` to reconfigure."
+        "Setup complete. Re-run anytime with `agent-taint setup`, or approve observed hosts/MCPs with `agent-taint review -i` (or `/taint-review`)."
     );
     Ok(())
 }

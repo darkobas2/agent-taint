@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>Docs — taintd (agent-taint, agent-gate &amp; taintd cloud)</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <meta name="description" content="Documentation for agent-taint, agent-gate, and taintd cloud: threat model, defense layers, policy wildcards, OS sandboxing, and zero-token Ed25519 fleet enrollment.">
+  <style>
+    :root {
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --bg: #080a0e;
+      --bg-panel: #10141b;
+      --bg-code: #06080c;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-hi: rgba(255, 255, 255, 0.15);
+      --text: #eef2f6;
+      --text-2: #9aa4b2;
+      --text-3: #667080;
+      --green: #10b981;
+      --green-hi: #34d399;
+      --green-soft: rgba(16, 185, 129, 0.13);
+      --red: #ef4444;
+      --red-hi: #f87171;
+      --red-soft: rgba(239, 68, 68, 0.13);
+      --blue: #60a5fa;
+      --blue-soft: rgba(59, 130, 246, 0.14);
+      --header-bg: rgba(8, 10, 14, 0.84);
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f8fa;
+        --bg-panel: #ffffff;
+        --bg-code: #0c1017;
+        --border: rgba(15, 23, 42, 0.09);
+        --border-hi: rgba(15, 23, 42, 0.16);
+        --text: #0f172a;
+        --text-2: #475569;
+        --text-3: #64748b;
+        --green: #059669;
+        --green-hi: #047857;
+        --green-soft: rgba(5, 150, 105, 0.1);
+        --red: #dc2626;
+        --red-hi: #b91c1c;
+        --red-soft: rgba(220, 38, 38, 0.1);
+        --blue: #2563eb;
+        --blue-soft: rgba(37, 99, 235, 0.1);
+        --header-bg: rgba(246, 248, 250, 0.88);
+      }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      background: var(--bg); color: var(--text);
+      font-family: var(--sans); font-size: 15px; line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; text-decoration: none; }
+    header {
+      position: sticky; top: 0; z-index: 40;
+      background: var(--header-bg); backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      max-width: 1180px; margin: 0 auto; padding: 0 24px; height: 56px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    }
+    .brand {
+      display: inline-flex; align-items: center; gap: 10px;
+      font-family: var(--mono); font-weight: 700; font-size: 0.95rem;
+    }
+    .brand svg { width: 24px; height: 24px; }
+    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 0.87rem; color: var(--text-2); }
+    .nav-links a:hover, .nav-links a.active { color: var(--text); }
+    .nav-pill {
+      font-family: var(--mono); font-size: 0.76rem; color: var(--green-hi);
+      background: var(--green-soft); border: 1px solid rgba(16, 185, 129, 0.3);
+      padding: 4px 10px; border-radius: 999px;
+    }
+
+    .layout {
+      max-width: 1180px; margin: 0 auto; padding: 28px 24px 64px;
+      display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 36px;
+    }
+    aside {
+      position: sticky; top: 76px; align-self: start;
+      border-right: 1px solid var(--border); padding-right: 18px;
+    }
+    .toc-group { margin-bottom: 18px; }
+    .toc-title {
+      font-family: var(--mono); font-size: 0.7rem; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--text-3); margin-bottom: 6px;
+    }
+    .toc a {
+      display: block; padding: 4px 8px; border-radius: 6px;
+      font-size: 0.85rem; color: var(--text-2);
+    }
+    .toc a:hover { color: var(--text); background: var(--bg-panel); }
+
+    article { min-width: 0; }
+    article h1 { font-size: 2rem; letter-spacing: -0.025em; margin-bottom: 8px; }
+    .lead { color: var(--text-2); font-size: 1rem; margin-bottom: 28px; }
+    section { padding-top: 28px; margin-top: 28px; border-top: 1px solid var(--border); }
+    section:first-of-type { margin-top: 0; padding-top: 0; border-top: none; }
+    h2 { font-size: 1.32rem; letter-spacing: -0.02em; margin-bottom: 12px; }
+    h3 { font-size: 1rem; margin: 18px 0 8px; color: var(--text); }
+    p { margin-bottom: 12px; color: var(--text-2); }
+    p strong { color: var(--text); }
+    ul { margin: 0 0 14px 20px; color: var(--text-2); }
+    li { margin-bottom: 6px; }
+    li strong { color: var(--text); }
+
+    code.in {
+      font-family: var(--mono); font-size: 0.82em;
+      background: var(--bg-panel); border: 1px solid var(--border);
+      padding: 1px 5px; border-radius: 4px; color: var(--text);
+    }
+    pre {
+      background: var(--bg-code); color: #e2e8f0;
+      border: 1px solid var(--border-hi); border-radius: 8px;
+      padding: 14px 16px; overflow-x: auto; margin: 10px 0 16px;
+      font-family: var(--mono); font-size: 0.8rem; line-height: 1.55;
+    }
+    .callout {
+      background: var(--bg-panel); border: 1px solid var(--border);
+      border-left: 3px solid var(--green); border-radius: 8px;
+      padding: 12px 15px; margin: 14px 0; font-size: 0.9rem; color: var(--text-2);
+    }
+    .callout.warn { border-left-color: var(--red); }
+    .callout.info { border-left-color: var(--blue); }
+    .callout strong { color: var(--text); }
+
+    table {
+      width: 100%; border-collapse: collapse; margin: 12px 0 18px;
+      font-size: 0.86rem; background: var(--bg-panel);
+      border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+    }
+    th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    tr:last-child td { border-bottom: none; }
+    th {
+      font-family: var(--mono); font-size: 0.72rem; text-transform: uppercase;
+      letter-spacing: 0.04em; color: var(--text-3); background: rgba(255,255,255,0.02);
+    }
+    td { color: var(--text-2); }
+    .badge {
+      display: inline-block; font-family: var(--mono); font-size: 0.7rem; font-weight: 700;
+      padding: 2px 7px; border-radius: 999px;
+    }
+    .b-g { background: var(--green-soft); color: var(--green-hi); }
+    .b-r { background: var(--red-soft); color: var(--red-hi); }
+    .b-b { background: var(--blue-soft); color: var(--blue); }
+
+    @media (max-width: 860px) {
+      .layout { grid-template-columns: 1fr; }
+      aside { position: static; border-right: none; border-bottom: 1px solid var(--border); padding: 0 0 14px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="nav">
+      <a class="brand" href="/">
+        <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect width="64" height="64" rx="14" fill="#090c10"/>
+          <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" stroke="#ffffff" stroke-opacity="0.16" stroke-width="2"/>
+          <line x1="16" y1="20" x2="48" y2="20" stroke="#f3f4f6" stroke-width="4" stroke-linecap="round"/>
+          <line x1="32" y1="20" x2="32" y2="48" stroke="#f3f4f6" stroke-width="4" stroke-linecap="round"/>
+          <circle cx="20" cy="36" r="4" fill="#10b981"/>
+          <circle cx="44" cy="36" r="4" fill="#ef4444"/>
+        </svg>
+        <span>taintd.dev</span>
+      </a>
+      <nav class="nav-links">
+        <a href="/">Home</a>
+        <a href="/docs.html" class="active">Docs</a>
+        <a href="/#teams">Fleet Cloud</a>
+        <a class="nav-pill" href="https://github.com/darkobas2/agent-taint">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="toc">
+      <div class="toc-group">
+        <div class="toc-title">Getting Started</div>
+        <a href="#quickstart">Quickstart &amp; Rollout</a>
+        <a href="#layers">Threat Model &amp; Layers</a>
+        <a href="#trust-boundaries">Repo Approval vs. PR Reads</a>
+      </div>
+      <div class="toc-group">
+        <div class="toc-title">Configuration</div>
+        <a href="#policy">Policy &amp; Wildcards</a>
+        <a href="#sandbox">OS Kernel Sandbox</a>
+        <a href="#agent-gate">Signed Repo Gate</a>
+      </div>
+      <div class="toc-group">
+        <div class="toc-title">Fleet Control Plane</div>
+        <a href="#enroll">Zero-Token Enrollment</a>
+        <a href="#agents">Developers vs. Agents</a>
+        <a href="#learn">Learn → Enforce &amp; Grants</a>
+        <a href="#cli">CLI Reference</a>
+      </div>
+    </aside>
+
+    <article>
+      <h1>taintd Documentation</h1>
+      <p class="lead">
+        Runtime information-flow guard (<code class="in">agent-taint</code>), signed repo config gate (<code class="in">agent-gate</code>), and self-hosted fleet control plane (<code class="in">taintd cloud</code>).
+      </p>
+
+      <section id="quickstart">
+        <h2>1. Quickstart &amp; Safe Rollout</h2>
+        <p>Install the binary and wire hooks into your coding harness (Claude Code, Cursor, VS Code Copilot, Antigravity, or OpenCode):</p>
+<pre>curl -fsSL https://taintd.dev/install.sh | bash
+agent-taint install claude    # or: cursor | vscode | agy | opencode</pre>
+        <p>Start in non-blocking <strong>audit / learn mode</strong>, review what would have been blocked, approve legitimate hosts/MCPs, then switch to enforce:</p>
+<pre>agent-taint mode audit
+# ... work normally for a day ...
+agent-taint review -i         # interactively approve frequent hosts / MCPs
+agent-taint mode enforce</pre>
+        <p>Optionally add pre-session repo supply-chain verification with <code class="in">agent-gate</code>:</p>
+<pre>cargo install agent-gate
+agent-gate approve .
+agent-gate install claude</pre>
+      </section>
+
+      <section id="layers">
+        <h2>2. Threat Model &amp; Defense Layers</h2>
+        <p>
+          AI coding agents fail catastrophically when the <strong>lethal trifecta</strong> meets in one session: untrusted input + access to secrets + outbound egress (or the reverse: secret read followed by untrusted egress). <code class="in">agent-taint</code> defends across three progressive layers:
+        </p>
+        <table>
+          <thead><tr><th>Layer</th><th>Mechanism</th><th>What it stops</th><th>Name-bound?</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><span class="badge b-b">Layer 1</span><br><strong>Default Hook</strong></td>
+              <td><code class="in">strict_shell: false</code></td>
+              <td>Credential reads (<code class="in">~/.ssh</code>, <code class="in">.env</code>, <code class="in">/proc/*/environ</code>), vault CLIs (<code class="in">bws</code>, <code class="in">bw</code>, <code class="in">op</code>, <code class="in">vault</code>, <code class="in">kubectl get secret -o</code>), persistence writes, and known egress tools (<code class="in">curl</code>, <code class="in">ssh</code>, <code class="in">nc</code>, inline Python/Node HTTP) once tainted.</td>
+              <td>Yes — fast, low-friction defense-in-depth; a renamed binary or freshly written script is not caught by name alone.</td>
+            </tr>
+            <tr>
+              <td><span class="badge b-g">Layer 2</span><br><strong>Strict Allowlist</strong></td>
+              <td><code class="in">strict_shell: true</code></td>
+              <td>Flips tainted sessions to <strong>default-deny</strong>: every shell command is blocked/asked unless it matches a small read-only/build allowlist (<code class="in">git status</code>, <code class="in">cargo test</code>, <code class="in">ls</code>, <code class="in">rg</code>). Stops renamed binaries and custom scripts.</td>
+              <td><strong>No</strong> (allowlist-only when tainted).</td>
+            </tr>
+            <tr>
+              <td><span class="badge b-r">Layer 3</span><br><strong>OS Kernel Sandbox</strong></td>
+              <td><code class="in">agent-taint sandbox</code></td>
+              <td>Linux <code class="in">bwrap --unshare-net</code> or macOS Seatbelt <code class="in">(deny network*)</code>: strips network namespace, masks credential dirs, scrubs secret env vars at the kernel boundary.</td>
+              <td><strong>No</strong> (kernel-enforced — renaming or compiling binaries cannot escape).</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="trust-boundaries">
+        <h2>3. Repo Approval vs. PR / Issue Reads</h2>
+        <div class="callout info">
+          <strong>Approving a repo in <code class="in">agent-gate</code> does NOT exempt GitHub PR or issue reads from tainting the session.</strong>
+        </div>
+        <ul>
+          <li><strong><code class="in">agent-gate approve</code></strong> cryptographically pins the local repo's checked-out config files (<code class="in">CLAUDE.md</code>, <code class="in">.mcp.json</code>, hooks, <code class="in">SKILL.md</code>). Clean subdirectories inherit approval automatically; nested <code class="in">.git</code> repos or subdirs with their own agent configs still require explicit approval.</li>
+          <li><strong><code class="in">gh pr view</code> / <code class="in">gh pr diff</code> / <code class="in">gh issue view</code></strong> are allowed to run (even under <code class="in">strict_shell: true</code>), and they <strong>always taint the session</strong> — because a PR description or comment on an approved repo can still come from an external contributor and carry prompt injection.</li>
+          <li>After reading an untrusted PR/page, run <code class="in">agent-taint clear</code> only once you've verified the session is clean (or start a fresh session).</li>
+        </ul>
+      </section>
+
+      <section id="policy">
+        <h2>4. Policy &amp; Wildcards</h2>
+        <p>User policy lives at <code class="in">~/.config/agent-taint/policy.json</code>. When synced with a fleet control plane, signed fleet policy is stored in sibling <code class="in">fleet-policy.json</code> and merged additively with a <strong>fleet enforcement floor</strong> (local config can tighten or add allowlists on developer workstations, never weaken <code class="in">strict_shell</code> or <code class="in">audit_only</code>).</p>
+<pre>{
+  "audit_only": false,
+  "taint_all_mcp": true,
+  "strict_shell": false,
+  "ask_on_git_push": true,
+  "allowed_hosts": [
+    "localhost",
+    "*.internal.example"
+  ],
+  "trusted_mcp_prefixes": ["plur"],
+  "allowed_gh_api_prefixes": ["repos/myorg/"],
+  "untrusted_repos": ["/tmp/*", "~/external/**"],
+  "repo_profiles": {
+    "/home/*/work/**": {
+      "strict_shell": true,
+      "allowed_hosts": ["*.corp.internal"]
+    },
+    "~/work/prod-infra": {
+      "deny_network": true,
+      "deny_commands": ["kubectl delete", "terraform destroy"]
+    }
+  }
+}</pre>
+        <h3>Wildcard Rules</h3>
+        <ul>
+          <li><strong><code class="in">allowed_hosts</code></strong>: exact host match, or <code class="in">*.domain.tld</code> subdomain wildcard (requires at least two DNS labels after <code class="in">*.</code> — bare <code class="in">*</code> and <code class="in">*.com</code> are rejected).</li>
+          <li><strong><code class="in">repo_profiles</code> &amp; <code class="in">untrusted_repos</code></strong>: supports leading <code class="in">~/</code>, single-segment <code class="in">*</code>, and multi-segment <code class="in">**</code>. Exact/prefix profiles always outrank wildcard profiles; ties break by longest pattern.</li>
+          <li><strong>Credential paths</strong>: intentionally kept to explicit patterns &amp; substrings (no broad wildcards) to avoid accidental bypasses.</li>
+        </ul>
+      </section>
+
+      <section id="sandbox">
+        <h2>5. OS Kernel Sandbox</h2>
+        <p>Wrap untrusted builds, test runs, or subagents in a kernel-enforced sandbox with zero network access, masked credential directories, and scrubbed secret environment variables:</p>
+<pre># Default: network disabled, ~/.ssh ~/.aws ~/.gnupg ~/.kube masked, secret env scrubbed
+agent-taint sandbox -- cargo test
+
+# Allow network if needed while keeping credentials masked
+agent-taint sandbox --allow-net -- npm test</pre>
+        <p>Uses <code class="in">bwrap</code> (bubblewrap) on Linux and <code class="in">sandbox-exec</code> (Seatbelt) on macOS.</p>
+      </section>
+
+      <section id="agent-gate">
+        <h2>6. Signed Repo Config Gate (<code class="in">agent-gate</code>)</h2>
+        <p>Prevents repo-level supply-chain attacks where a cloned repository hides malicious commands in <code class="in">.claude/settings.json</code>, <code class="in">.mcp.json</code>, or <code class="in">SKILL.md</code>:</p>
+<pre>agent-gate scan .             # inspect agent configs + static skill capability risk
+agent-gate approve .          # hash &amp; sign with GPG or SSH (YubiKey / FIDO2)
+agent-gate check .            # verified automatically on PreToolUse / SessionStart
+agent-gate pin-guards         # pin agent-taint binary hash against tampering</pre>
+      </section>
+
+      <section id="enroll">
+        <h2>7. Zero-Token Fleet Enrollment (<code class="in">taintd cloud</code>)</h2>
+        <p>
+          Enrolled endpoints never store a long-lived plaintext API bearer token on disk. Instead, an operator mints a short-lived, single-use <strong>join token</strong> (<code class="in">atj_…</code>) in the control plane, and <code class="in">agent-taint enroll</code> generates a per-machine Ed25519 keypair in OS-native secret storage:
+        </p>
+        <table>
+          <thead><tr><th>Platform</th><th>Secret Store Prerequisite</th><th>How the Private Key is Stored</th></tr></thead>
+          <tbody>
+            <tr><td><strong>macOS</strong></td><td><code class="in">/usr/bin/security</code> (built-in)</td><td>macOS Keychain (piped via <code class="in">security -i</code> stdin — zero key file on disk, never in argv)</td></tr>
+            <tr><td><strong>Linux (systemd)</strong></td><td><code class="in">systemd-creds</code> (systemd ≥ 256)</td><td>Encrypted at rest in <code class="in">device.key.cred</code>; decrypted into ephemeral RAM-only <code class="in">$CREDENTIALS_DIRECTORY/device_key</code> via <code class="in">LoadCredentialEncrypted=</code></td></tr>
+            <tr><td><strong>Linux desktop</strong></td><td><code class="in">secret-tool</code> (libsecret)</td><td>GNOME Keyring / KWallet via stdin</td></tr>
+            <tr><td><strong>Containers / CI</strong></td><td>Explicit <code class="in">--allow-file-key</code> flag</td><td><code class="in">0600</code> key file protected by <code class="in">agent-taint</code>'s built-in credential denylist</td></tr>
+          </tbody>
+        </table>
+<pre># 1. Enroll once using a single-use join token from the Cloud UI
+agent-taint enroll \
+  --server https://taint.corp.example \
+  --join-token atj_... \
+  --kind developer
+
+# 2. Subsequent syncs require zero tokens and zero flags
+agent-taint sync --push-discover --push-audit --apply-grants</pre>
+        <p>Every request is signed with Ed25519 over <code class="in">device:v2:[METHOD, path?query, timestamp, nonce, sha256(body)]</code>, preventing replay attacks, cross-machine spoofing, and unauthorized profile switching. Compromised machines can be revoked in one click from the console.</p>
+      </section>
+
+      <section id="agents">
+        <h2>8. Developers vs. Standalone Agents</h2>
+        <p><code class="in">taintd cloud</code> separates human developer workstations from headless bots, chat relays, and CI runners:</p>
+        <ul>
+          <li><strong>Developers (<code class="in">--kind developer</code>)</strong>: grouped by user in the <strong>Developers</strong> view. Local <code class="in">policy.json</code> layers additively on top of signed <code class="in">fleet-policy.json</code>, with the fleet enforcement floor enforced.</li>
+          <li><strong>Standalone Agents (<code class="in">--kind agent</code>)</strong>: grouped in the <strong>Standalone Agents</strong> view. Runs in <strong>strict cloud-managed mode</strong>: local <code class="in">policy.json</code> is completely ignored and local mutating CLI commands (<code class="in">allow-host</code>, <code class="in">trusted-mcp</code>, <code class="in">mode</code>, etc.) are refused. Everything is controlled exclusively via Ed25519-signed cloud policy.</li>
+        </ul>
+      </section>
+
+      <section id="learn">
+        <h2>9. Learn → Confirm → Enforce &amp; Remote Grants</h2>
+        <ul>
+          <li><strong>Starter Policy Templates</strong>: one-click overlays for <em>Audit/Learn</em>, <em>Developer Balanced/Strict</em>, <em>Standalone Agent Audit/Enforce</em>, and <em>CI Lockdown</em>.</li>
+          <li><strong>Auto-Synthesized Policy Drafts</strong>: while an endpoint runs in <code class="in">audit_only</code>, the control plane analyzes its observed hosts and Shadow MCPs and builds a checkbox draft overlay. Confirm and publish an Ed25519-signed enforce profile in one click.</li>
+          <li><strong>Remote Control Queue</strong>: blocked headless agents can submit metadata-only approval requests (never free-text prompts). Operators approve via the SSO-gated UI (or webhook alert), issuing a short-lived Ed25519-signed single-use <code class="in">allow_once</code> or <code class="in">clear_taint</code> grant scoped to the exact machine, tool, and target host.</li>
+          <li><strong>Zero-Trust E2EE Audit &amp; Dedup</strong>: <code class="in">agent-taint sync --push-audit</code> tracks a byte offset cursor (<code class="in">audit_sync.offset</code>) so events are never duplicated, and <code class="in">--encrypt-audit age1…</code> encrypts audit logs client-side before upload.</li>
+        </ul>
+      </section>
+
+      <section id="cli">
+        <h2>10. CLI Quick Reference</h2>
+<pre>agent-taint install &lt;claude|cursor|vscode|agy|opencode&gt;
+agent-taint mode &lt;audit|enforce&gt;
+agent-taint status | clear [--all]
+agent-taint review [-i] [--clear] [--json]
+agent-taint allow-host &lt;add|remove|list&gt; &lt;host-or-*.domain&gt; [--global]
+agent-taint trusted-mcp &lt;add|remove|list&gt; &lt;prefix&gt; [--global]
+agent-taint repo-profile set &lt;path-or-glob&gt; [--strict-shell true] [--allow-host ...]
+agent-taint sandbox [--allow-net] -- &lt;command...&gt;
+agent-taint enroll --server &lt;URL&gt; --join-token &lt;atj_...&gt; [--kind developer|agent]
+agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit &lt;age1...&gt;] [--apply-grants]</pre>
+      </section>
+    </article>
+  </div>
+</body>
+</html>

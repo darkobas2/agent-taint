@@ -1982,11 +1982,11 @@ Contact: hello@taintd.dev
               <span class="tier-tag oss">Free forever · MIT / Apache-2.0</span>
             </div>
             <ul class="fleet-list">
-              <li><span class="idx">✓</span><span>Full runtime taint &amp; reverse-trifecta guard across 5 coding harnesses (<code class="in">&lt;5ms</code> local Rust hook)</span></li>
-              <li><span class="idx">✓</span><span>Credential, vault CLI, <code class="in">/proc/*/environ</code>, and persistence self-protection</span></li>
-              <li><span class="idx">✓</span><span>Per-repo capability profiles with <code class="in">*</code> / <code class="in">**</code> path globs and <code class="in">*.domain</code> host wildcards</span></li>
-              <li><span class="idx">✓</span><span>OS sandbox wrappers (Linux <code class="in">bwrap</code> / macOS Seatbelt) with secret env scrubbing</span></li>
-              <li><span class="idx">✓</span><span><code class="in">agent-gate</code> GPG/SSH signed repo configs, static skill profiling, and binary pinning</span></li>
+              <li><span class="idx">✓</span><span><strong>Breaks the lethal trifecta in <code class="in">&lt;5ms</code></strong>: deterministic taint &amp; reverse-trifecta guard across 5 harnesses — zero daemons or LLMs</span></li>
+              <li><span class="idx">✓</span><span><strong>Stops secret theft &amp; self-tampering</strong>: blocks keyfiles, vault CLIs, <code class="in">/proc/*/environ</code>, and persistence writes — even in clean sessions</span></li>
+              <li><span class="idx">✓</span><span><strong>Default-deny strict mode &amp; repo lockdown</strong>: isolate prod/infra repos with zero-egress rules and allowlist-only shell execution</span></li>
+              <li><span class="idx">✓</span><span><strong>Kernel-enforced OS sandbox</strong>: Linux <code class="in">bwrap</code> / macOS Seatbelt strip network &amp; secrets so renamed or compiled binaries can't escape</span></li>
+              <li><span class="idx">✓</span><span><strong>Cryptographic repo supply-chain gate</strong>: <code class="in">agent-gate</code> GPG/SSH signed configs, static skill risk profiling, and automatic binary pinning</span></li>
             </ul>
           </div>
 

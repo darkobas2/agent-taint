@@ -768,6 +768,7 @@ WantedBy=timers.target</pre>
         <h3><code class="in">agent-taint</code></h3>
 <pre># Install &amp; onboarding
 agent-taint install &lt;claude|cursor|vscode|agy|opencode&gt; [--strict] [--no-setup]
+agent-taint setup              # re-run guided walkthrough (mode, folders, MCPs, hosts)
 agent-taint discover [--apply-local-mcp] [--apply-ssh] [--json]
 agent-taint init-policy [-o &lt;path&gt;]
 agent-taint mode &lt;audit|enforce&gt;

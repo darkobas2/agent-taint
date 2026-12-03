@@ -25,6 +25,7 @@ Contact / pilots: hello@taintd.dev
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>taintd — Runtime security for AI coding agents</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <meta name="description" content="Information-flow taint tracking, egress control, skill profiling, and signed repo config gates for Claude Code, Cursor, VS Code Copilot, Antigravity, and OpenCode.">
   <meta property="og:title" content="taintd — Runtime security for AI coding agents">
   <meta property="og:description" content="Two local Rust binaries. Zero daemon, zero proxy, <5ms per tool call. Breaks the lethal trifecta before secrets leave your machine.">
@@ -129,11 +130,21 @@ Contact / pilots: hello@taintd.dev
     }
 
     .topbar-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
       font-family: var(--font-mono);
       font-size: 0.92rem;
       font-weight: 400;
       letter-spacing: 0.04em;
       color: var(--text);
+    }
+
+    .brand-icon {
+      width: 24px;
+      height: 24px;
+      display: block;
+      flex-shrink: 0;
     }
 
     .topbar-right {
@@ -668,7 +679,18 @@ Contact / pilots: hello@taintd.dev
 </head>
 <body>
   <header class="topbar">
-    <a class="topbar-brand" href="/">taintd.dev</a>
+    <a class="topbar-brand" href="/">
+      <svg class="brand-icon" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <rect width="64" height="64" rx="14" fill="#0c0d11"/>
+        <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" stroke="#ffffff" stroke-opacity="0.16" stroke-width="2"/>
+        <line x1="16" y1="20" x2="48" y2="20" stroke="#f0f0f2" stroke-width="4" stroke-linecap="round"/>
+        <line x1="32" y1="20" x2="32" y2="48" stroke="#f0f0f2" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="20" cy="36" r="4" fill="#34d399"/>
+        <circle cx="44" cy="36" r="4" fill="#f87171"/>
+        <circle cx="32" cy="20" r="3.4" fill="#22d3ee"/>
+      </svg>
+      <span>taintd.dev</span>
+    </a>
     <div class="topbar-right">
       <nav class="topbar-links" aria-label="Primary">
         <a href="#flow">flow</a>

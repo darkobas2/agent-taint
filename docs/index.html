@@ -31,11 +31,43 @@ Contact: hello@taintd.dev
   <meta name="color-scheme" content="dark light">
   <title>taintd — Runtime security for AI coding agents</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <meta name="description" content="Information-flow taint tracking, egress control, skill profiling, and signed repo config gates for Claude Code, Cursor, VS Code Copilot, Antigravity, and OpenCode.">
+  <link rel="canonical" href="https://taintd.dev/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="https://taintd.dev/llms.txt">
+  <meta name="theme-color" content="#080a0e">
+  <meta name="description" content="Information-flow taint tracking, egress control, OS kernel sandboxing, signed repo config gates, and an Ed25519 fleet control plane for Claude Code, Cursor, VS Code Copilot, Antigravity, and OpenCode.">
+  <meta name="robots" content="index, follow">
+  <meta property="og:site_name" content="taintd.dev">
   <meta property="og:title" content="taintd — Runtime security for AI coding agents">
-  <meta property="og:description" content="Two local Rust binaries. Zero daemon, zero proxy, <5ms per tool call. Breaks the lethal trifecta before secrets leave your machine.">
+  <meta property="og:description" content="Deterministic <5ms Rust hook, OS kernel sandbox, signed repo gate, and zero-token Ed25519 fleet control plane. Breaks the lethal trifecta before secrets leave your machine.">
   <meta property="og:url" content="https://taintd.dev/">
   <meta property="og:type" content="website">
+  <meta property="og:image" content="https://taintd.dev/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="taintd.dev — Least privilege for AI coding agents">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="taintd — Runtime security for AI coding agents">
+  <meta name="twitter:description" content="Deterministic <5ms Rust hook, OS kernel sandbox, signed repo gate, and zero-token Ed25519 fleet control plane.">
+  <meta name="twitter:image" content="https://taintd.dev/og-image.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "taintd (agent-taint & agent-gate)",
+    "url": "https://taintd.dev/",
+    "applicationCategory": "SecurityApplication",
+    "operatingSystem": "Linux, macOS",
+    "license": "https://opensource.org/licenses/MIT",
+    "description": "Deterministic runtime information-flow taint tracking, egress control, OS kernel sandboxing, and signed repo config gates for AI coding agents.",
+    "softwareVersion": "0.3.6",
+    "codeRepository": "https://github.com/darkobas2/agent-taint",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
   <style>
     :root {
       --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;

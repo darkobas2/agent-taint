@@ -1,0 +1,29 @@
+# taintd.dev
+
+> Deterministic runtime taint tracking, OS kernel sandboxing, signed repo config gates, and an Ed25519 self-hosted fleet control plane for AI coding agents (Claude Code, Cursor, VS Code Copilot, Antigravity, OpenCode).
+
+## Quick Install
+
+```bash
+curl -fsSL https://taintd.dev/install.sh | bash
+agent-taint install claude    # or: cursor | vscode | agy | opencode
+agent-taint mode audit        # start non-blocking, review, then `agent-taint mode enforce`
+```
+
+## Components
+
+- [agent-taint](https://github.com/darkobas2/agent-taint): Open-source Rust CLI (<5ms hook, 0 daemons/proxies/LLMs, MIT OR Apache-2.0). Tracks untrusted input & secret access per session, blocks credential reads, vault CLIs, persistence edits, and untrusted egress, supports wildcard `repo_profiles` (`*`/`**`) and `allowed_hosts` (`*.domain.tld`), and wraps commands in Linux `bwrap` / macOS Seatbelt (`agent-taint sandbox`).
+- [agent-gate](https://github.com/darkobas2/agent-gate): Open-source Rust CLI (MIT OR Apache-2.0). BLAKE3-hashes and GPG/SSH-signs repository agent configs (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, `SKILL.md`), profiles skill capabilities statically, and automatically pins `agent-taint` binaries & hooks against tampering.
+- [taintd cloud](https://taintd.dev/#teams): Self-hosted commercial fleet control plane. Zero-token one-time join enrollment (Ed25519 keys in macOS Keychain / Linux `systemd-creds`), Developers vs. Standalone Agents (`--kind agent` cloud-only lockdown), Learn -> Confirm -> Enforce policy synthesis, Shadow MCP inventory, metadata-only remote break-glass grants, and client-side E2EE `age`/GPG audit sync.
+
+## Documentation
+
+- [Landing Page](https://taintd.dev/): Interactive scenarios, coverage overview, and live Fleet Cloud console preview.
+- [Full Technical Documentation](https://taintd.dev/docs.html): Harness matrix, taint lifecycle, 3 defense layers, complete `policy.json` & `RepoProfile` schema, sandbox internals, `agent-gate`, zero-token enrollment, CLI reference, and troubleshooting.
+- [Complete LLM Reference](https://taintd.dev/llms-full.txt): Single-file plain-text technical specification for AI agents.
+- [Installer Script](https://taintd.dev/install.sh): SHA256-verified Linux/macOS binary installer.
+
+## Contact
+
+- Security & pilots: hello@taintd.dev
+- Source: https://github.com/darkobas2/agent-taint

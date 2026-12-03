@@ -756,8 +756,20 @@ Contact: hello@taintd.dev
               <td><code class="in">WebFetch</code>, <code class="in">WebSearch</code>, untrusted MCP servers, external git/GitHub issue &amp; PR reads, unapproved repositories</td>
             </tr>
             <tr>
-              <th>Blocked sinks</th>
-              <td><code class="in">~/.ssh</code>, <code class="in">~/.aws</code>, kubeconfigs, <code class="in">.env</code>, vault CLIs (<code class="in">bws</code>, <code class="in">bw</code>, <code class="in">op</code>, <code class="in">vault</code>), <code class="in">curl</code>/<code class="in">ssh</code>/<code class="in">gh</code>/publish, shell rc &amp; hook self-protection, multiline/obfuscated shell evasion</td>
+              <th>Credential files</th>
+              <td><code class="in">~/.ssh</code>, <code class="in">~/.aws</code>, <code class="in">~/.gnupg</code>, <code class="in">~/.kube</code>, <code class="in">.env*</code>, <code class="in">.netrc</code>, <code class="in">.npmrc</code>, <code class="in">.cargo/credentials</code>, <code class="in">.git-credentials</code>, <code class="in">/proc/*/environ</code></td>
+            </tr>
+            <tr>
+              <th>Env &amp; vaults</th>
+              <td><code class="in">env</code>, <code class="in">printenv</code>, <code class="in">export -p</code>, <code class="in">declare -p</code>, <code class="in">os.environ</code>, <code class="in">process.env</code>, <code class="in">$*_TOKEN</code> / <code class="in">_SECRET</code> / <code class="in">_API_KEY</code> / <code class="in">_PASSWORD</code>, vault CLIs (<code class="in">bws</code>, <code class="in">bw</code>, <code class="in">op</code>, <code class="in">vault</code>, <code class="in">sops -d</code>, <code class="in">gpg -d</code>, <code class="in">kubectl get secret -o</code>), plus OS sandbox env-scrubbing</td>
+            </tr>
+            <tr>
+              <th>Network &amp; publish</th>
+              <td><code class="in">curl</code>, <code class="in">wget</code>, <code class="in">ssh</code>, <code class="in">scp</code>, <code class="in">rsync</code>, <code class="in">nc</code>, <code class="in">gh</code> writes, <code class="in">cargo</code>/<code class="in">npm</code>/<code class="in">poetry</code> publish, inline Python/Node/Ruby HTTP egress (per-repo host allowlists supported)</td>
+            </tr>
+            <tr>
+              <th>Persistence &amp; evasion</th>
+              <td>Shell rc/profile files, git hooks, harness hooks &amp; policy self-protection, <code class="in">base64 -d | sh</code>, <code class="in">eval $(...)</code>, <code class="in">${!...}</code> indirect expansion</td>
             </tr>
             <tr>
               <th>Skill profiling</th>

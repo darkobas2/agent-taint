@@ -431,7 +431,8 @@ Contact: hello@taintd.dev
       background: rgba(239, 68, 68, 0.12);
     }
 
-    .ctab.active[data-scene="skills"] {
+    .ctab.active[data-scene="skills"],
+    .ctab.active[data-scene="fleet"] {
       border-color: rgba(16, 185, 129, 0.42);
       background: rgba(16, 185, 129, 0.12);
     }
@@ -578,11 +579,67 @@ Contact: hello@taintd.dev
       color: var(--text-3);
     }
 
-    /* Two binaries */
+    /* Two / three binaries */
     .two-col {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 18px;
+    }
+    .three-col {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+    }
+    .tool-box.cloud::after {
+      background: linear-gradient(90deg, #3b82f6, transparent 75%);
+    }
+    .tool-box.cloud:hover {
+      border-color: rgba(59, 130, 246, 0.42);
+    }
+    .tool-box.cloud .tool-dot {
+      background: #3b82f6;
+      box-shadow: 0 0 8px rgba(59, 130, 246, 0.35);
+    }
+    .tier-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.15fr;
+      gap: 18px;
+      margin-top: 18px;
+    }
+    .tier-card {
+      background: var(--bg-panel);
+      background-image: var(--sheen);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 22px;
+      box-shadow: var(--card-shadow);
+    }
+    .tier-card.pro {
+      border-color: rgba(16, 185, 129, 0.34);
+    }
+    .tier-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .tier-head h3 { font-size: 1.02rem; font-weight: 700; }
+    .tier-tag {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--green-soft);
+      color: var(--green-hi);
+      border: 1px solid rgba(16, 185, 129, 0.28);
+    }
+    .tier-tag.oss {
+      background: transparent;
+      color: var(--text-2);
+      border-color: var(--border-hi);
     }
 
     .tool-box {
@@ -815,6 +872,8 @@ Contact: hello@taintd.dev
     @media (max-width: 860px) {
       .hero-grid,
       .two-col,
+      .three-col,
+      .tier-grid,
       .teams-grid {
         grid-template-columns: 1fr;
       }
@@ -896,6 +955,7 @@ Contact: hello@taintd.dev
                 <button class="ctab active" role="tab" aria-selected="true" data-scene="taint">WebFetch exfil</button>
                 <button class="ctab" role="tab" aria-selected="false" data-scene="reverse">Reverse trifecta</button>
                 <button class="ctab" role="tab" aria-selected="false" data-scene="skills">Skill profile</button>
+                <button class="ctab" role="tab" aria-selected="false" data-scene="fleet">Fleet enroll</button>
               </div>
               <span class="console-badge"><i></i>local hook · &lt;5ms</span>
             </div>
@@ -971,18 +1031,18 @@ Contact: hello@taintd.dev
     <section id="tools" class="block">
       <div class="container">
         <div class="section-head">
-          <h2>Two binaries, one boundary</h2>
-          <span class="sub">runtime session + signed repo config</span>
+          <h2>Local core, optional fleet plane</h2>
+          <span class="sub">two OSS Rust binaries + self-hosted Ed25519 control plane</span>
         </div>
 
-        <div class="two-col">
+        <div class="three-col">
           <div class="tool-box">
             <div class="tool-top">
               <span class="tool-name"><span class="tool-dot"></span>agent-taint</span>
-              <span class="tool-role">PreToolUse / PostToolUse</span>
+              <span class="tool-role">OSS · Runtime Guard</span>
             </div>
             <p>
-              Tracks session taint and secret access deterministically. Blocks credential reads, vault CLIs, persistence edits, and untrusted egress once untrusted content enters the session. Scopes allowlists per repository and optionally wraps shell commands in Linux <code class="in">bwrap</code> or macOS Seatbelt.
+              Tracks session taint and secret access deterministically. Blocks credential reads, vault CLIs, persistence edits, and untrusted egress once untrusted content enters context. Supports wildcard <code class="in">repo_profiles</code> and <code class="in">allowed_hosts</code>, plus Linux <code class="in">bwrap</code> / macOS Seatbelt sandboxing.
             </p>
             <a class="tool-link" href="https://github.com/darkobas2/agent-taint">github.com/darkobas2/agent-taint →</a>
           </div>
@@ -990,12 +1050,23 @@ Contact: hello@taintd.dev
           <div class="tool-box gate">
             <div class="tool-top">
               <span class="tool-name"><span class="tool-dot"></span>agent-gate</span>
-              <span class="tool-role">BLAKE3 + GPG / SSH</span>
+              <span class="tool-role">OSS · BLAKE3 + GPG/SSH</span>
             </div>
             <p>
-              Hashes <code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">.mcp.json</code>, hooks, and <code class="in">SKILL.md</code> files, signs approvals with GPG or SSH (YubiKey / FIDO2), verifies agent-free via <code class="in">gpgv</code>, profiles skill capabilities statically, and pins the <code class="in">agent-taint</code> binary against tampering.
+              Hashes <code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">.mcp.json</code>, hooks, and <code class="in">SKILL.md</code> files, signs approvals with GPG or SSH (YubiKey / FIDO2), verifies agent-free via <code class="in">gpgv</code>, profiles skill capabilities statically, and pins guard binaries against tampering.
             </p>
             <a class="tool-link" href="https://github.com/darkobas2/agent-gate">github.com/darkobas2/agent-gate →</a>
+          </div>
+
+          <div class="tool-box cloud">
+            <div class="tool-top">
+              <span class="tool-name"><span class="tool-dot"></span>taintd cloud</span>
+              <span class="tool-role">Fleet · Self-Hosted</span>
+            </div>
+            <p>
+              Manages developer workstations and headless standalone bots from one SSO-gated console. Zero-token Ed25519 device enrollment via macOS Keychain or Linux <code class="in">systemd-creds</code>, Learn → Confirm policy synthesis, Shadow MCP inventory, remote single-use grants, and E2EE SOC2 audit export.
+            </p>
+            <a class="tool-link" href="#teams">See fleet capabilities →</a>
           </div>
         </div>
       </div>
@@ -1028,7 +1099,7 @@ Contact: hello@taintd.dev
             </tr>
             <tr>
               <th>Network &amp; publish</th>
-              <td><code class="in">curl</code>, <code class="in">wget</code>, <code class="in">ssh</code>, <code class="in">scp</code>, <code class="in">rsync</code>, <code class="in">nc</code>, <code class="in">gh</code> writes, <code class="in">cargo</code>/<code class="in">npm</code>/<code class="in">poetry</code> publish, inline Python/Node/Ruby HTTP egress (per-repo host allowlists supported)</td>
+              <td><code class="in">curl</code>, <code class="in">wget</code>, <code class="in">ssh</code>, <code class="in">scp</code>, <code class="in">rsync</code>, <code class="in">nc</code>, <code class="in">gh</code> writes, <code class="in">cargo</code>/<code class="in">npm</code>/<code class="in">poetry</code> publish, inline Python/Node/Ruby HTTP egress — with <code class="in">*.internal.example</code> subdomain wildcards and <code class="in">*</code>/<code class="in">**</code> repo profile globs</td>
             </tr>
             <tr>
               <th>Persistence &amp; evasion</th>
@@ -1060,30 +1131,45 @@ Contact: hello@taintd.dev
     </section>
 
     <section id="teams" class="block">
-      <div class="container teams-grid">
-        <div class="teams-copy">
-          <div class="section-head" style="margin-bottom: 14px;">
-            <h2>For teams &amp; pilots</h2>
-          </div>
-          <p>
-            Both CLIs are dual-licensed MIT / Apache-2.0 and free forever for individual developers.
-          </p>
-          <p>
-            For engineering and security teams deploying across fleets, a self-hosted control plane and fixed-scope hardening pilot are available.
-          </p>
-          <div class="cta-row">
-            <a class="btn btn-primary" href="mailto:hello@taintd.dev?subject=taintd.dev%20pilot&amp;body=Team%20size%3A%0AHarnesses%20used%3A%0AGoals%3A">Request a pilot</a>
-            <a class="btn" href="mailto:hello@taintd.dev">hello@taintd.dev</a>
-          </div>
+      <div class="container">
+        <div class="section-head">
+          <h2>Open Source vs. Fleet Control Plane</h2>
+          <span class="sub">MIT / Apache-2.0 local core · self-hosted commercial control plane</span>
         </div>
 
-        <ul class="fleet-list">
-          <li><span class="idx">01</span><span>Zero-token endpoint enrollment (<code class="in">agent-taint enroll</code>) with per-machine Ed25519 keys in macOS Keychain or Linux <code class="in">systemd-creds</code> and instant revocation</span></li>
-          <li><span class="idx">02</span><span>Separate views &amp; starter templates for <strong>Developers</strong> (additive fleet floor) and <strong>Standalone Agents</strong> (strict cloud-only lockdown)</span></li>
-          <li><span class="idx">03</span><span><strong>Learn → Confirm → Enforce</strong>: auto-synthesize additive policy drafts from observed hosts &amp; Shadow MCPs and publish Ed25519-signed profiles</span></li>
-          <li><span class="idx">04</span><span>Remote single-use approvals (<code class="in">allow_once</code> / <code class="in">clear_taint</code>) scoped to machine, tool &amp; target host with Ed25519 verification, TTL, and nonce replay protection</span></li>
-          <li><span class="idx">05</span><span>Zero-trust client-side E2EE audit ingestion (<code class="in">age</code> / GPG), deduplicated audit sync, and formula-safe SOC2 CSV export</span></li>
-        </ul>
+        <div class="tier-grid">
+          <div class="tier-card">
+            <div class="tier-head">
+              <h3>Open Source CLIs</h3>
+              <span class="tier-tag oss">Free forever · MIT / Apache-2.0</span>
+            </div>
+            <ul class="fleet-list">
+              <li><span class="idx">✓</span><span>Full runtime taint &amp; reverse-trifecta guard across 5 coding harnesses (<code class="in">&lt;5ms</code> local Rust hook)</span></li>
+              <li><span class="idx">✓</span><span>Credential, vault CLI, <code class="in">/proc/*/environ</code>, and persistence self-protection</span></li>
+              <li><span class="idx">✓</span><span>Per-repo capability profiles with <code class="in">*</code> / <code class="in">**</code> path globs and <code class="in">*.domain</code> host wildcards</span></li>
+              <li><span class="idx">✓</span><span>OS sandbox wrappers (Linux <code class="in">bwrap</code> / macOS Seatbelt) with secret env scrubbing</span></li>
+              <li><span class="idx">✓</span><span><code class="in">agent-gate</code> GPG/SSH signed repo configs, static skill profiling, and binary pinning</span></li>
+            </ul>
+          </div>
+
+          <div class="tier-card pro">
+            <div class="tier-head">
+              <h3>taintd Cloud (Self-Hosted Fleet)</h3>
+              <span class="tier-tag">Teams &amp; Pilots</span>
+            </div>
+            <ul class="fleet-list">
+              <li><span class="idx">01</span><span><strong>Zero-token device enrollment</strong>: one-time join tokens mint per-machine Ed25519 keys in macOS Keychain or Linux <code class="in">systemd-creds</code> (<code class="in">LoadCredentialEncrypted</code>) with nonce replay protection &amp; instant revocation</span></li>
+              <li><span class="idx">02</span><span><strong>Developers vs. Standalone Agents</strong>: separate views &amp; templates — workstations layer local allowlists under a fleet floor; headless bots (<code class="in">--kind agent</code>) lock strictly to signed cloud policy</span></li>
+              <li><span class="idx">03</span><span><strong>Learn → Confirm → Enforce</strong>: auto-synthesize additive policy drafts from observed hosts &amp; Shadow MCPs and publish Ed25519-signed profiles with anti-rollback versioning</span></li>
+              <li><span class="idx">04</span><span><strong>Remote Control Queue</strong>: Ed25519-signed single-use <code class="in">allow_once</code> / <code class="in">clear_taint</code> grants scoped to machine, tool &amp; host, with Slack / Mattermost / Discord webhook alerts</span></li>
+              <li><span class="idx">05</span><span><strong>Zero-trust E2EE audit &amp; compliance</strong>: client-side <code class="in">age</code> / GPG audit blobs, deduplicated telemetry sync, Google/OIDC SSO proxy auth, and formula-safe SOC2 CSV export</span></li>
+            </ul>
+            <div class="cta-row" style="margin-top: 16px;">
+              <a class="btn btn-primary" href="mailto:hello@taintd.dev?subject=taintd.dev%20pilot&amp;body=Team%20size%3A%0AHarnesses%20used%3A%0AGoals%3A">Request a pilot</a>
+              <a class="btn" href="mailto:hello@taintd.dev">hello@taintd.dev</a>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
   </main>
@@ -1180,6 +1266,22 @@ Contact: hello@taintd.dev
             '                         <span class="t-dim">(clis: gh, git)</span>\n' +
             '  <span class="t-deny">HIGH</span>   deploy-cluster  caps: infra-write, secrets, shell\n' +
             '                         <span class="t-dim">(clis: bws, kubectl)</span>'
+        },
+        fleet: {
+          inOk: 'Ed25519 sync',
+          inBad: 'local override',
+          outOk: 'VERIFIED',
+          outBad: 'REFUSED',
+          log:
+            '<span class="t-dim"># 1. One-time join token -> key stored in OS Keychain / systemd-creds</span>\n' +
+            '$ agent-taint enroll --server https://taint.corp.example --kind agent --machine mm-bot\n' +
+            '<span class="t-pass">OK</span>     Enrolled \'mm-bot\' · backend: <span class="t-ok">systemd-creds</span> (0 plaintext tokens)\n\n' +
+            '<span class="t-dim"># 2. Signed policy sync (nonce-protected Ed25519 device auth)</span>\n' +
+            '$ agent-taint sync --push-discover --push-audit --apply-grants\n' +
+            '<span class="t-pass">SYNC</span>   Verified Ed25519 policy [agent-enforce] v4 -> fleet-policy.json\n\n' +
+            '<span class="t-dim"># 3. Standalone agents cannot weaken policy locally</span>\n' +
+            '$ agent-taint allow-host add evil.example\n' +
+            '<span class="t-deny">DENY</span>   Refused: cloud-managed standalone agent (manage in control plane)'
         }
       };
 

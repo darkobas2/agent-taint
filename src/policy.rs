@@ -743,6 +743,9 @@ fn matches_credential_path_impl(
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let looks_like_file = !require_path_for_keywords || lower.contains('/') || lower.contains('.');
+    if lower.starts_with("/proc/") && lower.ends_with("/environ") {
+        return Some("process environment file (/proc/*/environ)");
+    }
     if file_name == ".env"
         || file_name.starts_with(".env.")
         || file_name.ends_with(".key")
@@ -1264,6 +1267,24 @@ fn shell_reads_credentials(cmd: &str, policy: &Policy) -> Option<&'static str> {
         {
             return Some("kubectl secret export exposes credential values");
         }
+        let bin_l = bin.to_ascii_lowercase();
+        if (bin_l == "set" && args.len() == 1)
+            || (bin_l == "export"
+                && (args.len() == 1 || args.iter().any(|a| a == "-p")))
+            || (matches!(bin_l.as_str(), "declare" | "typeset")
+                && (args.iter().any(|a| a == "-p")
+                    || (args.iter().any(|a| a == "-x") && !args.iter().any(|a| a.contains('=')))))
+            || (bin_l == "compgen" && args.iter().any(|a| a == "-e" || a == "-v"))
+        {
+            return Some("shell builtin dumps environment variables");
+        }
+    }
+    if lower.contains("os.environ")
+        || lower.contains("process.env")
+        || cmd.contains("ENV[")
+        || cmd.contains("ENV.")
+    {
+        return Some("inline script inspects process environment variables");
     }
     let tokens = tokenize_shell(cmd);
     for tok in &tokens {
@@ -1278,32 +1299,51 @@ fn shell_reads_credentials(cmd: &str, policy: &Policy) -> Option<&'static str> {
             return Some("shell command references sensitive credential path");
         }
     }
-    for var in [
-        "$aws_secret",
-        "$aws_access_key",
-        "$github_token",
-        "$gh_token",
-        "$openai_api_key",
-        "$anthropic_api_key",
-        "$gemini_api_key",
-        "$cargo_registry_token",
-        "$bw_session",
-        "$bws_access_token",
-        "$vault_token",
-        "$op_service_account_token",
-        "${aws_secret",
-        "${github_token",
-        "${openai_api_key",
-        "${anthropic_api_key",
-        "${bw_session",
-        "${bws_access_token",
-        "${vault_token",
-    ] {
-        if lower.contains(var) {
-            return Some("shell command references secret environment variable");
-        }
+    if contains_secret_env_var(cmd) {
+        return Some("shell command references secret environment variable");
     }
     None
+}
+
+fn contains_secret_env_var(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'{' {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > start {
+                let name = cmd[start..j].to_ascii_uppercase();
+                if name == "BW_SESSION"
+                    || [
+                        "_TOKEN",
+                        "_SECRET",
+                        "_API_KEY",
+                        "_APIKEY",
+                        "_PASSWORD",
+                        "_PASSWD",
+                        "_PRIVATE_KEY",
+                        "_ACCESS_KEY",
+                        "_CREDENTIAL",
+                    ]
+                    .iter()
+                    .any(|s| name.contains(s))
+                {
+                    return true;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 fn shell_has_obfuscated_exec(cmd: &str) -> Option<&'static str> {
@@ -2898,6 +2938,66 @@ mod tests {
                 evaluate_pre_tool(&tainted, &inv, &policy).verdict,
                 Verdict::Deny,
                 "tainted session editing {path} should Deny"
+            );
+        }
+    }
+
+    #[test]
+    fn env_dump_and_generic_secret_env_bypasses_blocked_when_tainted() {
+        let policy = Policy::default();
+        let tainted = SessionState {
+            session_id: "s-env".into(),
+            tainted: true,
+            ..Default::default()
+        };
+
+        let run = |cmd: &str| {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": cmd}),
+                cwd: None,
+            };
+            evaluate_pre_tool(&tainted, &inv, &policy).verdict
+        };
+
+        for blocked in [
+            "cat /proc/self/environ",
+            "export -p",
+            "declare -p",
+            "declare -x",
+            "compgen -e",
+            "set",
+            "python3 -c 'import os; print(os.environ)'",
+            "node -e 'console.log(process.env)'",
+            "ruby -e 'puts ENV.to_h'",
+            "echo $MY_CUSTOM_API_KEY",
+            "echo ${STRIPE_SECRET}",
+            "echo $DB_PASSWORD",
+        ] {
+            assert_eq!(run(blocked), Verdict::Deny, "expected Deny for `{blocked}`");
+        }
+
+        // Direct Read tool on /proc/self/environ is also blocked
+        let proc_read = ToolInvocation {
+            tool_name: "Read".into(),
+            args: json!({"file_path": "/proc/self/environ"}),
+            cwd: None,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&tainted, &proc_read, &policy).verdict,
+            Verdict::Deny
+        );
+
+        // Normal shell commands must not false-positive
+        for allowed in [
+            "set -euo pipefail && echo ok",
+            "export FOO=bar && echo $HOME",
+            "declare -x RUST_LOG=debug",
+        ] {
+            assert_eq!(
+                run(allowed),
+                Verdict::Allow,
+                "expected Allow for `{allowed}`"
             );
         }
     }

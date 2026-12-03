@@ -768,6 +768,24 @@ pub fn encrypt_for_recipient(plaintext: &[u8], recipient: &str) -> Result<Vec<u8
 /// Privacy directive: never ship free-text tool arguments (`detail`, commands, queries,
 /// file paths, or prompts) to a remote control plane. Only structured metadata
 /// (`action`, `tool`, `rule`, and `target_host`/`mcp_server`) leaves the endpoint.
+fn clean_sync_rule(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("agent-taint: BLOCKED ") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("agent-taint: ") {
+        s = rest;
+    }
+    if let Some(idx) = s.find(" (session `") {
+        s = &s[..idx];
+    }
+    let s = s.trim();
+    if let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        inner.trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 fn build_audit_sync_event(machine: &str, user: &str, v: &Value) -> Value {
     let action = v
         .get("action")
@@ -781,6 +799,12 @@ fn build_audit_sync_event(machine: &str, user: &str, v: &Value) -> Value {
         .or_else(|| v.get("host"))
         .and_then(|x| x.as_str())
         .unwrap_or("-");
+    let rule = v
+        .get("reason")
+        .and_then(|x| x.as_str())
+        .map(clean_sync_rule)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
     json!({
         "machine": machine,
         "user": user,
@@ -788,7 +812,7 @@ fn build_audit_sync_event(machine: &str, user: &str, v: &Value) -> Value {
         "session_id": v.get("session_id").and_then(|x| x.as_str()).unwrap_or("-"),
         "action": action,
         "tool": v.get("tool").and_then(|x| x.as_str()).unwrap_or("-"),
-        "rule": v.get("reason").and_then(|x| x.as_str()).unwrap_or("-"),
+        "rule": rule,
         "target": target,
     })
 }

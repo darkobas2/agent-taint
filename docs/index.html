@@ -364,10 +364,26 @@ Contact: hello@taintd.dev
       font-family: var(--mono);
       font-size: 0.74rem;
       color: var(--text-3);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 16px;
     }
 
     .hero-footnote code {
       color: var(--text-2);
+    }
+
+    .hero-cloud-link {
+      color: var(--green-hi);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .hero-cloud-link:hover {
+      text-decoration: underline;
+      text-underline-offset: 3px;
     }
 
     /* Interactive Terminal + Live Flow Visualizer (Hero Right) */
@@ -920,6 +936,474 @@ Contact: hello@taintd.dev
       padding-top: 2px;
     }
 
+    /* Fleet Cloud Spotlight + Interactive Console Preview */
+    .cloud-section {
+      position: relative;
+      overflow: hidden;
+    }
+
+    .cloud-section::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background:
+        radial-gradient(680px 320px at 18% 0%, rgba(16, 185, 129, 0.11), transparent 72%),
+        radial-gradient(620px 320px at 84% 10%, rgba(59, 130, 246, 0.11), transparent 72%);
+    }
+
+    .cloud-section > .container {
+      position: relative;
+      z-index: 1;
+    }
+
+    .cloud-intro {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 20px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+
+    .cloud-intro h2 {
+      font-size: clamp(1.45rem, 2.4vw, 1.85rem);
+      font-weight: 700;
+      letter-spacing: -0.028em;
+      line-height: 1.16;
+      margin-top: 10px;
+      margin-bottom: 8px;
+    }
+
+    .cloud-intro p {
+      color: var(--text-2);
+      font-size: 0.95rem;
+      max-width: 62ch;
+    }
+
+    .cloud-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: #60a5fa;
+      background: rgba(59, 130, 246, 0.12);
+      border: 1px solid rgba(59, 130, 246, 0.32);
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+
+    .cloud-eyebrow i {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #3b82f6;
+      display: inline-block;
+    }
+
+    .fc-frame {
+      position: relative;
+      background: #070a0f;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 22px 54px -22px rgba(0, 0, 0, 0.85), 0 0 42px -22px rgba(59, 130, 246, 0.28);
+      color: #e5e9f0;
+      margin-bottom: 22px;
+    }
+
+    .fc-chrome {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      background: #0b1018;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      flex-wrap: wrap;
+    }
+
+    .fc-chrome-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .fc-dots {
+      display: inline-flex;
+      gap: 5px;
+    }
+
+    .fc-dots span {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.14);
+    }
+
+    .fc-url {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: #9aa4b2;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 2px 9px;
+      border-radius: 5px;
+    }
+
+    .fc-sso {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: #34d399;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.3);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    .fc-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 14px;
+      background: #090d14;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+      flex-wrap: wrap;
+    }
+
+    .fc-tab {
+      background: transparent;
+      border: 1px solid transparent;
+      color: #8b95a5;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      padding: 5px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s ease;
+    }
+
+    .fc-tab:hover { color: #eef2f6; background: rgba(255, 255, 255, 0.04); }
+
+    .fc-tab.active {
+      color: #eef2f6;
+      background: rgba(59, 130, 246, 0.15);
+      border-color: rgba(59, 130, 246, 0.42);
+    }
+
+    .fc-count {
+      font-size: 0.66rem;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.09);
+      color: #cbd5e1;
+    }
+
+    .fc-count.alert {
+      background: rgba(239, 68, 68, 0.24);
+      color: #fca5a5;
+    }
+
+    .fc-body {
+      padding: 16px 18px 18px;
+      min-height: 292px;
+    }
+
+    .fc-pane { display: none; }
+    .fc-pane.active { display: block; animation: fadeSlide 0.2s ease-out; }
+
+    .fc-kpis {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .fc-kpi {
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+
+    .fc-kpi-val {
+      font-family: var(--mono);
+      font-size: 1.08rem;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+
+    .fc-kpi-val.g { color: #34d399; }
+    .fc-kpi-val.b { color: #60a5fa; }
+    .fc-kpi-val.a { color: #fbbf24; }
+
+    .fc-kpi-lbl {
+      font-family: var(--mono);
+      font-size: 0.67rem;
+      color: #8b95a5;
+      margin-top: 2px;
+    }
+
+    .fc-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+
+    .fc-filters {
+      display: flex;
+      gap: 5px;
+    }
+
+    .fc-filter {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: #9aa4b2;
+      padding: 3px 9px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+
+    .fc-filter.active {
+      background: rgba(16, 185, 129, 0.15);
+      border-color: rgba(16, 185, 129, 0.42);
+      color: #6ee7b7;
+    }
+
+    .fc-note {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: #687385;
+    }
+
+    .fc-table-wrap { overflow-x: auto; }
+
+    .fc-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+    }
+
+    .fc-table th {
+      text-align: left;
+      color: #687385;
+      font-weight: 600;
+      font-size: 0.67rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 7px 10px 7px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .fc-table td {
+      padding: 9px 10px 9px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      color: #cbd5e1;
+      white-space: nowrap;
+    }
+
+    .fc-table tr:last-child td { border-bottom: none; }
+
+    .fc-badge {
+      display: inline-block;
+      font-size: 0.66rem;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 4px;
+      letter-spacing: 0.03em;
+    }
+
+    .fc-badge.dev {
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+      border: 1px solid rgba(59, 130, 246, 0.34);
+    }
+
+    .fc-badge.agent {
+      background: rgba(168, 85, 247, 0.18);
+      color: #d8b4fe;
+      border: 1px solid rgba(168, 85, 247, 0.38);
+    }
+
+    .fc-badge.key {
+      background: rgba(16, 185, 129, 0.15);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.34);
+    }
+
+    .fc-badge.lock {
+      background: rgba(239, 68, 68, 0.16);
+      color: #fca5a5;
+      border: 1px solid rgba(239, 68, 68, 0.36);
+    }
+
+    .fc-badge.warn {
+      background: rgba(245, 158, 11, 0.16);
+      color: #fcd34d;
+      border: 1px solid rgba(245, 158, 11, 0.36);
+    }
+
+    .fc-split {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 16px;
+      align-items: start;
+    }
+
+    .fc-card {
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 8px;
+      padding: 14px 15px;
+    }
+
+    .fc-card h4 {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: #f8fafc;
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .fc-check {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      cursor: pointer;
+    }
+
+    .fc-check:last-of-type { border-bottom: none; }
+
+    .fc-check label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      color: #dde2eb;
+    }
+
+    .fc-check input[type="checkbox"] {
+      accent-color: #10b981;
+      width: 14px;
+      height: 14px;
+    }
+
+    .fc-action-btn {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 7px 13px;
+      border-radius: 6px;
+      border: 1px solid rgba(16, 185, 129, 0.48);
+      background: rgba(16, 185, 129, 0.16);
+      color: #6ee7b7;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .fc-action-btn:hover {
+      background: rgba(16, 185, 129, 0.28);
+      color: #ecfdf5;
+    }
+
+    .fc-action-btn.danger {
+      border-color: rgba(239, 68, 68, 0.44);
+      background: rgba(239, 68, 68, 0.12);
+      color: #fca5a5;
+    }
+
+    .fc-action-btn.danger:hover {
+      background: rgba(239, 68, 68, 0.24);
+    }
+
+    .fc-action-btn.blue {
+      border-color: rgba(59, 130, 246, 0.48);
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+    }
+
+    .fc-action-btn.blue:hover {
+      background: rgba(59, 130, 246, 0.28);
+      color: #eff6ff;
+    }
+
+    .fc-status {
+      margin-top: 10px;
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: #9aa4b2;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+    }
+
+    .fc-status.ok {
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.09);
+    }
+
+    .fc-status.denied {
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.35);
+      background: rgba(239, 68, 68, 0.09);
+    }
+
+    .fc-code {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      line-height: 1.6;
+      background: #05070b;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 6px;
+      padding: 10px 12px;
+      color: #e2e8f0;
+      overflow-x: auto;
+      white-space: pre;
+      margin-top: 10px;
+    }
+
+    .fc-meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: #9aa4b2;
+      margin: 10px 0 12px;
+    }
+
+    .fc-meta-row strong { color: #f1f5f9; font-weight: 600; }
+
+    .fc-reset {
+      background: none;
+      border: none;
+      color: #60a5fa;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      cursor: pointer;
+      text-decoration: underline;
+      margin-left: 8px;
+    }
+
     /* Footer */
     footer {
       border-top: 1px solid var(--border);
@@ -951,8 +1435,12 @@ Contact: hello@taintd.dev
       .three-col,
       .bento,
       .tier-grid,
-      .teams-grid {
+      .teams-grid,
+      .fc-split {
         grid-template-columns: 1fr;
+      }
+      .fc-kpis {
+        grid-template-columns: repeat(2, 1fr);
       }
       .facts {
         grid-template-columns: 1fr 1fr;
@@ -1022,7 +1510,8 @@ Contact: hello@taintd.dev
 <span class="ps">$</span><span id="step2">agent-taint install claude</span></div>
           </div>
           <p class="hero-footnote">
-            Start non-blocking: <code>agent-taint mode audit</code> → <code>agent-taint review -i</code>
+            <span>Start non-blocking: <code>agent-taint mode audit</code> → <code>agent-taint review -i</code></span>
+            <a class="hero-cloud-link" href="#teams">Teams &amp; Bots: Fleet Cloud ↓</a>
           </p>
         </div>
 
@@ -1243,11 +1732,215 @@ Contact: hello@taintd.dev
       </div>
     </section>
 
-    <section id="teams" class="block">
+    <section id="teams" class="block cloud-section">
       <div class="container">
-        <div class="section-head">
-          <h2>Open Source vs. Fleet Control Plane</h2>
-          <span class="sub">MIT / Apache-2.0 local core · self-hosted commercial control plane</span>
+        <div class="cloud-intro">
+          <div>
+            <span class="cloud-eyebrow"><i></i>TAINTD CLOUD · SELF-HOSTED FLEET CONTROL PLANE</span>
+            <h2>One signed control plane for developers and autonomous bots.</h2>
+            <p>
+              Roll out least-privilege policies across engineering laptops and headless CI/ChatOps agents without shipping a single static API token. Click through the live console preview below.
+            </p>
+          </div>
+          <div class="cta-row" style="margin-top: 0;">
+            <a class="btn btn-primary" href="mailto:hello@taintd.dev?subject=taintd.dev%20pilot&amp;body=Team%20size%3A%0AHarnesses%20used%3A%0AGoals%3A">Request a pilot</a>
+            <a class="btn" href="/docs.html#fleet">Fleet docs →</a>
+          </div>
+        </div>
+
+        <div class="fc-frame" aria-label="Interactive taintd Cloud console preview">
+          <div class="fc-chrome">
+            <div class="fc-chrome-left">
+              <span class="fc-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+              <span class="fc-url">https://taint.corp.example/taintd</span>
+            </div>
+            <span class="fc-sso">SSO · Google / OIDC · Ed25519 Signed</span>
+          </div>
+
+          <div class="fc-tabs" role="tablist" aria-label="Fleet console views">
+            <button class="fc-tab active" role="tab" aria-selected="true" data-fc="fleet">Fleet &amp; Entities <span class="fc-count">16</span></button>
+            <button class="fc-tab" role="tab" aria-selected="false" data-fc="learn">Learn → Enforce <span class="fc-count">4 drafts</span></button>
+            <button class="fc-tab" role="tab" aria-selected="false" data-fc="queue">Approval Queue <span class="fc-count alert" id="fc-q-badge">1</span></button>
+            <button class="fc-tab" role="tab" aria-selected="false" data-fc="enroll">+ Zero-Token Enroll</button>
+          </div>
+
+          <div class="fc-body">
+            <!-- Pane 1: Fleet & Entities -->
+            <div class="fc-pane active" id="fc-pane-fleet">
+              <div class="fc-kpis">
+                <div class="fc-kpi">
+                  <div class="fc-kpi-val b">12</div>
+                  <div class="fc-kpi-lbl">Developers</div>
+                </div>
+                <div class="fc-kpi">
+                  <div class="fc-kpi-val">4</div>
+                  <div class="fc-kpi-lbl">Standalone Agents</div>
+                </div>
+                <div class="fc-kpi">
+                  <div class="fc-kpi-val a">2</div>
+                  <div class="fc-kpi-lbl">Shadow MCPs</div>
+                </div>
+                <div class="fc-kpi">
+                  <div class="fc-kpi-val" id="fc-kpi-grants">1</div>
+                  <div class="fc-kpi-lbl">Pending Grant</div>
+                </div>
+                <div class="fc-kpi">
+                  <div class="fc-kpi-val g">0</div>
+                  <div class="fc-kpi-lbl">Plaintext Tokens</div>
+                </div>
+              </div>
+
+              <div class="fc-toolbar">
+                <div class="fc-filters" role="group" aria-label="Filter entities">
+                  <button class="fc-filter active" data-kind="all">All (4 shown)</button>
+                  <button class="fc-filter" data-kind="developer">Developers</button>
+                  <button class="fc-filter" data-kind="agent">Standalone Agents</button>
+                </div>
+                <span class="fc-note">Agents ignore local policy.json · Developers layer local allowlists under fleet floor</span>
+              </div>
+
+              <div class="fc-table-wrap">
+                <table class="fc-table">
+                  <thead>
+                    <tr>
+                      <th>Endpoint</th>
+                      <th>Kind</th>
+                      <th>Device Auth</th>
+                      <th>Policy Mode</th>
+                      <th>Profile</th>
+                      <th>Last Sync</th>
+                    </tr>
+                  </thead>
+                  <tbody id="fc-entity-rows">
+                    <tr data-kind="developer">
+                      <td><strong>alice-mbp</strong></td>
+                      <td><span class="fc-badge dev">DEVELOPER</span></td>
+                      <td><span class="fc-badge key">ED25519 · Keychain</span></td>
+                      <td>Layered (Fleet Floor)</td>
+                      <td>dev-enforce v7</td>
+                      <td style="color:#34d399;">14s ago</td>
+                    </tr>
+                    <tr data-kind="developer">
+                      <td><strong>bob-linux</strong></td>
+                      <td><span class="fc-badge dev">DEVELOPER</span></td>
+                      <td><span class="fc-badge key">ED25519 · systemd-creds</span></td>
+                      <td>Layered (Fleet Floor)</td>
+                      <td>dev-enforce v7</td>
+                      <td style="color:#34d399;">1m ago</td>
+                    </tr>
+                    <tr data-kind="agent">
+                      <td><strong>ops-bot-01</strong></td>
+                      <td><span class="fc-badge agent">AGENT</span></td>
+                      <td><span class="fc-badge key">ED25519 · systemd-creds</span></td>
+                      <td><span class="fc-badge lock">CLOUD-LOCKED</span></td>
+                      <td>agent-enforce v4</td>
+                      <td style="color:#34d399;">9s ago</td>
+                    </tr>
+                    <tr data-kind="agent">
+                      <td><strong>ci-triage</strong></td>
+                      <td><span class="fc-badge agent">AGENT</span></td>
+                      <td><span class="fc-badge key">ED25519 · systemd-creds</span></td>
+                      <td><span class="fc-badge lock">CLOUD-LOCKED</span></td>
+                      <td>agent-enforce v4</td>
+                      <td style="color:#34d399;">22s ago</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Pane 2: Learn -> Enforce -->
+            <div class="fc-pane" id="fc-pane-learn">
+              <div class="fc-split">
+                <div class="fc-card">
+                  <h4>
+                    <span>Observed in Audit Mode (last 7d)</span>
+                    <span class="fc-badge warn">4 candidates</span>
+                  </h4>
+                  <div class="fc-check">
+                    <label><input type="checkbox" class="fc-draft-cb" value="api.internal.example" checked> <code>api.internal.example</code></label>
+                    <span class="fc-note">9 endpoints · host</span>
+                  </div>
+                  <div class="fc-check">
+                    <label><input type="checkbox" class="fc-draft-cb" value="*.staging.internal" checked> <code>*.staging.internal</code></label>
+                    <span class="fc-note">4 endpoints · wildcard</span>
+                  </div>
+                  <div class="fc-check">
+                    <label><input type="checkbox" class="fc-draft-cb" value="mcp__slack" checked> <code>mcp__slack</code></label>
+                    <span class="fc-badge warn">SHADOW MCP</span>
+                  </div>
+                  <div class="fc-check">
+                    <label><input type="checkbox" class="fc-draft-cb" value="mcp__linear"> <code>mcp__linear</code></label>
+                    <span class="fc-badge warn">SHADOW MCP</span>
+                  </div>
+                </div>
+
+                <div class="fc-card">
+                  <h4><span>Confirm &amp; Publish Signed Profile</span></h4>
+                  <p style="font-size:0.8rem;color:#9aa4b2;margin-bottom:12px;">
+                    Additive synthesis merges selected hosts &amp; MCP servers into <code>dev-enforce</code>, bumps monotonic version, and signs with the control plane Ed25519 key.
+                  </p>
+                  <button class="fc-action-btn" id="fc-publish-btn" type="button">Sign &amp; Publish Profile v8 (Ed25519)</button>
+                  <div class="fc-status" id="fc-publish-status">
+                    Ready: 3 items selected · anti-rollback version check enforced on endpoints.
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Pane 3: Remote Approval Queue -->
+            <div class="fc-pane" id="fc-pane-queue">
+              <div class="fc-card">
+                <h4>
+                  <span>Pending Break-Glass Request · #req-491a</span>
+                  <span class="fc-badge lock" id="fc-grant-pill">AWAITING APPROVAL</span>
+                </h4>
+                <div class="fc-meta-row">
+                  <span>Endpoint: <strong>ops-bot-01</strong> <span class="fc-badge agent">AGENT</span></span>
+                  <span>Action: <strong>allow_once</strong></span>
+                  <span>Tool: <strong>Bash</strong></span>
+                  <span>Target: <strong>api.staging.internal</strong></span>
+                </div>
+                <p style="font-size:0.8rem;color:#9aa4b2;margin-bottom:12px;">
+                  Zero-trust metadata only — no prompt text, source code, or file contents leave the endpoint. Approval issues a single-use Ed25519 grant bound to machine, tool, and target host.
+                </p>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;" id="fc-grant-actions">
+                  <button class="fc-action-btn" id="fc-approve-btn" type="button">Approve (5m Ed25519 Grant)</button>
+                  <button class="fc-action-btn danger" id="fc-deny-btn" type="button">Deny Request</button>
+                </div>
+                <div class="fc-status" id="fc-grant-status">
+                  Webhook alert delivered to Slack / Mattermost · waiting for operator decision.
+                </div>
+              </div>
+            </div>
+
+            <!-- Pane 4: Zero-Token Enroll -->
+            <div class="fc-pane" id="fc-pane-enroll">
+              <div class="fc-split">
+                <div class="fc-card">
+                  <h4><span>1. Mint Single-Use Join Token</span></h4>
+                  <p style="font-size:0.8rem;color:#9aa4b2;margin-bottom:10px;">
+                    Choose endpoint class. The join token expires in 15m and is burned on first use; the agent generates an Ed25519 keypair stored directly in OS secret storage.
+                  </p>
+                  <div class="fc-filters" style="margin-bottom:12px;">
+                    <button class="fc-filter active" id="fc-kind-dev" data-enroll-kind="developer">Developer Workstation</button>
+                    <button class="fc-filter" id="fc-kind-agent" data-enroll-kind="agent">Standalone Agent (Locked)</button>
+                  </div>
+                  <button class="fc-action-btn blue" id="fc-mint-btn" type="button">Generate Join Token</button>
+                </div>
+
+                <div class="fc-card">
+                  <h4><span>2. Run Once on Endpoint</span><span class="fc-badge key">0 PLAINTEXT TOKENS</span></h4>
+                  <div class="fc-code" id="fc-enroll-cmd">$ agent-taint enroll \
+  --server https://taint.corp.example \
+  --kind developer \
+  --join-token atj_9f3c7a2e8b1d40f6
+# Key sealed in macOS Keychain / Linux systemd-creds
+# Revocable in 1 click from Fleet Console</div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="tier-grid">
@@ -1271,11 +1964,11 @@ Contact: hello@taintd.dev
               <span class="tier-tag">Teams &amp; Pilots</span>
             </div>
             <ul class="fleet-list">
-              <li><span class="idx">01</span><span><strong>Zero-token device enrollment</strong>: one-time join tokens mint per-machine Ed25519 keys in macOS Keychain or Linux <code class="in">systemd-creds</code> (<code class="in">LoadCredentialEncrypted</code>) with nonce replay protection &amp; instant revocation</span></li>
-              <li><span class="idx">02</span><span><strong>Developers vs. Standalone Agents</strong>: separate views &amp; templates — workstations layer local allowlists under a fleet floor; headless bots (<code class="in">--kind agent</code>) lock strictly to signed cloud policy</span></li>
-              <li><span class="idx">03</span><span><strong>Learn → Confirm → Enforce</strong>: auto-synthesize additive policy drafts from observed hosts &amp; Shadow MCPs and publish Ed25519-signed profiles with anti-rollback versioning</span></li>
-              <li><span class="idx">04</span><span><strong>Remote Control Queue</strong>: Ed25519-signed single-use <code class="in">allow_once</code> / <code class="in">clear_taint</code> grants scoped to machine, tool &amp; host, with Slack / Mattermost / Discord webhook alerts</span></li>
-              <li><span class="idx">05</span><span><strong>Zero-trust E2EE audit &amp; compliance</strong>: client-side <code class="in">age</code> / GPG audit blobs, deduplicated telemetry sync, Google/OIDC SSO proxy auth, and formula-safe SOC2 CSV export</span></li>
+              <li><span class="idx">01</span><span><strong>Zero-token device auth</strong>: one-time join tokens mint Ed25519 keys in Keychain / <code class="in">systemd-creds</code> with nonce replay defense &amp; instant revocation</span></li>
+              <li><span class="idx">02</span><span><strong>Developers vs. Standalone Agents</strong>: layered fleet floor for engineers; strict cloud-only lockdown (<code class="in">--kind agent</code>) for bots</span></li>
+              <li><span class="idx">03</span><span><strong>Learn → Confirm → Enforce</strong>: Shadow MCP discovery + additive policy synthesis with Ed25519 anti-rollback signatures</span></li>
+              <li><span class="idx">04</span><span><strong>Remote break-glass grants</strong>: single-use scoped <code class="in">allow_once</code> / <code class="in">clear_taint</code> approvals with Slack / Mattermost / Discord alerts</span></li>
+              <li><span class="idx">05</span><span><strong>Zero-trust E2EE compliance</strong>: client-side <code class="in">age</code> / GPG audit logs, Google/OIDC SSO, and formula-safe SOC2 CSV export</span></li>
             </ul>
             <div class="cta-row" style="margin-top: 16px;">
               <a class="btn btn-primary" href="mailto:hello@taintd.dev?subject=taintd.dev%20pilot&amp;body=Team%20size%3A%0AHarnesses%20used%3A%0AGoals%3A">Request a pilot</a>
@@ -1431,6 +2124,137 @@ Contact: hello@taintd.dev
           renderScene(btn.getAttribute('data-scene'));
         });
       });
+
+      // Interactive Fleet Cloud console preview
+      var fcTabs = document.querySelectorAll('.fc-tab');
+      var fcPanes = document.querySelectorAll('.fc-pane');
+      fcTabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          var target = tab.getAttribute('data-fc');
+          fcTabs.forEach(function (t) {
+            t.classList.remove('active');
+            t.setAttribute('aria-selected', 'false');
+          });
+          fcPanes.forEach(function (p) { p.classList.remove('active'); });
+          tab.classList.add('active');
+          tab.setAttribute('aria-selected', 'true');
+          var pane = document.getElementById('fc-pane-' + target);
+          if (pane) pane.classList.add('active');
+        });
+      });
+
+      // Fleet entity kind filter
+      var fcFilters = document.querySelectorAll('.fc-filter[data-kind]');
+      var fcRows = document.querySelectorAll('#fc-entity-rows tr');
+      fcFilters.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var kind = btn.getAttribute('data-kind');
+          fcFilters.forEach(function (b) { b.classList.remove('active'); });
+          btn.classList.add('active');
+          fcRows.forEach(function (row) {
+            row.style.display = (kind === 'all' || row.getAttribute('data-kind') === kind) ? '' : 'none';
+          });
+        });
+      });
+
+      // Learn -> Enforce publish demo
+      var publishBtn = document.getElementById('fc-publish-btn');
+      var publishStatus = document.getElementById('fc-publish-status');
+      var draftCbs = document.querySelectorAll('.fc-draft-cb');
+      var profileVer = 8;
+      function updateDraftHint() {
+        var count = 0;
+        draftCbs.forEach(function (cb) { if (cb.checked) count++; });
+        publishStatus.className = 'fc-status';
+        publishStatus.textContent = 'Ready: ' + count + ' item' + (count === 1 ? '' : 's') + ' selected · anti-rollback version check enforced on endpoints.';
+      }
+      draftCbs.forEach(function (cb) { cb.addEventListener('change', updateDraftHint); });
+      if (publishBtn) {
+        publishBtn.addEventListener('click', function () {
+          var chosen = [];
+          draftCbs.forEach(function (cb) { if (cb.checked) chosen.push(cb.value); });
+          publishStatus.className = 'fc-status ok';
+          publishStatus.textContent = 'PUBLISHED dev-enforce v' + profileVer + ' (Ed25519 signed · ' + chosen.length + ' additions: ' + (chosen.join(', ') || 'none') + ') — endpoints verify on next sync.';
+          profileVer++;
+          publishBtn.textContent = 'Sign & Publish Profile v' + profileVer + ' (Ed25519)';
+        });
+      }
+
+      // Remote Approval Queue demo
+      var approveBtn = document.getElementById('fc-approve-btn');
+      var denyBtn = document.getElementById('fc-deny-btn');
+      var grantStatus = document.getElementById('fc-grant-status');
+      var grantPill = document.getElementById('fc-grant-pill');
+      var qBadge = document.getElementById('fc-q-badge');
+      var kpiGrants = document.getElementById('fc-kpi-grants');
+
+      function setGrantDecision(approved) {
+        if (approved) {
+          grantPill.className = 'fc-badge key';
+          grantPill.textContent = 'APPROVED · 5M GRANT';
+          grantStatus.className = 'fc-status ok';
+          grantStatus.innerHTML = 'Issued Ed25519 single-use grant <strong>#g-491a</strong> (ops-bot-01 · Bash → api.staging.internal · TTL 5m). <button class="fc-reset" type="button" id="fc-reset-grant">Reset demo</button>';
+        } else {
+          grantPill.className = 'fc-badge lock';
+          grantPill.textContent = 'DENIED';
+          grantStatus.className = 'fc-status denied';
+          grantStatus.innerHTML = 'Request #req-491a denied and logged to E2EE audit stream. <button class="fc-reset" type="button" id="fc-reset-grant">Reset demo</button>';
+        }
+        qBadge.textContent = '0';
+        qBadge.classList.remove('alert');
+        kpiGrants.textContent = '0';
+        var resetBtn = document.getElementById('fc-reset-grant');
+        if (resetBtn) {
+          resetBtn.addEventListener('click', function () {
+            grantPill.className = 'fc-badge lock';
+            grantPill.textContent = 'AWAITING APPROVAL';
+            grantStatus.className = 'fc-status';
+            grantStatus.textContent = 'Webhook alert delivered to Slack / Mattermost · waiting for operator decision.';
+            qBadge.textContent = '1';
+            qBadge.classList.add('alert');
+            kpiGrants.textContent = '1';
+          });
+        }
+      }
+      if (approveBtn) approveBtn.addEventListener('click', function () { setGrantDecision(true); });
+      if (denyBtn) denyBtn.addEventListener('click', function () { setGrantDecision(false); });
+
+      // Zero-Token Enroll demo
+      var enrollKindBtns = document.querySelectorAll('[data-enroll-kind]');
+      var enrollCmd = document.getElementById('fc-enroll-cmd');
+      var mintBtn = document.getElementById('fc-mint-btn');
+      var enrollKind = 'developer';
+      var enrollToken = 'atj_9f3c7a2e8b1d40f6';
+      function renderEnroll() {
+        var machineFlag = enrollKind === 'agent' ? ' \\\n  --machine ops-bot-02' : '';
+        var lockNote = enrollKind === 'agent'
+          ? '# Cloud-locked: local policy.json ignored; CLI edits refused'
+          : '# Key sealed in macOS Keychain / Linux systemd-creds';
+        enrollCmd.textContent =
+          '$ agent-taint enroll \\\n' +
+          '  --server https://taint.corp.example \\\n' +
+          '  --kind ' + enrollKind + machineFlag + ' \\\n' +
+          '  --join-token ' + enrollToken + '\n' +
+          lockNote + '\n' +
+          '# Revocable in 1 click from Fleet Console';
+      }
+      enrollKindBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          enrollKindBtns.forEach(function (b) { b.classList.remove('active'); });
+          btn.classList.add('active');
+          enrollKind = btn.getAttribute('data-enroll-kind');
+          renderEnroll();
+        });
+      });
+      if (mintBtn) {
+        mintBtn.addEventListener('click', function () {
+          var hex = '0123456789abcdef';
+          var tok = 'atj_';
+          for (var i = 0; i < 16; i++) tok += hex[Math.floor(Math.random() * 16)];
+          enrollToken = tok;
+          renderEnroll();
+        });
+      }
     })();
   </script>
 </body>

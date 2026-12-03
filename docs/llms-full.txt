@@ -43,13 +43,14 @@ Top-level fields:
 - `repo_profiles` (map<path-or-glob, RepoProfile>): exact/prefix outranks glob; ties break by longest pattern.
   RepoProfile fields: `untrusted`, `strict_shell`, `deny_network`, `allowed_hosts`, `allowed_gh_api_prefixes`, `trusted_mcp_prefixes`, `deny_commands`, `ask_commands`, `allow_commands`.
 - `deny_commands`, `ask_commands`, `allow_commands`, `extra_taint_tools`, `extra_credential_paths`, `extra_untrusted_paths`.
+- Fleet-only scoping & lockdown: `managed_paths` (path/glob patterns like `~/work/**`), `managed_remotes` (git remote globs like `github.com/acme/*`), and `lock_local_policy` (bool; ignores local `policy.json` inside managed zones). Unmanaged personal folders use local `policy.json` only and never upload audit events; cross-zone tool calls targeting a managed path auto-escalate the session.
 
 ## 5. Fleet Control Plane (`taintd cloud`)
 
 - Zero-token enrollment: single-use join token (`atj_...`) exchanges for a per-machine Ed25519 key stored in macOS Keychain (`security -i` stdin), Linux `systemd-creds` (`LoadCredentialEncrypted=`), Linux `secret-tool`, or container `--allow-file-key`.
 - `device:v2` Ed25519 request signing over method + path + query + body SHA-256 + timestamp + nonce.
 - `policy:v2` & `grant:v2` Ed25519 server signatures with monotonic anti-rollback versioning.
-- `--kind developer`: layered local allowlists under a non-weakenable fleet floor.
+- `--kind developer`: layered local allowlists under a non-weakenable fleet floor, or workspace-scoped lockdown via `managed_paths` + `managed_remotes` + `lock_local_policy` (personal folders stay 100% private with zero cloud telemetry).
 - `--kind agent`: strict cloud-only lockdown; local `policy.json` is ignored and local mutating CLIs are refused.
 - Learn -> Confirm -> Enforce: auto-synthesizes additive policy drafts from observed hosts and Shadow MCPs.
 - Remote Control Queue: metadata-only break-glass requests (`allow_once` / `clear_taint`) with Slack/Mattermost/Discord webhooks.

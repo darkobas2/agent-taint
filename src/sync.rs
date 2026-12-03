@@ -1157,12 +1157,27 @@ pub fn run_sync(
         }
     }
 
-    // 3. Optionally push audit.jsonl events (E2EE encrypted blob when --encrypt-audit is set)
+    // 3. Optionally push audit.jsonl events (E2EE encrypted blob when --encrypt-audit is set).
+    // Events tagged `fleet_managed: false` come from unmanaged personal folders and never leave the machine.
     if let Some(recipient) = encrypt_audit_recipient {
         let audit_path = audit_log_path(state_dir);
         if audit_path.exists() {
-            let content = fs::read(&audit_path).unwrap_or_default();
-            let event_count = content.iter().filter(|&&b| b == b'\n').count();
+            let raw_text = fs::read_to_string(&audit_path).unwrap_or_default();
+            let filtered_lines: Vec<&str> = raw_text
+                .lines()
+                .filter(|line| {
+                    serde_json::from_str::<Value>(line)
+                        .ok()
+                        .and_then(|v| v.get("fleet_managed").and_then(|b| b.as_bool()))
+                        != Some(false)
+                })
+                .collect();
+            let content = if filtered_lines.is_empty() {
+                Vec::new()
+            } else {
+                format!("{}\n", filtered_lines.join("\n")).into_bytes()
+            };
+            let event_count = filtered_lines.len();
             if !content.is_empty() {
                 if dry_run {
                     println!(
@@ -1200,6 +1215,9 @@ pub fn run_sync(
         let mut events = Vec::new();
         for line in &new_lines {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
+                if v.get("fleet_managed").and_then(|b| b.as_bool()) == Some(false) {
+                    continue;
+                }
                 events.push(build_audit_sync_event(machine, &user, &v));
             }
         }

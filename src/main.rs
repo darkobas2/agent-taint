@@ -424,16 +424,7 @@ fn real_main() -> Result<ExitCode> {
             phase,
             strict,
             audit,
-        } => {
-            let mut pol = load_policy(&policy_path)?;
-            if strict {
-                pol.strict_shell = true;
-            }
-            if audit {
-                pol.audit_only = true;
-            }
-            Ok(run_hook(harness, phase, &state_dir, &pol))
-        }
+        } => Ok(run_hook(harness, phase, &state_dir, &policy_path, strict, audit)),
         Cmd::Status { session_id } => {
             if let Some(id) = session_id {
                 let s = load_session(&state_dir, &id);

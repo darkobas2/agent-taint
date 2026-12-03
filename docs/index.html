@@ -1975,6 +1975,33 @@ Contact: hello@taintd.dev
           </div>
         </div>
 
+        <div class="tier-grid" style="margin-bottom: 18px; grid-template-columns: repeat(3, minmax(0, 1fr));">
+          <div class="tier-card" style="padding: 18px;">
+            <div class="tier-head" style="margin-bottom: 8px;">
+              <h3 style="font-size: 0.96rem;">Guard the agent, not the human</h3>
+            </div>
+            <p style="font-size: 0.84rem; color: var(--text-dim); margin: 0; line-height: 1.55;">
+              Zero MITM proxy, zero prompt logging, zero source code uploaded. Only autonomous AI tool calls are mediated locally in <code class="in">&lt;5ms</code> — with <code class="in">audit_omit_detail</code> and client-side E2EE audit logs.
+            </p>
+          </div>
+          <div class="tier-card" style="padding: 18px;">
+            <div class="tier-head" style="margin-bottom: 8px;">
+              <h3 style="font-size: 0.96rem;">Lock company repos, free personal ones</h3>
+            </div>
+            <p style="font-size: 0.84rem; color: var(--text-dim); margin: 0; line-height: 1.55;">
+              Scope fleet policies via <code class="in">managed_paths</code> (<code class="in">~/work/**</code>) and <code class="in">managed_remotes</code> (<code class="in">github.com/org/*</code>). Unmanaged personal folders stay 100% local with <strong>zero cloud telemetry</strong>.
+            </p>
+          </div>
+          <div class="tier-card" style="padding: 18px;">
+            <div class="tier-head" style="margin-bottom: 8px;">
+              <h3 style="font-size: 0.96rem;">Total lockdown without friction</h3>
+            </div>
+            <p style="font-size: 0.84rem; color: var(--text-dim); margin: 0; line-height: 1.55;">
+              Set <code class="in">lock_local_policy: true</code> for regulated teams or bots. Cross-zone reads into managed folders auto-escalate, and 5-minute Ed25519 remote grants unblock legit calls in seconds.
+            </p>
+          </div>
+        </div>
+
         <div class="tier-grid">
           <div class="tier-card">
             <div class="tier-head">
@@ -1997,7 +2024,7 @@ Contact: hello@taintd.dev
             </div>
             <ul class="fleet-list">
               <li><span class="idx">01</span><span><strong>Zero-token device auth</strong>: one-time join tokens mint Ed25519 keys in Keychain / <code class="in">systemd-creds</code> with nonce replay defense &amp; instant revocation</span></li>
-              <li><span class="idx">02</span><span><strong>Developers vs. Standalone Agents</strong>: layered fleet floor for engineers; strict cloud-only lockdown (<code class="in">--kind agent</code>) for bots</span></li>
+              <li><span class="idx">02</span><span><strong>Workspace-scoped control</strong>: layered floor or <code class="in">lock_local_policy</code> on <code class="in">managed_paths</code> / <code class="in">managed_remotes</code> — personal folders stay free &amp; private; <code class="in">--kind agent</code> locks headless bots</span></li>
               <li><span class="idx">03</span><span><strong>Learn → Confirm → Enforce</strong>: Shadow MCP discovery + additive policy synthesis with Ed25519 anti-rollback signatures</span></li>
               <li><span class="idx">04</span><span><strong>Remote break-glass grants</strong>: single-use scoped <code class="in">allow_once</code> / <code class="in">clear_taint</code> approvals with Slack / Mattermost / Discord alerts</span></li>
               <li><span class="idx">05</span><span><strong>Zero-trust E2EE compliance</strong>: client-side <code class="in">age</code> / GPG audit logs, Google/OIDC SSO, and formula-safe SOC2 CSV export</span></li>

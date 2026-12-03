@@ -29,6 +29,10 @@ pub struct AuditEntry {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<String>,
+    /// Present when `fleet-policy.json` is workspace-scoped (`managed_paths` / `managed_remotes`).
+    /// Events with `Some(false)` come from unmanaged personal folders and are never synced to cloud.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_managed: Option<bool>,
 }
 
 pub fn audit_log_path(state_dir: &Path) -> PathBuf {
@@ -157,6 +161,7 @@ pub fn record_taint(
     cwd: Option<String>,
     detail: Option<String>,
     skill: Option<String>,
+    fleet_managed: Option<bool>,
 ) {
     append_audit(
         state_dir,
@@ -173,6 +178,7 @@ pub fn record_taint(
             cwd,
             detail,
             skill,
+            fleet_managed,
         },
     );
 }
@@ -189,6 +195,7 @@ pub fn record_block(
     cwd: Option<String>,
     detail: Option<String>,
     skill: Option<String>,
+    fleet_managed: Option<bool>,
 ) {
     append_audit(
         state_dir,
@@ -205,6 +212,7 @@ pub fn record_block(
             cwd,
             detail,
             skill,
+            fleet_managed,
         },
     );
 }
@@ -895,6 +903,7 @@ mod tests {
                 cwd: Some("/tmp/repo-a".into()),
                 detail: Some("gh pr view 123".into()),
                 skill: Some("pr-review".into()),
+                fleet_managed: None,
             },
             AuditEntry {
                 timestamp_unix: 2,
@@ -909,6 +918,7 @@ mod tests {
                 cwd: Some("/tmp/repo-a".into()),
                 detail: Some("cargo publish".into()),
                 skill: Some("pr-review".into()),
+                fleet_managed: None,
             },
             AuditEntry {
                 timestamp_unix: 3,
@@ -923,6 +933,7 @@ mod tests {
                 cwd: None,
                 detail: None,
                 skill: None,
+                fleet_managed: None,
             },
             AuditEntry {
                 timestamp_unix: 4,
@@ -937,6 +948,7 @@ mod tests {
                 cwd: Some("/tmp/repo-b".into()),
                 detail: Some("wget http://198.51.100.10/status".into()),
                 skill: Some("pr-review".into()),
+                fleet_managed: None,
             },
         ];
 
@@ -988,6 +1000,7 @@ mod tests {
                 cwd: Some("/tmp/proj".into()),
                 detail: None,
                 skill: None,
+                fleet_managed: None,
             });
         }
         let mut pol = Policy::default();

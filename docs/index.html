@@ -1190,6 +1190,7 @@ Contact: hello@taintd.dev
 
     .fc-filters {
       display: flex;
+      flex-wrap: wrap;
       gap: 5px;
     }
 
@@ -1313,7 +1314,8 @@ Contact: hello@taintd.dev
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      flex-wrap: wrap;
+      gap: 6px 10px;
       padding: 7px 0;
       border-bottom: 1px solid rgba(255, 255, 255, 0.06);
       font-family: var(--mono);
@@ -1461,6 +1463,24 @@ Contact: hello@taintd.dev
 
     .footer-links a:hover { color: var(--text); }
 
+    .hero-grid > *,
+    .two-col > *,
+    .three-col > *,
+    .bento > *,
+    .tier-grid > *,
+    .teams-grid > *,
+    .fc-split > * {
+      min-width: 0;
+    }
+
+    .console-wrap,
+    .console,
+    .install-box,
+    .fc-frame,
+    .fc-card {
+      max-width: 100%;
+    }
+
     @media (max-width: 860px) {
       .hero-grid,
       .two-col,
@@ -1469,10 +1489,10 @@ Contact: hello@taintd.dev
       .tier-grid,
       .teams-grid,
       .fc-split {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
       }
       .fc-kpis {
-        grid-template-columns: repeat(2, 1fr);
+        grid-template-columns: repeat(2, minmax(0, 1fr));
       }
       .facts {
         grid-template-columns: 1fr 1fr;
@@ -1483,7 +1503,20 @@ Contact: hello@taintd.dev
     }
 
     @media (max-width: 600px) {
+      .container { padding: 0 16px; }
       .nav-links { display: none; }
+      .install-cmd { font-size: 0.74rem; padding: 11px 12px; }
+      .console-body { font-size: 0.71rem; padding: 12px; min-height: 200px; }
+      .flow-strip { padding: 8px 10px 6px; }
+      .flow-svg { height: auto; max-height: 54px; }
+      .fc-chrome { padding: 8px 12px; }
+      .fc-chrome-left { min-width: 0; max-width: 100%; }
+      .fc-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+      .fc-tabs { padding: 8px 10px; }
+      .fc-tab { font-size: 0.71rem; padding: 4px 8px; }
+      .fc-body { padding: 12px; }
+      .fc-card { padding: 12px; }
+      .fc-code { font-size: 0.7rem; padding: 9px 10px; }
       table.spec th { display: block; width: auto; padding-bottom: 2px; }
       table.spec td { display: block; padding-top: 0; }
     }
@@ -1975,7 +2008,7 @@ Contact: hello@taintd.dev
           </div>
         </div>
 
-        <div class="tier-grid" style="margin-bottom: 18px; grid-template-columns: repeat(3, minmax(0, 1fr));">
+        <div class="three-col" style="margin-bottom: 18px;">
           <div class="tier-card" style="padding: 18px;">
             <div class="tier-head" style="margin-bottom: 8px;">
               <h3 style="font-size: 0.96rem;">Guard the agent, not the human</h3>

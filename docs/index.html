@@ -1504,7 +1504,9 @@ Contact: hello@taintd.dev
 
     @media (max-width: 600px) {
       .container { padding: 0 16px; }
-      .nav-links { display: none; }
+      .nav { height: auto; padding: 10px 0; flex-wrap: wrap; gap: 8px 14px; }
+      .nav-links { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 0.8rem; width: 100%; }
+      .nav-pill { padding: 2px 8px; font-size: 0.72rem; }
       .install-cmd { font-size: 0.74rem; padding: 11px 12px; }
       .console-body { font-size: 0.71rem; padding: 12px; min-height: 200px; }
       .flow-strip { padding: 8px 10px 6px; }
@@ -1605,17 +1607,17 @@ Contact: hello@taintd.dev
                   </filter>
                 </defs>
                 <!-- Clean path (top) -->
-                <path class="flow-line" d="M 96 15 L 204 15 M 256 15 L 364 15" stroke="#10b981" stroke-width="1.6" stroke-opacity="0.75"/>
+                <path class="flow-line" d="M 122 15 L 204 15 M 256 15 L 364 15" stroke="#10b981" stroke-width="1.6" stroke-opacity="0.75"/>
                 <!-- Tainted/blocked path (bottom) -->
-                <path class="flow-line" d="M 96 39 L 204 39" stroke="#ef4444" stroke-width="1.6" stroke-opacity="0.8"/>
+                <path class="flow-line" d="M 122 39 L 204 39" stroke="#ef4444" stroke-width="1.6" stroke-opacity="0.8"/>
                 <path d="M 256 39 L 364 39" stroke="#ef4444" stroke-width="1.2" stroke-opacity="0.22" stroke-dasharray="3 4"/>
 
                 <!-- Left nodes -->
-                <rect x="4" y="4" width="92" height="22" rx="5" fill="#0d131a" stroke="#10b981" stroke-opacity="0.45"/>
+                <rect x="4" y="4" width="118" height="22" rx="5" fill="#0d131a" stroke="#10b981" stroke-opacity="0.45"/>
                 <circle cx="15" cy="15" r="3" fill="#10b981" filter="url(#glow-g)"/>
                 <text id="fl-in-ok" x="24" y="18.5" fill="#d1fae5" font-family="ui-monospace, monospace" font-size="9.5">cargo test</text>
 
-                <rect x="4" y="28" width="92" height="22" rx="5" fill="#140c10" stroke="#ef4444" stroke-opacity="0.5"/>
+                <rect x="4" y="28" width="118" height="22" rx="5" fill="#140c10" stroke="#ef4444" stroke-opacity="0.5"/>
                 <circle cx="15" cy="39" r="3" fill="#ef4444" filter="url(#glow-r)"/>
                 <text id="fl-in-bad" x="24" y="42.5" fill="#fee2e2" font-family="ui-monospace, monospace" font-size="9.5">curl @.env</text>
 

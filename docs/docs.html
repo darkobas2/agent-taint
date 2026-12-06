@@ -312,6 +312,7 @@
         <div class="toc-title">Getting Started</div>
         <a href="#quickstart">1. Install &amp; Harness Matrix</a>
         <a href="#lifecycle">2. How Taint Tracking Works</a>
+        <a href="#modes">2a. Enforcement Modes</a>
         <a href="#layers">3. Threat Model &amp; 3 Layers</a>
         <a href="#trust-boundaries">4. Repo Approval vs. PR Reads</a>
       </div>
@@ -408,7 +409,7 @@ agent-taint discover
 # 3. Review what would have been tainted/blocked &amp; interactively approve
 agent-taint review -i
 
-# 4. Flip to blocking enforcement
+# 4. Flip to enforcement (or `confirm` for inline Ask / `guard` for stateless blocking)
 agent-taint mode enforce</pre>
       </section>
 
@@ -431,7 +432,7 @@ agent-taint mode enforce</pre>
             <ul>
               <li><strong>Clean session (<code class="in">tainted == false</code>, <code class="in">secrets_accessed == false</code>)</strong>: normal dev work runs untouched. <em>Self-protection still applies</em> (an agent cannot silently disable hooks, edit <code class="in">policy.json</code>, or clear taint without confirmation).</li>
               <li><strong>Tainted session (<code class="in">tainted == true</code>)</strong>: blocks credential reads, vault CLIs, persistence edits, untrusted egress, and obfuscated shell execution. Spawning subagents (<code class="in">Agent</code>, <code class="in">Task</code>, <code class="in">invoke_subagent</code>, <code class="in">swarm</code>, <code class="in">run_workflow</code>) and <code class="in">git push</code> / <code class="in">gh pr|issue</code> require explicit confirmation (<code class="in">Ask</code>) to prevent subagent taint laundering.</li>
-              <li><strong>Reverse trifecta (<code class="in">secrets_accessed == true</code>)</strong>: even if the session was clean when it read <code class="in">.env</code> or a key, any later untrusted web fetch, untrusted MCP call, or outbound egress to a non-allowlisted host is blocked — stopping secret-first exfiltration chains.</li>
+              <li><strong>Reverse trifecta (<code class="in">secrets_accessed == true</code>)</strong>: even if the session was clean when it read <code class="in">.env</code> or a key, later non-allowlisted shell egress is blocked (or prompted in <code class="in">confirm</code> mode) and <code class="in">WebFetch</code> / browser tools require inline confirmation (<code class="in">Ask</code>) — stopping secret-first exfiltration chains without breaking read-only <code class="in">WebSearch</code> lookups.</li>
               <li><strong>Corrupt / unreadable state file</strong>: always loads as <strong>tainted</strong> (fail closed).</li>
             </ul>
           </li>
@@ -443,6 +444,58 @@ agent-taint status &lt;session-id&gt;           # show full taint event history 
 agent-taint taint &lt;session-id&gt; --reason "pasted external log"
 agent-taint clear &lt;session-id&gt;            # clear after manual review
 agent-taint clear --all                   # reset all local session states</pre>
+
+        <h3 id="modes">Enforcement modes (<code class="in">agent-taint mode</code>)</h3>
+        <p>
+          Choose how strictly <code class="in">agent-taint</code> enforces rules in <code class="in">~/.config/agent-taint/policy.json</code>. Normal coding (reading/editing project files, local builds/tests, git ops, allowlisted hosts) continues working in all four modes unless <code class="in">strict_shell: true</code> is also enabled.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Mode</th>
+                <th>Session Tainting</th>
+                <th>Credentials, Egress, WebFetch &amp; Side-Effect MCPs</th>
+                <th>Persistence Writes, Obfuscated Exec &amp; <code class="in">deny_commands</code></th>
+                <th>Best For</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="badge b-r">enforce</span><br><small>(default)</small></td>
+                <td><strong>Yes</strong> (taint + reverse trifecta)</td>
+                <td><strong>Hard Deny</strong> once tainted (or <code class="in">Ask</code> for <code class="in">WebFetch</code> after secret read)</td>
+                <td><strong>Hard Deny</strong> once tainted</td>
+                <td>Maximum safety for daily coding &amp; unattended agents.</td>
+              </tr>
+              <tr>
+                <td><span class="badge b-a">confirm</span></td>
+                <td><strong>Yes</strong> (taint + reverse trifecta)</td>
+                <td><strong>Inline Ask</strong> (approve one-off calls without clearing taint)</td>
+                <td><strong>Hard Deny</strong> once tainted</td>
+                <td>Interactive sessions where you want to approve legitimate one-off <code class="in">WebFetch</code>, <code class="in">ssh</code>, or <code class="in">.env</code> reads inline.</td>
+              </tr>
+              <tr>
+                <td><span class="badge b-b">guard</span></td>
+                <td><strong>No</strong> (stateless)</td>
+                <td><strong>Hard Deny</strong> on every call (<code class="in">WebFetch</code>/<code class="in">WebSearch</code> &amp; subagents allowed)</td>
+                <td><strong>Hard Deny</strong> on every call</td>
+                <td>Continuous sessions where you don't want sticky taint state — just block disallowed actions per call.</td>
+              </tr>
+              <tr>
+                <td><span class="badge b-g">audit</span></td>
+                <td>Logged only</td>
+                <td><strong>Allow</strong> (logged to <code class="in">audit.jsonl</code>)</td>
+                <td><strong>Allow</strong> (logged to <code class="in">audit.jsonl</code>)</td>
+                <td>Day-1 onboarding: discover hosts/MCPs with <code class="in">agent-taint review -i</code> before enforcing.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+<pre>agent-taint mode enforce    # session taint tracking + hard blocking (default)
+agent-taint mode confirm    # session taint tracking + inline Ask for egress/web/MCP/credentials
+agent-taint mode guard      # stateless per-call blocking (no session tainting)
+agent-taint mode audit      # learn mode — log would-be blocks without blocking</pre>
       </section>
 
       <!-- 3. THREAT MODEL & 3 LAYERS -->
@@ -505,7 +558,8 @@ agent-taint clear --all                   # reset all local session states</pre>
           <table>
             <thead><tr><th>Field</th><th>Type &amp; Default</th><th>Behavior</th></tr></thead>
             <tbody>
-              <tr><td><code class="in">audit_only</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Log would-be blocks to <code class="in">audit.jsonl</code> without blocking tool execution.</td></tr>
+              <tr><td><code class="in">mode</code></td><td><code class="in">"enforce" | "confirm" | "guard" | "audit"</code> (<code class="in">"enforce"</code>)</td><td>Enforcement mode: <code class="in">enforce</code> (taint + hard deny), <code class="in">confirm</code> (taint + inline <code class="in">Ask</code> for soft blocks), <code class="in">guard</code> (stateless per-call blocking, no taint), or <code class="in">audit</code> (log only).</td></tr>
+              <tr><td><code class="in">audit_only</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Legacy shorthand for <code class="in">"mode": "audit"</code> (kept in sync by <code class="in">agent-taint mode</code> for backwards compatibility).</td></tr>
               <tr><td><code class="in">audit_omit_detail</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Privacy mode: strip command/argument snippets from local <code class="in">audit.jsonl</code>.</td></tr>
               <tr><td><code class="in">taint_all_mcp</code></td><td><code class="in">bool</code> (<code class="in">true</code>)</td><td>Treat every <code class="in">mcp__*</code> / <code class="in">mcp_*</code> tool as a taint source unless its prefix is in <code class="in">trusted_mcp_prefixes</code>.</td></tr>
               <tr><td><code class="in">strict_shell</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Layer 2 default-deny: when tainted, block/ask on all shell commands except <code class="in">allow_commands</code>.</td></tr>
@@ -546,6 +600,7 @@ agent-taint clear --all                   # reset all local session states</pre>
 
         <h3>Complete example <code class="in">policy.json</code></h3>
 <pre>{
+  "mode": "enforce",
   "audit_only": false,
   "taint_all_mcp": true,
   "strict_shell": false,
@@ -571,7 +626,7 @@ agent-taint clear --all                   # reset all local session states</pre>
           <li><strong>Host wildcards (<code class="in">allowed_hosts</code>)</strong>: exact match or <code class="in">*.domain.tld</code> subdomain wildcard. Requires <strong>at least two DNS labels</strong> after <code class="in">*.</code> — bare <code class="in">*</code> and <code class="in">*.com</code> are rejected to prevent accidental open egress.</li>
           <li><strong>Path globs (<code class="in">repo_profiles</code> &amp; <code class="in">untrusted_repos</code>)</strong>: supports leading <code class="in">~/</code>, single-segment <code class="in">*</code>, and multi-segment <code class="in">**</code>. <strong>Exact/prefix matches always outrank wildcard globs</strong>; ties break by longest pattern.</li>
           <li><strong>Credential paths</strong>: intentionally kept to explicit patterns and substrings (no broad wildcards) to prevent bypasses.</li>
-          <li><strong>Fleet merge floor</strong>: on enrolled developer workstations, signed <code class="in">fleet-policy.json</code> is merged with local <code class="in">policy.json</code> so local config can tighten rules or add personal allowlists, but can <strong>never weaken</strong> fleet <code class="in">strict_shell: true</code> or flip fleet enforce back to <code class="in">audit_only</code>. On standalone agents (<code class="in">--kind agent</code>), local <code class="in">policy.json</code> is ignored completely.</li>
+          <li><strong>Fleet merge floor</strong>: on enrolled developer workstations, signed <code class="in">fleet-policy.json</code> is merged with local <code class="in">policy.json</code> so local config can tighten rules or add personal allowlists, but can <strong>never weaken</strong> fleet <code class="in">strict_shell: true</code> or downgrade the fleet mode floor (<code class="in">enforce &gt; guard &gt; confirm &gt; audit</code>). On standalone agents (<code class="in">--kind agent</code>), local <code class="in">policy.json</code> is ignored completely.</li>
         </ul>
       </section>
 
@@ -721,6 +776,7 @@ WantedBy=timers.target</pre>
         <h3>Workspace-Scoped Fleet Policies &amp; Developer Privacy</h3>
         <p>When a company wants strict lockdown on work repos without restricting or monitoring personal projects on the same laptop, add <code class="in">managed_paths</code>, <code class="in">managed_remotes</code>, and optionally <code class="in">lock_local_policy: true</code> to <code class="in">fleet-policy.json</code>:</p>
 <pre>{
+  "mode": "enforce",
   "audit_only": false,
   "audit_omit_detail": true,
   "lock_local_policy": true,
@@ -772,7 +828,7 @@ agent-taint install &lt;claude|cursor|vscode|agy|opencode&gt; [--strict] [--no-s
 agent-taint setup              # re-run guided walkthrough (mode, folders, MCPs, hosts)
 agent-taint discover [--apply-local-mcp] [--apply-ssh] [--json]
 agent-taint init-policy [-o &lt;path&gt;]
-agent-taint mode &lt;audit|enforce&gt;
+agent-taint mode &lt;enforce|confirm|guard|audit&gt;
 
 # Session inspection &amp; audit review
 agent-taint status [session-id]

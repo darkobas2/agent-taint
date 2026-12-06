@@ -449,13 +449,20 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
 
     // 1. Mode & enforcement decisions
     println!("\n[1/4] Enforcement mode & decisions");
-    let default_audit = if is_first_run { true } else { pol.audit_only };
+    let default_audit = if is_first_run {
+        true
+    } else {
+        pol.effective_mode() == crate::policy::PolicyMode::Audit
+    };
     let audit_mode = prompt_yes_no(
         "  Start in audit (learn) mode first (logs without blocking until you run `agent-taint review -i`)?",
         default_audit,
     )?;
-    if pol.audit_only != audit_mode {
-        pol.audit_only = audit_mode;
+    if audit_mode && pol.effective_mode() != crate::policy::PolicyMode::Audit {
+        pol.set_mode(crate::policy::PolicyMode::Audit);
+        changed = true;
+    } else if !audit_mode && pol.effective_mode() == crate::policy::PolicyMode::Audit {
+        pol.set_mode(crate::policy::PolicyMode::Enforce);
         changed = true;
     }
 

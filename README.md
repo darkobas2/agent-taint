@@ -83,10 +83,12 @@ agent-taint discover --json   # structured JSON output for MDM / fleet inventory
 # Optionally trust discovered local MCPs and/or explicit SSH hosts
 agent-taint discover --apply-local-mcp --apply-ssh
 
-# 2. Or start in audit (learn) mode for a day without blocking anything
-agent-taint mode audit
+# 2. Switch enforcement mode (`enforce`, `confirm`, `guard`, or `audit`)
+agent-taint mode audit      # learn mode — log without blocking
 agent-taint review          # shows which MCPs/hosts/gh-api prefixes your workflow hit
-agent-taint mode enforce    # switch back to blocking
+agent-taint mode enforce    # session taint tracking + hard blocking (default)
+agent-taint mode confirm    # session taint tracking + inline Ask for egress/web/MCP/credentials
+agent-taint mode guard      # stateless per-call blocking (no session tainting)
 ```
 
 ## Managing session taint & allowlists

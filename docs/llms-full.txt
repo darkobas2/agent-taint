@@ -15,6 +15,12 @@ Three progressive defense layers:
 2. Layer 2 — Strict Allowlist (`strict_shell: true`): Flips tainted sessions to default-deny for shell execution; only safe read-only/build prefixes in `allow_commands` run without confirmation. Non-name-bound (blocks renamed binaries and custom scripts).
 3. Layer 3 — OS Kernel Sandbox (`agent-taint sandbox -- <cmd>`): Linux `bwrap --unshare-net` or macOS Seatbelt `(deny network*)`. Kernel-enforced network isolation, credential dir masking, and secret env scrubbing.
 
+Four enforcement modes (`agent-taint mode <enforce|confirm|guard|audit>`):
+- `enforce` (default): session taint tracking + reverse trifecta + hard `Deny` on disallowed actions when tainted (`WebFetch` after secret read prompts `Ask`; `WebSearch` stays allowed).
+- `confirm`: session taint tracking + inline `Ask` for credential reads, `WebFetch`/browser, side-effecting untrusted MCPs, and non-allowlisted egress; persistence writes, obfuscated exec, and `deny_commands` stay hard-denied.
+- `guard`: stateless per-call blocking without tainting the session (blocks credential reads, persistence writes, obfuscated exec, `deny_commands`, non-allowlisted egress, and side-effecting untrusted MCPs on every call; allows normal coding, `WebFetch`/`WebSearch`, and subagents).
+- `audit`: non-blocking learn mode (logs would-be blocks to `audit.jsonl`).
+
 ## 2. Supported Harnesses (Global User-Level Hooks, Fail-Closed)
 
 - Claude Code: `agent-taint install claude` -> `~/.claude/settings.json` (`PreToolUse`, `PostToolUse`, `SessionStart`) + `/taint-setup`, `/taint-review`.
@@ -31,7 +37,8 @@ Three progressive defense layers:
 ## 4. Policy Schema (`~/.config/agent-taint/policy.json`)
 
 Top-level fields:
-- `audit_only` (bool, default false): log would-be blocks to `audit.jsonl` without blocking.
+- `mode` (`"enforce" | "confirm" | "guard" | "audit"`, default `"enforce"`): enforcement mode; fleet floor hierarchy is `enforce > guard > confirm > audit`.
+- `audit_only` (bool, default false): legacy shorthand for `"mode": "audit"` (kept in sync by `agent-taint mode`).
 - `audit_omit_detail` (bool, default false): omit command snippets from local `audit.jsonl`.
 - `taint_all_mcp` (bool, default true): treat all `mcp__*`/`mcp_*` tools as taint sources unless listed in `trusted_mcp_prefixes`.
 - `strict_shell` (bool, default false): default-deny shell in tainted sessions.
@@ -60,7 +67,7 @@ Top-level fields:
 
 ```bash
 agent-taint install <claude|cursor|vscode|agy|opencode> [--strict] [--no-setup]
-agent-taint mode <audit|enforce>
+agent-taint mode <enforce|confirm|guard|audit>
 agent-taint status [session-id] | taint <session-id> | clear [session-id | --all]
 agent-taint discover [--apply-local-mcp] [--apply-ssh] [--json]
 agent-taint review [-i] [--clear] [--json] [--nudge]

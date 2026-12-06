@@ -198,6 +198,7 @@ pub fn run_discover(
                 "allowed_hosts": policy.allowed_hosts,
                 "allowed_gh_api_prefixes": policy.allowed_gh_api_prefixes,
                 "repo_profiles": policy.repo_profiles.keys().collect::<Vec<_>>(),
+                "mode": policy.effective_mode().as_str(),
                 "audit_only": policy.audit_only,
             }))?
         );

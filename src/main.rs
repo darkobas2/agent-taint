@@ -19,7 +19,8 @@ use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
 use crate::install::{Harness, install_harness, run_interactive_setup};
 use crate::policy::{
-    Policy, default_policy_path, fleet_policy_path_for, load_policy, save_policy, update_policy,
+    Policy, PolicyMode, default_policy_path, fleet_policy_path_for, load_policy, save_policy,
+    update_policy,
 };
 use crate::sandbox::run_sandbox;
 use crate::state::{
@@ -155,7 +156,7 @@ enum Cmd {
         #[arg(long)]
         nudge: bool,
     },
-    /// Switch between enforce and audit (learn) mode in policy.json
+    /// Switch enforcement mode (enforce, confirm, guard, audit) in policy.json
     Mode {
         #[arg(value_enum)]
         mode: RunMode,
@@ -392,8 +393,12 @@ enum AllowCmdAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunMode {
-    /// Block credential reads and untrusted egress when tainted
+    /// Session taint tracking + hard deny on credential reads and untrusted egress when tainted
     Enforce,
+    /// Session taint tracking + inline confirmation (`Ask`) for egress, web, MCP, and credential reads
+    Confirm,
+    /// Stateless per-call guard (no session tainting; blocks disallowed actions on every call)
+    Guard,
     /// Log would-be blocks to audit.jsonl without blocking (day-1 learning)
     Audit,
 }
@@ -977,15 +982,25 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Mode { mode } => {
-            let audit = mode == RunMode::Audit;
+            let policy_mode = match mode {
+                RunMode::Enforce => PolicyMode::Enforce,
+                RunMode::Confirm => PolicyMode::Confirm,
+                RunMode::Guard => PolicyMode::Guard,
+                RunMode::Audit => PolicyMode::Audit,
+            };
             update_policy(&policy_path, |pol| {
-                pol.audit_only = audit;
+                pol.set_mode(policy_mode);
                 Ok((true, ()))
             })?;
-            let label = if audit {
-                "audit (logging only — no blocks)"
-            } else {
-                "enforce (blocking active)"
+            let label = match policy_mode {
+                PolicyMode::Enforce => "enforce (session taint tracking + hard blocking)",
+                PolicyMode::Confirm => {
+                    "confirm (session taint tracking + inline Ask for egress/web/MCP/credentials; hard deny for persistence/obfuscation/deny_commands)"
+                }
+                PolicyMode::Guard => {
+                    "guard (stateless per-call blocking — no session tainting)"
+                }
+                PolicyMode::Audit => "audit (logging only — no blocks)",
             };
             println!("Switched agent-taint to {label} in {}", policy_path.display());
             Ok(ExitCode::SUCCESS)

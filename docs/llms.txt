@@ -7,7 +7,7 @@
 ```bash
 curl -fsSL https://taintd.dev/install.sh | bash
 agent-taint install claude    # or: cursor | vscode | agy | opencode
-agent-taint mode audit        # start non-blocking, review, then `agent-taint mode enforce`
+agent-taint mode audit        # start non-blocking, review, then switch to enforce | confirm | guard
 ```
 
 ## Components

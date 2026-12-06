@@ -1744,15 +1744,15 @@ Contact: hello@taintd.dev
 
           <div class="bento-card">
             <div class="bento-top">
-              <span class="bento-title">Egress, Wildcards &amp; Strict Mode</span>
+              <span class="bento-title">4 Enforcement Modes &amp; Wildcards</span>
               <span class="bento-tag">POLICY</span>
             </div>
-            <p>Blocks outbound tools &amp; inline HTTP scripts, or flips to allowlist-only <code class="in">strict_shell</code> with subdomain &amp; path globs.</p>
+            <p>Pick <code class="in">enforce</code>, inline <code class="in">confirm</code>, stateless <code class="in">guard</code> (no session tainting), or <code class="in">audit</code> — plus <code class="in">strict_shell</code> &amp; subdomain/path globs. <a href="/docs.html#modes">Compare modes →</a></p>
             <div class="chips">
+              <span class="chip">enforce · confirm</span>
+              <span class="chip">guard · audit</span>
               <span class="chip">*.internal.example</span>
-              <span class="chip">/home/*/work/**</span>
               <span class="chip">strict_shell</span>
-              <span class="chip">mode audit</span>
             </div>
           </div>
 

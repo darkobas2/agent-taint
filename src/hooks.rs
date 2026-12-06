@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::audit::{record_block, record_taint, summarize_invocation_detail};
 use crate::policy::{
-    Policy, ToolInvocation, Verdict, classify_secret_access, classify_taint_source,
+    Policy, PolicyMode, ToolInvocation, Verdict, classify_secret_access, classify_taint_source,
     evaluate_pre_tool, load_policy_for_context, mcp_server_name,
 };
 use crate::state::{TaintEvent, load_session, lock_session, now_unix, save_session};
@@ -320,9 +320,11 @@ pub fn run_hook(
         pol.strict_shell = true;
     }
     if audit_override && !(resolved.fleet_managed && pol.lock_local_policy) {
-        pol.audit_only = true;
+        pol.set_mode(PolicyMode::Audit);
     }
     let policy: &Policy = &pol;
+    let is_audit_only = policy.effective_mode() == PolicyMode::Audit;
+    let is_guard_mode = policy.effective_mode() == PolicyMode::Guard;
     let fleet_managed_tag = if resolved.fleet_scoped {
         Some(resolved.fleet_managed)
     } else {
@@ -344,41 +346,43 @@ pub fn run_hook(
                 dirty = true;
             }
 
-            if let Some(reason) = classify_taint_source(&inv, policy) {
-                let detail = if policy.audit_omit_detail {
-                    None
-                } else {
-                    summarize_invocation_detail(&inv.args)
-                };
-                record_taint(
-                    state_dir,
-                    &session_id,
-                    &inv.tool_name,
-                    mcp_server_name(&inv.tool_name),
-                    &reason,
-                    policy.audit_only,
-                    inv.cwd.clone(),
-                    detail,
-                    state.active_skill.clone(),
-                    Some(harness.as_str().to_string()),
-                    fleet_managed_tag,
-                );
-                state.tainted = true;
-                state.taint_events.push(TaintEvent {
-                    timestamp_unix: now_unix(),
-                    tool: inv.tool_name.clone(),
-                    reason,
-                });
-                dirty = true;
-            }
-            if let Some(reason) = classify_secret_access(&inv, policy) {
-                state.secrets_accessed = true;
-                state.secret_events.push(TaintEvent {
-                    timestamp_unix: now_unix(),
-                    tool: inv.tool_name.clone(),
-                    reason,
-                });
-                dirty = true;
+            if !is_guard_mode {
+                if let Some(reason) = classify_taint_source(&inv, policy) {
+                    let detail = if policy.audit_omit_detail {
+                        None
+                    } else {
+                        summarize_invocation_detail(&inv.args)
+                    };
+                    record_taint(
+                        state_dir,
+                        &session_id,
+                        &inv.tool_name,
+                        mcp_server_name(&inv.tool_name),
+                        &reason,
+                        is_audit_only,
+                        inv.cwd.clone(),
+                        detail,
+                        state.active_skill.clone(),
+                        Some(harness.as_str().to_string()),
+                        fleet_managed_tag,
+                    );
+                    state.tainted = true;
+                    state.taint_events.push(TaintEvent {
+                        timestamp_unix: now_unix(),
+                        tool: inv.tool_name.clone(),
+                        reason,
+                    });
+                    dirty = true;
+                }
+                if let Some(reason) = classify_secret_access(&inv, policy) {
+                    state.secrets_accessed = true;
+                    state.secret_events.push(TaintEvent {
+                        timestamp_unix: now_unix(),
+                        tool: inv.tool_name.clone(),
+                        reason,
+                    });
+                    dirty = true;
+                }
             }
             if dirty {
                 let _ = save_session(state_dir, &state);
@@ -436,14 +440,14 @@ pub fn run_hook(
                     action,
                     decision.target_host.clone(),
                     decision.reason.as_deref().unwrap_or(""),
-                    policy.audit_only,
+                    is_audit_only,
                     inv.cwd.clone(),
                     detail,
                     state.active_skill.clone(),
                     Some(harness.as_str().to_string()),
                     fleet_managed_tag,
                 );
-                if policy.audit_only {
+                if is_audit_only {
                     if harness == HookHarness::Agy {
                         println!("{}", json!({ "decision": "allow" }));
                     } else if harness == HookHarness::Cursor {

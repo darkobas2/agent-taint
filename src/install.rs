@@ -124,6 +124,7 @@ pub fn default_system_managed_path(harness: Harness) -> PathBuf {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_claude_managed_settings(strict: bool) -> Value {
     let strict_flag = if strict { " --strict" } else { "" };
     let pre_cmd = claude_pre_command(strict_flag);

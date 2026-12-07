@@ -40,21 +40,21 @@ pub fn normalize_host_entry(raw: &str) -> Option<String> {
         s = &s[idx + 1..];
     }
     // Handle bracketed IPv6 `[::1]:443`
-    if let Some(rest) = s.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            let host = rest[..end].trim();
-            return if host.is_empty() {
-                None
-            } else {
-                Some(host.to_ascii_lowercase())
-            };
-        }
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let host = rest[..end].trim();
+        return if host.is_empty() {
+            None
+        } else {
+            Some(host.to_ascii_lowercase())
+        };
     }
     // Strip :port for IPv4 or hostname (only if there is a single colon, so raw IPv6 isn't mangled)
-    if s.matches(':').count() == 1 {
-        if let Some((h, _port)) = s.split_once(':') {
-            s = h;
-        }
+    if s.matches(':').count() == 1
+        && let Some((h, _port)) = s.split_once(':')
+    {
+        s = h;
     }
     let s = s.trim().trim_end_matches('.').to_ascii_lowercase();
     if s.is_empty() { None } else { Some(s) }
@@ -67,18 +67,18 @@ pub fn parse_resolv_conf(contents: &str) -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv6Ad
     for line in contents.lines() {
         let line = line.split(['#', ';']).next().unwrap_or("").trim();
         let mut parts = line.split_whitespace();
-        if parts.next() == Some("nameserver") {
-            if let Some(addr_str) = parts.next() {
-                // Strip IPv6 zone id like fe80::1%eth0
-                let clean = addr_str.split('%').next().unwrap_or(addr_str);
-                if let Ok(ip) = clean.parse::<IpAddr>() {
-                    match ip {
-                        IpAddr::V4(ip4) => {
-                            v4.insert(ip4);
-                        }
-                        IpAddr::V6(ip6) => {
-                            v6.insert(ip6);
-                        }
+        if parts.next() == Some("nameserver")
+            && let Some(addr_str) = parts.next()
+        {
+            // Strip IPv6 zone id like fe80::1%eth0
+            let clean = addr_str.split('%').next().unwrap_or(addr_str);
+            if let Ok(ip) = clean.parse::<IpAddr>() {
+                match ip {
+                    IpAddr::V4(ip4) => {
+                        v4.insert(ip4);
+                    }
+                    IpAddr::V6(ip6) => {
+                        v6.insert(ip6);
                     }
                 }
             }
@@ -673,10 +673,10 @@ pub mod linux {
                         root.join(rel)
                     };
                     // Prefer parent of current scope (so we don't hit cgroup v2 no-internal-process issues)
-                    if let Some(parent) = cur.parent() {
-                        if parent.starts_with(root) {
-                            candidates.push(parent.to_path_buf());
-                        }
+                    if let Some(parent) = cur.parent()
+                        && parent.starts_with(root)
+                    {
+                        candidates.push(parent.to_path_buf());
                     }
                     candidates.push(cur);
                 }

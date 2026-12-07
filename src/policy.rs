@@ -1530,7 +1530,7 @@ fn is_loopback_host(host: &str) -> bool {
 
 fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
     let expanded = with_nested_commands(cmd);
-    let var_hosts = collect_var_url_hosts(&expanded);
+    let var_targets = collect_var_url_targets(&expanded);
     for seg in split_shell_segments(&expanded) {
         let args = strip_segment_prefix(&seg);
         let Some(first) = args.first() else {
@@ -1545,8 +1545,8 @@ fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
             base.as_str(),
             "curl" | "wget" | "lynx" | "w3m" | "http" | "xh"
         ) {
-            let targets = extract_segment_egress_hosts(args, &base, &var_hosts);
-            if !targets.is_empty() && targets.iter().all(|h| is_loopback_host(h)) {
+            let targets = extract_segment_egress_targets(args, &base, &var_targets);
+            if !targets.is_empty() && targets.iter().all(|t| is_loopback_host(&t.host)) {
                 continue;
             }
             return Some("shell command fetches remote content");
@@ -2512,6 +2512,44 @@ fn shell_has_ask_command(cmd: &str, policy: &Policy) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UrlTarget {
+    pub host: String,
+    pub path: Option<String>,
+}
+
+const MULTI_TENANT_HOSTS: &[&str] = &[
+    "raw.githubusercontent.com",
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "gist.githubusercontent.com",
+    "api.github.com",
+    "s3.amazonaws.com",
+    "storage.googleapis.com",
+    "cdn.jsdelivr.net",
+    "unpkg.com",
+];
+
+fn normalize_url_path(raw: &str) -> Option<String> {
+    let no_qf = raw.split(['?', '#']).next().unwrap_or("");
+    let lower = no_qf.to_ascii_lowercase();
+    if lower.contains('\\') || lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for seg in no_qf.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        segs.push(seg.to_ascii_lowercase());
+    }
+    Some(segs.join("/"))
+}
+
 pub(crate) fn is_valid_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
@@ -2531,12 +2569,45 @@ pub(crate) fn is_valid_host(host: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
-fn extract_url_host(tok: &str) -> Option<String> {
+/// Validate either a plain host (e.g. `docs.gitlab.com`) or a host+subpath prefix
+/// (e.g. `raw.githubusercontent.com/org/repo/`).
+pub(crate) fn is_valid_host_or_url_prefix(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let (host, rest) = match stripped.split_once('/') {
+        Some((h, p)) => (h, Some(p)),
+        None => (stripped, None),
+    };
+    let host_ok = if let Some(suffix) = host.strip_prefix("*.") {
+        suffix.contains('.') && is_valid_host(suffix)
+    } else {
+        is_valid_host(host)
+    };
+    if !host_ok {
+        return false;
+    }
+    if let Some(path) = rest {
+        normalize_url_path(path).is_some()
+    } else {
+        true
+    }
+}
+
+fn extract_url_target(tok: &str) -> Option<UrlTarget> {
     let rest = tok
         .strip_prefix("https://")
         .or_else(|| tok.strip_prefix("http://"))
         .or_else(|| tok.strip_prefix("ssh://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    let (authority, path_raw) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+        None => (rest, None),
+    };
     let hostport = authority.rsplit('@').next().unwrap_or(authority);
     let host = if let Some(h) = hostport.strip_prefix('[') {
         h.split(']').next().unwrap_or("")
@@ -2544,93 +2615,135 @@ fn extract_url_host(tok: &str) -> Option<String> {
         hostport.split(':').next().unwrap_or("")
     };
     if host.is_empty() {
-        None
-    } else {
-        Some(host.to_ascii_lowercase())
+        return None;
     }
+    let path = match path_raw {
+        Some(raw) if raw.starts_with('/') => normalize_url_path(raw),
+        _ => Some(String::new()),
+    };
+    Some(UrlTarget {
+        host: host.to_ascii_lowercase(),
+        path,
+    })
 }
 
-fn extract_web_tool_host(args: &Value) -> Option<String> {
+/// Suggest an allowlist entry for a blocked URL target: for shared multi-tenant hosts
+/// (like `raw.githubusercontent.com`, `github.com`, `gitlab.com`), include the org/repo
+/// subpath prefix rather than suggesting the entire shared host.
+pub(crate) fn suggest_allow_target(target: &UrlTarget) -> Option<String> {
+    if !is_valid_host(&target.host) {
+        return None;
+    }
+    if MULTI_TENANT_HOSTS.contains(&target.host.as_str())
+        && let Some(ref path) = target.path
+        && !path.is_empty()
+    {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if !segs.is_empty() {
+            let depth = if matches!(
+                target.host.as_str(),
+                "gist.githubusercontent.com" | "s3.amazonaws.com" | "storage.googleapis.com"
+            ) {
+                1
+            } else {
+                2.min(segs.len())
+            };
+            let prefix = segs[..depth].join("/");
+            return Some(format!("{}/{}/", target.host, prefix));
+        }
+    }
+    Some(target.host.clone())
+}
+
+pub(crate) fn extract_url_allow_suggestion(url: &str) -> Option<String> {
+    let target = extract_url_target(url.trim())?;
+    suggest_allow_target(&target)
+}
+
+fn extract_web_tool_target(args: &Value) -> Option<UrlTarget> {
     let obj = args.as_object()?;
     for key in ["url", "uri", "href", "target_url", "page_url", "Url"] {
         if let Some(s) = obj.get(key).and_then(Value::as_str)
-            && let Some(host) = extract_url_host(s.trim())
-            && is_valid_host(&host)
+            && let Some(target) = extract_url_target(s.trim())
+            && is_valid_host(&target.host)
         {
-            return Some(host);
+            return Some(target);
         }
     }
     None
 }
 
-fn extract_url_host_from_token(tok: &str) -> Option<String> {
+fn extract_url_target_from_token(tok: &str) -> Option<UrlTarget> {
     let cleaned = tok.trim_matches(|c| matches!(c, '"' | '\'' | ';' | ',' | '(' | ')' | '[' | ']'));
-    if let Some(h) = extract_url_host(cleaned) {
-        return Some(h);
+    if let Some(t) = extract_url_target(cleaned) {
+        return Some(t);
     }
     if let Some((var, val)) = cleaned.split_once('=')
         && !var.is_empty()
         && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         let v = val.trim_matches(|c| matches!(c, '"' | '\'' | ';'));
-        return extract_url_host(v);
+        return extract_url_target(v);
     }
     None
 }
 
-/// Collect `VAR="https://host/..."` assignments in `cmd` so subsequent `curl "$VAR/path"` calls
-/// resolve their destination host accurately.
-fn collect_var_url_hosts(cmd: &str) -> BTreeMap<String, String> {
+/// Collect `VAR="https://host/path..."` assignments in `cmd` so subsequent `curl "$VAR/file"` calls
+/// resolve both their destination host and URL subpath accurately.
+fn collect_var_url_targets(cmd: &str) -> BTreeMap<String, UrlTarget> {
     let mut map = BTreeMap::new();
     for seg in split_shell_segments(cmd) {
         for tok in seg {
             if let Some((var, val)) = tok.split_once('=')
                 && !var.is_empty()
                 && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                && let Some(host) = extract_url_host(val.trim_matches(|c| matches!(c, '"' | '\'')))
+                && let Some(target) =
+                    extract_url_target(val.trim_matches(|c| matches!(c, '"' | '\'')))
             {
-                map.insert(var.to_string(), host);
+                map.insert(var.to_string(), target);
             }
         }
     }
     map
 }
 
-/// Extract destination host(s) from a single `ssh`/`scp`/`rsync`/`sftp` or URL-based `curl`/`wget` segment.
-fn extract_segment_egress_hosts(
+/// Extract destination target(s) from a single `ssh`/`scp`/`rsync`/`sftp` or URL-based `curl`/`wget` segment.
+fn extract_segment_egress_targets(
     args: &[String],
     tool: &str,
-    var_hosts: &BTreeMap<String, String>,
-) -> Vec<String> {
-    let mut hosts = Vec::new();
+    var_targets: &BTreeMap<String, UrlTarget>,
+) -> Vec<UrlTarget> {
+    let mut targets: Vec<UrlTarget> = Vec::new();
+    let push_unique = |list: &mut Vec<UrlTarget>, t: UrlTarget| {
+        if !list.contains(&t) {
+            list.push(t);
+        }
+    };
     let raw_tokens: Vec<&str> = args
         .iter()
         .map(|s| s.trim_matches(|c| c == '"' || c == '\'' || c == ';'))
         .filter(|s| !s.is_empty())
         .collect();
 
-    // URL hosts (curl, wget, http, xh, ssh://...) and `$VAR`/`${VAR}` referencing assigned URLs
+    // URL targets (curl, wget, http, xh, ssh://...) and `$VAR`/`${VAR}` referencing assigned URLs
     for tok in &raw_tokens {
-        if let Some(h) = extract_url_host_from_token(tok) {
-            if !hosts.contains(&h) {
-                hosts.push(h);
-            }
+        if let Some(t) = extract_url_target_from_token(tok) {
+            push_unique(&mut targets, t);
         } else if let Some(rest) = tok.strip_prefix("${")
-            && let Some((var, _)) = rest.split_once('}')
-            && let Some(h) = var_hosts.get(var)
+            && let Some((var, suffix)) = rest.split_once('}')
+            && let Some(base) = var_targets.get(var)
         {
-            if !hosts.contains(h) {
-                hosts.push(h.clone());
-            }
+            let combined = combine_var_target(base, suffix);
+            push_unique(&mut targets, combined);
         } else if let Some(rest) = tok.strip_prefix('$') {
             let var: String = rest
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
-            if let Some(h) = var_hosts.get(&var)
-                && !hosts.contains(h)
-            {
-                hosts.push(h.clone());
+            let suffix = &rest[var.len()..];
+            if let Some(base) = var_targets.get(&var) {
+                let combined = combine_var_target(base, suffix);
+                push_unique(&mut targets, combined);
             }
         }
     }
@@ -2644,8 +2757,8 @@ fn extract_segment_egress_hosts(
                 idx += 1;
                 if let Some(next) = raw_tokens.get(idx) {
                     let host = next.rsplit('@').next().unwrap_or(next).to_ascii_lowercase();
-                    if !host.is_empty() && !hosts.contains(&host) {
-                        hosts.push(host);
+                    if !host.is_empty() {
+                        push_unique(&mut targets, UrlTarget { host, path: None });
                     }
                 }
                 break;
@@ -2673,8 +2786,8 @@ fn extract_segment_egress_hosts(
                 continue;
             }
             let host = t.rsplit('@').next().unwrap_or(t).to_ascii_lowercase();
-            if !host.is_empty() && !hosts.contains(&host) {
-                hosts.push(host);
+            if !host.is_empty() {
+                push_unique(&mut targets, UrlTarget { host, path: None });
             }
             break;
         }
@@ -2690,15 +2803,34 @@ fn extract_segment_egress_hosts(
                     && !host.contains('=')
                     && !host.contains('"')
                     && !host.contains('\'')
-                    && !hosts.contains(&host)
                 {
-                    hosts.push(host);
+                    push_unique(&mut targets, UrlTarget { host, path: None });
                 }
             }
         }
     }
 
-    hosts
+    targets
+}
+
+fn combine_var_target(base: &UrlTarget, suffix: &str) -> UrlTarget {
+    if suffix.is_empty() {
+        return base.clone();
+    }
+    let path = base.path.as_deref().and_then(|bp| {
+        let joined = if bp.is_empty() {
+            suffix.to_string()
+        } else if suffix.starts_with('/') {
+            format!("{bp}{suffix}")
+        } else {
+            format!("{bp}/{suffix}")
+        };
+        normalize_url_path(&joined)
+    });
+    UrlTarget {
+        host: base.host.clone(),
+        path,
+    }
 }
 
 fn is_inline_interpreter(base: &str) -> bool {
@@ -2708,19 +2840,19 @@ fn is_inline_interpreter(base: &str) -> bool {
         || matches!(base, "node" | "nodejs" | "ruby" | "perl")
 }
 
-/// Extract all URL hosts appearing anywhere in `cmd` (including quoted strings in inline scripts).
-fn extract_all_url_hosts(cmd: &str) -> Vec<String> {
-    let mut hosts = Vec::new();
+/// Extract all URL targets appearing anywhere in `cmd` (including quoted strings in inline scripts).
+fn extract_all_url_targets(cmd: &str) -> Vec<UrlTarget> {
+    let mut targets = Vec::new();
     for tok in cmd.split(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '<' | '>')
     }) {
-        if let Some(h) = extract_url_host_from_token(tok)
-            && !hosts.contains(&h)
+        if let Some(t) = extract_url_target_from_token(tok)
+            && !targets.contains(&t)
         {
-            hosts.push(h);
+            targets.push(t);
         }
     }
-    hosts
+    targets
 }
 
 fn host_pattern_matches(pattern: &str, host_lower: &str) -> bool {
@@ -2739,15 +2871,61 @@ fn host_pattern_matches(pattern: &str, host_lower: &str) -> bool {
     pat == host_lower
 }
 
-fn host_is_allowed(host: &str, policy: &Policy) -> bool {
-    if !is_valid_host(host) {
+fn target_matches_pattern(pattern: &str, target: &UrlTarget) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let h = host.to_ascii_lowercase();
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let (host_pat, path_pat) = match stripped.split_once('/') {
+        Some((h, p)) => (h, Some(p)),
+        None => (stripped, None),
+    };
+    if !host_pattern_matches(host_pat, &target.host) {
+        return false;
+    }
+    match path_pat {
+        None => true,
+        Some(raw_pat) => {
+            let Some(norm_pat) = normalize_url_path(raw_pat) else {
+                return false;
+            };
+            if norm_pat.is_empty() {
+                return true;
+            }
+            let Some(ref target_path) = target.path else {
+                return false;
+            };
+            target_path == &norm_pat
+                || target_path
+                    .strip_prefix(&norm_pat)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    }
+}
+
+fn target_is_allowed(target: &UrlTarget, policy: &Policy) -> bool {
+    if !is_valid_host(&target.host) {
+        return false;
+    }
     policy
         .allowed_hosts
         .iter()
-        .any(|allowed| host_pattern_matches(allowed, &h))
+        .any(|allowed| target_matches_pattern(allowed, target))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn host_is_allowed(host: &str, policy: &Policy) -> bool {
+    target_is_allowed(
+        &UrlTarget {
+            host: host.to_ascii_lowercase(),
+            path: None,
+        },
+        policy,
+    )
 }
 
 fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Option<String>)> {
@@ -2758,7 +2936,7 @@ fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Optio
             None,
         ));
     }
-    let var_hosts = collect_var_url_hosts(cmd);
+    let var_targets = collect_var_url_targets(cmd);
     let mut has_inline_interp = false;
     for seg in split_shell_segments(cmd) {
         let args = strip_segment_prefix(&seg);
@@ -2795,21 +2973,21 @@ fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Optio
             base.as_str(),
             "curl" | "wget" | "ssh" | "scp" | "sftp" | "rsync" | "xh" | "http"
         ) {
-            let targets = extract_segment_egress_hosts(args, &base, &var_hosts);
-            if !targets.is_empty() && targets.iter().all(|h| host_is_allowed(h, policy)) {
+            let targets = extract_segment_egress_targets(args, &base, &var_targets);
+            if !targets.is_empty() && targets.iter().all(|t| target_is_allowed(t, policy)) {
                 continue;
             }
-            let blocked_host = targets
+            let blocked_entry = targets
                 .into_iter()
-                .find(|h| !host_is_allowed(h, policy))
-                .filter(|h| is_valid_host(h));
-            let msg = match &blocked_host {
+                .find(|t| !target_is_allowed(t, policy))
+                .and_then(|t| suggest_allow_target(&t));
+            let msg = match &blocked_entry {
                 Some(h) => format!(
                     "network egress (`{base}`) to untrusted host `{h}` blocked in tainted session (if trusted, run `agent-taint allow-host add {h}`)"
                 ),
                 None => format!("network egress command `{base}` blocked in tainted session"),
             };
-            return Some((msg, blocked_host));
+            return Some((msg, blocked_entry));
         }
         if base == "openssl"
             && args.iter().skip(1).any(|a| a.eq_ignore_ascii_case("s_client"))
@@ -2820,34 +2998,38 @@ fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Optio
             ));
         }
         if base == "git" {
-            let mut hosts: Vec<String> = Vec::new();
+            let mut targets: Vec<UrlTarget> = Vec::new();
             for a in &args[1..] {
-                let host = extract_url_host(&a.to_ascii_lowercase()).or_else(|| {
+                let target = extract_url_target(a).or_else(|| {
                     // scp-like remote: user@host:path
                     let (left, right) = a.split_once(':')?;
                     let host = left.rsplit_once('@')?.1;
-                    (!right.starts_with("//") && !host.is_empty() && !host.contains('/'))
-                        .then(|| host.to_ascii_lowercase())
+                    (!right.starts_with("//") && !host.is_empty() && !host.contains('/')).then(
+                        || UrlTarget {
+                            host: host.to_ascii_lowercase(),
+                            path: normalize_url_path(right.trim_end_matches(".git")),
+                        },
+                    )
                 });
-                if let Some(h) = host
-                    && !hosts.contains(&h)
+                if let Some(t) = target
+                    && !targets.contains(&t)
                 {
-                    hosts.push(h);
+                    targets.push(t);
                 }
             }
             let names_remote_op = args[1..]
                 .iter()
                 .any(|a| matches!(a.as_str(), "clone" | "ls-remote"));
-            if hosts.is_empty() && !names_remote_op {
+            if targets.is_empty() && !names_remote_op {
                 continue; // uses the repository's configured remotes, or no network at all
             }
-            if !hosts.is_empty() && hosts.iter().all(|h| host_is_allowed(h, policy)) {
+            if !targets.is_empty() && targets.iter().all(|t| target_is_allowed(t, policy)) {
                 continue;
             }
-            let blocked = hosts
+            let blocked = targets
                 .into_iter()
-                .find(|h| !host_is_allowed(h, policy))
-                .filter(|h| is_valid_host(h));
+                .find(|t| !target_is_allowed(t, policy))
+                .and_then(|t| suggest_allow_target(&t));
             let msg = match &blocked {
                 Some(h) => format!(
                     "network egress (`git`) to untrusted host `{h}` blocked in tainted session (if trusted, run `agent-taint allow-host add {h}`)"
@@ -2892,24 +3074,24 @@ fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Optio
             || lower.contains("lwp::")
             || lower.contains("http::tiny");
         if has_raw_socket || has_http_client {
-            let url_hosts = extract_all_url_hosts(cmd);
+            let url_targets = extract_all_url_targets(cmd);
             if !has_raw_socket
-                && !url_hosts.is_empty()
-                && url_hosts.iter().all(|h| host_is_allowed(h, policy))
+                && !url_targets.is_empty()
+                && url_targets.iter().all(|t| target_is_allowed(t, policy))
             {
                 return None;
             }
-            let blocked_host = url_hosts
+            let blocked_entry = url_targets
                 .into_iter()
-                .find(|h| !host_is_allowed(h, policy))
-                .filter(|h| is_valid_host(h));
-            let msg = match &blocked_host {
+                .find(|t| !target_is_allowed(t, policy))
+                .and_then(|t| suggest_allow_target(&t));
+            let msg = match &blocked_entry {
                 Some(h) => format!(
                     "inline script with network egress to untrusted host `{h}` blocked in tainted session (if trusted, run `agent-taint allow-host add {h}`)"
                 ),
                 None => "inline script with network egress blocked in tainted session".to_string(),
             };
-            return Some((msg, blocked_host));
+            return Some((msg, blocked_entry));
         }
     }
     None
@@ -3180,9 +3362,9 @@ pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Po
     // content, egress, or spawn a subagent, guard the lethal trifecta!
     if !guard_mode && !effectively_tainted {
         if state.secrets_accessed && is_web_or_browser_tool(&name_lower) && !name_lower.contains("search") {
-            let host = extract_web_tool_host(&inv.args);
-            if let Some(ref h) = host
-                && host_is_allowed(h, policy)
+            let target = extract_web_tool_target(&inv.args);
+            if let Some(ref t) = target
+                && target_is_allowed(t, policy)
             {
                 return Decision::allow();
             }
@@ -3192,7 +3374,7 @@ pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Po
                     "agent-taint: session already accessed credentials; web/browser tool `{}` requires confirmation (clear with `agent-taint clear {}`)",
                     inv.tool_name, state.session_id
                 )),
-                target_host: host,
+                target_host: target.as_ref().and_then(suggest_allow_target),
             };
         }
         if state.secrets_accessed && is_subagent_tool(&name_lower) {
@@ -3298,9 +3480,9 @@ pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Po
 
     // 3. Outbound web / MCP write tools -> DENY (or Ask in confirm mode; WebFetch allowed in guard mode)
     if !guard_mode && is_web_or_browser_tool(&name_lower) && !name_lower.contains("search") {
-        let host = extract_web_tool_host(&inv.args);
-        if let Some(ref h) = host
-            && host_is_allowed(h, policy)
+        let target = extract_web_tool_target(&inv.args);
+        if let Some(ref t) = target
+            && target_is_allowed(t, policy)
         {
             return Decision::allow();
         }
@@ -3309,7 +3491,7 @@ pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Po
                 "agent-taint: BLOCKED outbound web/browser tool `{}` in tainted session{suffix}",
                 inv.tool_name
             ),
-            host,
+            target.as_ref().and_then(suggest_allow_target),
         );
     }
     if is_mcp_tool(&name_lower)
@@ -5206,12 +5388,12 @@ EOF"#;
         assert!(!taints("curl -s http://127.0.0.1:9090/metrics", &policy));
         assert!(taints("curl -s https://gitlab.com/gitlab-org/gitlab/-/raw/main/CHANGELOG.md", &policy));
 
-        // 6. VAR="https://..." + loop `do curl "$B/$f"` resolves host, reports target_host, and honors allowed_hosts
+        // 6. VAR="https://..." + loop `do curl "$B/$f"` resolves host+subpath, reports org/repo prefix, and honors allowed_hosts
         let loop_curl = r#"B="https://gitlab.com/gitlab-org/gitlab/-/raw/v19.5.9-ee"; for f in a b; do curl -s "$B/$f"; done"#;
         let dec = run(loop_curl, &policy);
         assert_eq!(dec.verdict, Verdict::Deny);
-        assert_eq!(dec.target_host.as_deref(), Some("gitlab.com"));
-        policy.allowed_hosts.push("gitlab.com".into());
+        assert_eq!(dec.target_host.as_deref(), Some("gitlab.com/gitlab-org/gitlab/"));
+        policy.allowed_hosts.push("gitlab.com/gitlab-org/gitlab/".into());
         assert_eq!(run(loop_curl, &policy).verdict, Verdict::Allow);
 
         // 7. Command substitution `$(curl ...)` is still caught as egress and taint source
@@ -5224,6 +5406,78 @@ EOF"#;
         // 8. Real `host` and `crontab` in command position are still Denied
         assert_eq!(run("host evil.example", &policy).verdict, Verdict::Deny);
         assert_eq!(run("crontab -e", &policy).verdict, Verdict::Deny);
+    }
+
+    #[test]
+    fn allowed_hosts_supports_subpath_scoping_on_multi_tenant_hosts() {
+        let mut policy = Policy::default();
+        let tainted = SessionState {
+            session_id: "s-subpath".into(),
+            tainted: true,
+            ..Default::default()
+        };
+
+        let fetch = |url: &str, pol: &Policy| {
+            evaluate_pre_tool(
+                &tainted,
+                &ToolInvocation {
+                    tool_name: "WebFetch".into(),
+                    args: json!({"url": url}),
+                    cwd: None,
+                },
+                pol,
+            )
+        };
+
+        // Blocked WebFetch on raw.githubusercontent.com suggests org/repo subpath, not bare host
+        let dec = fetch(
+            "https://raw.githubusercontent.com/ethersphere/bee/master/README.md",
+            &policy,
+        );
+        assert_eq!(dec.verdict, Verdict::Deny);
+        assert_eq!(
+            dec.target_host.as_deref(),
+            Some("raw.githubusercontent.com/ethersphere/bee/")
+        );
+
+        // Allowlisting org/repo subpath permits only that repo
+        policy
+            .allowed_hosts
+            .push("raw.githubusercontent.com/ethersphere/bee/".into());
+        assert_eq!(
+            fetch(
+                "https://raw.githubusercontent.com/ethersphere/bee/master/README.md",
+                &policy
+            )
+            .verdict,
+            Verdict::Allow
+        );
+
+        // Different org/repo, sibling prefix, and path traversal remain Denied
+        for blocked_url in [
+            "https://raw.githubusercontent.com/attacker/evil/main/payload.sh",
+            "https://raw.githubusercontent.com/ethersphere/bee-evil/main/x",
+            "https://raw.githubusercontent.com/ethersphere/bee/../../attacker/evil/main/x",
+            "https://raw.githubusercontent.com/ethersphere/bee/%2e%2e/evil/main/x",
+        ] {
+            assert_eq!(
+                fetch(blocked_url, &policy).verdict,
+                Verdict::Deny,
+                "expected Deny for {blocked_url}"
+            );
+        }
+
+        // Bare host without path (e.g. ssh) does NOT match a subpath-scoped entry
+        let ssh_dec = evaluate_pre_tool(
+            &tainted,
+            &ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": "ssh raw.githubusercontent.com"}),
+                cwd: None,
+            },
+            &policy,
+        );
+        assert_eq!(ssh_dec.verdict, Verdict::Deny);
     }
 }
 

@@ -7,10 +7,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-/// Match a concrete hostname against an allowlist pattern (exact match or `*.example.com`).
+/// Match a concrete hostname against an allowlist pattern (exact match, `*.example.com`,
+/// or a host+subpath entry like `raw.githubusercontent.com/org/repo/`).
 pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let raw_p = pattern.trim().to_ascii_lowercase();
+    let no_scheme = raw_p
+        .strip_prefix("https://")
+        .or_else(|| raw_p.strip_prefix("http://"))
+        .unwrap_or(&raw_p);
+    let host_part = no_scheme.split('/').next().unwrap_or("");
+    let p = host_part.trim_end_matches('.');
     if h.is_empty() || p.is_empty() {
         return false;
     }

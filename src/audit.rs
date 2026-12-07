@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::policy::{Policy, is_valid_host, load_policy, update_policy};
+use crate::policy::{
+    Policy, extract_url_allow_suggestion, is_valid_host_or_url_prefix, load_policy, update_policy,
+};
 use crate::state::now_unix;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,23 +340,7 @@ fn extract_web_tool_host_fallback(reason: &str, detail: Option<&str>) -> Option<
     if !reason.contains("web/browser tool") {
         return None;
     }
-    let url = detail?.trim();
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(h) = hostport.strip_prefix('[') {
-        h.split(']').next().unwrap_or("")
-    } else {
-        hostport.split(':').next().unwrap_or("")
-    };
-    let lower = host.to_ascii_lowercase();
-    if is_valid_host(&lower) {
-        Some(lower)
-    } else {
-        None
-    }
+    extract_url_allow_suggestion(detail?.trim())
 }
 
 fn extract_asked_command(reason: &str) -> Option<String> {
@@ -435,7 +421,7 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
                 slot.tools.insert(e.tool.clone());
             }
             if let Some(ref host) = e.target_host
-                && is_valid_host(host)
+                && is_valid_host_or_url_prefix(host)
             {
                 slot.hosts.insert(host.clone());
             }
@@ -467,7 +453,7 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
         if let Some(host) = e
             .target_host
             .as_deref()
-            .filter(|h| is_valid_host(h))
+            .filter(|h| is_valid_host_or_url_prefix(h))
             .map(String::from)
             .or_else(|| {
                 if e.phase == "pre" {

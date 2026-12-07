@@ -28,8 +28,9 @@ use crate::policy::{
 };
 use crate::sandbox::{run_sandbox, run_wrap};
 use crate::state::{
-    TaintEvent, clear_all_sessions, clear_session, default_state_dir, list_sessions, load_session,
-    now_unix, save_session,
+    TaintEvent, clear_all_sessions, clear_session, clear_sessions_for_cwd, cwd_matches_prefix,
+    default_state_dir, list_sessions_with_mtime, load_session, now_unix, prune_stale_sessions,
+    save_session,
 };
 use crate::sync::{run_enroll, run_sync};
 
@@ -73,6 +74,9 @@ enum Cmd {
     Status {
         /// Optional session / conversation ID
         session_id: Option<String>,
+        /// Only show sessions whose last working directory is under the current directory
+        #[arg(long)]
+        here: bool,
     },
     /// Manually mark a session as tainted (e.g. after pasting untrusted text)
     Taint {
@@ -82,13 +86,19 @@ enum Cmd {
         #[arg(long, default_value = "manually marked tainted")]
         reason: String,
     },
-    /// Clear taint state for a session (or --all) after manual review
+    /// Clear taint state for a session (or --all / --here / --older-than) after manual review
     Clear {
         /// Session / conversation ID to clear
         session_id: Option<String>,
         /// Clear all stored session states
         #[arg(long)]
         all: bool,
+        /// Clear sessions whose last working directory is under the current directory
+        #[arg(long)]
+        here: bool,
+        /// Prune stale sessions inactive for more than this many hours (e.g. --older-than 24)
+        #[arg(long, value_name = "HOURS")]
+        older_than: Option<u64>,
     },
     /// Manage repositories always treated as untrusted (sessions inside them start tainted)
     UntrustedRepo {
@@ -538,10 +548,21 @@ fn real_main() -> Result<ExitCode> {
             strict,
             audit,
         } => Ok(run_hook(harness, phase, &state_dir, &policy_path, strict, audit)),
-        Cmd::Status { session_id } => {
+        Cmd::Status { session_id, here } => {
+            let now = now_unix();
             if let Some(id) = session_id {
                 let s = load_session(&state_dir, &id);
                 println!("Session:          {}", s.session_id);
+                if let Some(ref h) = s.harness {
+                    println!("Harness:          {h}");
+                }
+                if let Some(ref c) = s.last_cwd {
+                    println!("Directory:        {}", shorten_home_path(c));
+                }
+                let last = s.effective_last_seen(None);
+                if last > 0 {
+                    println!("Last activity:    {}", format_age(last, now));
+                }
                 println!("Tainted:          {}", s.tainted);
                 println!("Secrets accessed: {}", s.secrets_accessed);
                 if !s.taint_events.is_empty() {
@@ -557,17 +578,48 @@ fn real_main() -> Result<ExitCode> {
                     }
                 }
             } else {
-                let sessions = list_sessions(&state_dir)?;
-                if sessions.is_empty() {
-                    println!("No tracked sessions in {}", state_dir.display());
+                let cwd_filter = if here {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+                        .map(|p| p.to_string_lossy().to_string())
                 } else {
-                    for s in sessions {
+                    None
+                };
+                let sessions: Vec<_> = list_sessions_with_mtime(&state_dir)?
+                    .into_iter()
+                    .filter(|(s, _)| match &cwd_filter {
+                        Some(prefix) => s
+                            .last_cwd
+                            .as_deref()
+                            .is_some_and(|c| cwd_matches_prefix(c, prefix)),
+                        None => true,
+                    })
+                    .collect();
+                if sessions.is_empty() {
+                    if let Some(ref prefix) = cwd_filter {
+                        println!("No tracked sessions under {}", shorten_home_path(prefix));
+                    } else {
+                        println!("No tracked sessions in {}", state_dir.display());
+                    }
+                } else {
+                    for (s, mtime) in sessions {
+                        let age = format_age(s.effective_last_seen(mtime), now);
+                        let harness = s.harness.as_deref().unwrap_or("-");
+                        let dir = s
+                            .last_cwd
+                            .as_deref()
+                            .map(shorten_home_path)
+                            .unwrap_or_else(|| "-".to_string());
                         println!(
-                            "{}  tainted={}  secrets={}  events={}",
+                            "{}  {:>7}  {:>8}  tainted={:<5}  secrets={:<5}  events={:<3}  {}",
                             s.session_id,
+                            age,
+                            harness,
                             s.tainted,
                             s.secrets_accessed,
-                            s.taint_events.len()
+                            s.taint_events.len(),
+                            dir
                         );
                     }
                 }
@@ -586,10 +638,30 @@ fn real_main() -> Result<ExitCode> {
             println!("Marked session `{session_id}` as tainted");
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Clear { session_id, all } => {
+        Cmd::Clear {
+            session_id,
+            all,
+            here,
+            older_than,
+        } => {
             if all {
                 let n = clear_all_sessions(&state_dir)?;
                 println!("Cleared {n} session(s) from {}", state_dir.display());
+            } else if let Some(hours) = older_than {
+                let n = prune_stale_sessions(&state_dir, hours.saturating_mul(3600))?;
+                println!(
+                    "Pruned {n} stale session(s) older than {hours}h from {}",
+                    state_dir.display()
+                );
+            } else if here {
+                let cwd = std::env::current_dir()?;
+                let canon = fs::canonicalize(&cwd).unwrap_or(cwd);
+                let s = canon.to_string_lossy().to_string();
+                let n = clear_sessions_for_cwd(&state_dir, &s)?;
+                println!(
+                    "Cleared {n} session(s) under {}",
+                    shorten_home_path(&s)
+                );
             } else if let Some(id) = session_id {
                 if clear_session(&state_dir, &id)? {
                     println!("Cleared taint state for session `{id}`");
@@ -597,7 +669,7 @@ fn real_main() -> Result<ExitCode> {
                     println!("No stored taint state for session `{id}`");
                 }
             } else {
-                anyhow::bail!("pass <session_id> or --all");
+                anyhow::bail!("pass <session_id>, --here, --older-than <HOURS>, or --all");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1424,6 +1496,32 @@ fn print_scoped_list(
             }
         }
     }
+}
+
+fn format_age(ts_unix: u64, now: u64) -> String {
+    if ts_unix == 0 {
+        return "-".to_string();
+    }
+    let delta = now.saturating_sub(ts_unix);
+    if delta < 60 {
+        format!("{delta}s ago")
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86400 {
+        format!("{}h ago", delta / 3600)
+    } else {
+        format!("{}d ago", delta / 86400)
+    }
+}
+
+fn shorten_home_path(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && let Some(rest) = path.strip_prefix(&home)
+    {
+        return format!("~{rest}");
+    }
+    path.to_string()
 }
 
 #[cfg(test)]

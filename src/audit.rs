@@ -334,6 +334,29 @@ fn extract_suggested_gh_api_prefix(reason: &str) -> Option<String> {
     }
 }
 
+fn extract_web_tool_host_fallback(reason: &str, detail: Option<&str>) -> Option<String> {
+    if !reason.contains("web/browser tool") {
+        return None;
+    }
+    let url = detail?.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(h) = hostport.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    if is_valid_host(&lower) {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
 fn extract_asked_command(reason: &str) -> Option<String> {
     let marker = "command `";
     let idx = reason.find(marker)?;
@@ -441,10 +464,20 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
             push_unique_capped(&mut slot.1, example.clone(), 3);
         }
 
-        if let Some(ref host) = e.target_host
-            && is_valid_host(host)
+        if let Some(host) = e
+            .target_host
+            .as_deref()
+            .filter(|h| is_valid_host(h))
+            .map(String::from)
+            .or_else(|| {
+                if e.phase == "pre" {
+                    extract_web_tool_host_fallback(&e.reason, e.detail.as_deref())
+                } else {
+                    None
+                }
+            })
         {
-            let slot = host_counts.entry(host.clone()).or_default();
+            let slot = host_counts.entry(host).or_default();
             slot.0 += 1;
             if let Some(ref c) = short_cwd {
                 slot.1.insert(c.clone());

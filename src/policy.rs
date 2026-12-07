@@ -132,6 +132,10 @@ pub struct Policy {
     /// Strict mode: when tainted, block/ask on ANY shell execution (not just known egress)
     #[serde(default)]
     pub strict_shell: bool,
+    /// When tainted (or sensitive), automatically rewrite allowed Claude Code `Bash` commands
+    /// via `PreToolUse` `updatedInput` to execute inside `agent-taint sandbox` (bwrap / Landlock / Seatbelt)
+    #[serde(default)]
+    pub auto_sandbox_on_taint: bool,
     /// When tainted, downgrade `git push` / `gh pr|issue` to `Ask` (force_ask) instead of hard `Deny`
     #[serde(default = "default_true")]
     pub ask_on_git_push: bool,
@@ -355,6 +359,7 @@ impl Default for Policy {
             audit_omit_detail: false,
             taint_all_mcp: true,
             strict_shell: false,
+            auto_sandbox_on_taint: false,
             ask_on_git_push: true,
             untrusted_repos: Vec::new(),
             repo_profiles: BTreeMap::new(),

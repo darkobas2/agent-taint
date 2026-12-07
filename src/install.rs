@@ -87,12 +87,192 @@ fn ensure_claude_event(
     Ok(true)
 }
 
+pub fn default_system_managed_path(harness: Harness) -> PathBuf {
+    match harness {
+        Harness::Claude => {
+            #[cfg(target_os = "macos")]
+            {
+                PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                PathBuf::from("/etc/claude-code/managed-settings.json")
+            }
+        }
+        Harness::Cursor => {
+            #[cfg(target_os = "macos")]
+            {
+                PathBuf::from("/Library/Application Support/Cursor/hooks.json")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                PathBuf::from("/etc/cursor/hooks.json")
+            }
+        }
+        Harness::Vscode => {
+            #[cfg(target_os = "macos")]
+            {
+                PathBuf::from("/Library/Application Support/GitHubCopilot/hooks/agent-taint.json")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                PathBuf::from("/etc/copilot/hooks/agent-taint.json")
+            }
+        }
+        Harness::Agy => PathBuf::from("/etc/antigravity/plugins/agent-taint/plugin.json"),
+        Harness::Opencode => PathBuf::from("/etc/opencode/plugins/agent-taint.ts"),
+    }
+}
+
+pub fn build_claude_managed_settings(strict: bool) -> Value {
+    let strict_flag = if strict { " --strict" } else { "" };
+    let pre_cmd = claude_pre_command(strict_flag);
+    let post_cmd = "agent-taint hook claude post";
+    let start_cmd = "agent-taint review --nudge";
+    json!({
+        "allowManagedHooksOnly": true,
+        "hooks": {
+            "SessionStart": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        { "type": "command", "command": start_cmd }
+                    ]
+                }
+            ],
+            "PreToolUse": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        { "type": "command", "command": pre_cmd }
+                    ]
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        { "type": "command", "command": post_cmd }
+                    ]
+                }
+            ]
+        }
+    })
+}
+
+pub fn install_system_managed(
+    harness: Harness,
+    strict: bool,
+    output_override: Option<&Path>,
+) -> Result<()> {
+    let target = output_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_system_managed_path(harness));
+
+    let content: Vec<u8> = match harness {
+        Harness::Claude => {
+            let mut doc: Value = if target.exists() {
+                let raw = fs::read_to_string(&target)?;
+                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({})
+            };
+            let strict_flag = if strict { " --strict" } else { "" };
+            let pre_cmd = claude_pre_command(strict_flag);
+            let post_cmd = "agent-taint hook claude post";
+            let start_cmd = "agent-taint review --nudge";
+            let obj = doc
+                .as_object_mut()
+                .context("managed-settings.json must be a JSON object")?;
+            obj.insert("allowManagedHooksOnly".to_string(), json!(true));
+            let hooks = obj
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .context("hooks must be a JSON object")?;
+            ensure_claude_event(hooks, "SessionStart", start_cmd)?;
+            ensure_claude_event(hooks, "PreToolUse", &pre_cmd)?;
+            ensure_claude_event(hooks, "PostToolUse", post_cmd)?;
+            serde_json::to_vec_pretty(&doc)?
+        }
+        Harness::Cursor => {
+            let strict_flag = if strict { " --strict" } else { "" };
+            let pre_cmd = format!("agent-taint hook cursor pre{strict_flag}");
+            let post_cmd = "agent-taint hook cursor post";
+            let doc = json!({
+                "version": 1,
+                "hooks": {
+                    "preToolUse": [{ "command": pre_cmd, "failClosed": true }],
+                    "postToolUse": [{ "command": post_cmd }]
+                }
+            });
+            serde_json::to_vec_pretty(&doc)?
+        }
+        Harness::Vscode => {
+            let strict_flag = if strict { " --strict" } else { "" };
+            let pre_cmd = format!("agent-taint hook vscode pre{strict_flag}");
+            let post_cmd = "agent-taint hook vscode post";
+            let doc = json!({
+                "version": 1,
+                "hooks": {
+                    "preToolUse": [{ "type": "command", "bash": pre_cmd, "timeoutSec": 10 }],
+                    "postToolUse": [{ "type": "command", "bash": post_cmd, "timeoutSec": 10 }]
+                }
+            });
+            serde_json::to_vec_pretty(&doc)?
+        }
+        Harness::Agy | Harness::Opencode => {
+            anyhow::bail!(
+                "--system managed-settings install is supported for `claude`, `cursor`, and `vscode` (pass --output <path> to generate an MDM template)"
+            );
+        }
+    };
+
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "creating {} (run with sudo for system paths, or pass --output <path>)",
+                parent.display()
+            )
+        })?;
+    }
+    fs::write(&target, content).with_context(|| {
+        format!(
+            "writing {} (run with sudo for system paths, or pass --output <path>)",
+            target.display()
+        )
+    })?;
+    println!(
+        "Installed system-wide managed {} hooks in {}",
+        match harness {
+            Harness::Claude => "Claude Code (allowManagedHooksOnly: true)",
+            Harness::Cursor => "Cursor",
+            Harness::Vscode => "VS Code / Copilot",
+            _ => "harness",
+        },
+        target.display()
+    );
+    Ok(())
+}
+
 pub fn install_harness(
     harness: Harness,
     strict: bool,
+    auto_sandbox: bool,
     policy_path: &Path,
     no_setup: bool,
 ) -> Result<()> {
+    if auto_sandbox {
+        let mut pol = load_policy(policy_path)?;
+        if !pol.auto_sandbox_on_taint {
+            pol.auto_sandbox_on_taint = true;
+            save_policy(policy_path, &pol)?;
+            println!(
+                "Enabled taint-triggered auto-sandboxing (`auto_sandbox_on_taint: true`) in {}",
+                policy_path.display()
+            );
+        }
+    }
     let home = home_dir()?;
     let strict_flag = if strict { " --strict" } else { "" };
 
@@ -608,4 +788,41 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         "Setup complete. Re-run anytime with `agent-taint setup`, or approve observed hosts/MCPs with `agent-taint review -i` (or `/taint-review`)."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_managed_settings_sets_allow_managed_hooks_only_and_fail_closed_pre() {
+        let doc = build_claude_managed_settings(true);
+        assert_eq!(doc["allowManagedHooksOnly"], json!(true));
+        let pre = doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(pre.contains("agent-taint hook claude pre --strict"));
+        assert!(pre.contains("exit 2"));
+        let post = doc["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(post, "agent-taint hook claude post");
+    }
+
+    #[test]
+    fn install_system_managed_writes_and_merges_to_custom_output_path() {
+        let dir = std::env::temp_dir().join(format!("agent-taint-sys-inst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("managed-settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&out, r#"{"companyPolicy": "keep-me"}"#).unwrap();
+
+        install_system_managed(Harness::Claude, false, Some(&out)).unwrap();
+        let written: Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(written["companyPolicy"], json!("keep-me"));
+        assert_eq!(written["allowManagedHooksOnly"], json!(true));
+        assert!(written["hooks"]["PreToolUse"].is_array());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

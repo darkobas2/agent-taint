@@ -47,6 +47,55 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "OP_SERVICE_ACCOUNT_TOKEN",
 ];
 
+/// Non-secret user toolchain / runtime paths under `$HOME` that are safe to expose read-only
+/// inside a sandboxed shell when `$HOME` itself is replaced by an isolated `tmpfs`.
+const SAFE_HOME_TOOLCHAINS: &[&str] = &[
+    ".cargo/bin",
+    ".cargo/config.toml",
+    ".rustup",
+    ".local/bin",
+    ".local/share",
+    ".nvm",
+    ".pyenv",
+    ".rbenv",
+    ".asdf",
+    ".bun",
+    ".deno",
+    ".volta",
+    ".nix-profile",
+    ".gitconfig",
+];
+
+/// Return top-level `.env` / `.env.*` files inside `cwd` that should be masked in a tainted
+/// sandbox, excluding inert templates like `.env.example`, `.env.sample`, `.env.template`, `.env.dist`.
+pub fn find_cwd_secret_files(cwd: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(cwd) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        let is_env = lower == ".env"
+            || (lower.starts_with(".env.")
+                && !matches!(
+                    lower.as_str(),
+                    ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+                ));
+        if is_env {
+            let p = entry.path();
+            if p.is_file() {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 pub fn build_bwrap_args(
     home: &Path,
     cwd: &Path,
@@ -78,11 +127,21 @@ pub fn build_bwrap_args(
         }
     }
 
-    // Read-only home by default, then mask all credential directories & files
+    // Isolate $HOME with an empty tmpfs so sibling repos, shell history, and dotfiles are not
+    // visible, then selectively bind safe read-only toolchains that exist.
     let home_str = home.to_string_lossy().to_string();
-    args.push("--ro-bind".into());
+    args.push("--tmpfs".into());
     args.push(home_str.clone());
-    args.push(home_str);
+
+    for rel in SAFE_HOME_TOOLCHAINS {
+        let p = home.join(rel);
+        if p.exists() {
+            let p_str = p.to_string_lossy().to_string();
+            args.push("--ro-bind".into());
+            args.push(p_str.clone());
+            args.push(p_str);
+        }
+    }
 
     // Read-write bind of current working directory (workspace). It comes before the masks below:
     // mounts apply in order, so a workspace that contains a credential directory (cwd = $HOME)
@@ -91,6 +150,13 @@ pub fn build_bwrap_args(
     args.push("--bind".into());
     args.push(cwd_str.clone());
     args.push(cwd_str.clone());
+
+    // Mask repo-local .env* files inside cwd so tainted shell commands cannot read them.
+    for secret_file in find_cwd_secret_files(cwd) {
+        args.push("--ro-bind".into());
+        args.push("/dev/null".into());
+        args.push(secret_file.to_string_lossy().to_string());
+    }
 
     for rel in HIDDEN_HOME_DIRS {
         let p = home.join(rel);
@@ -123,14 +189,16 @@ pub fn build_bwrap_args(
 }
 
 /// Build a macOS Seatbelt (`sandbox-exec -p`) profile that blocks network egress (unless
-/// `allow_net` is true), denies read/write to credential & agent hook directories/files, and
-/// restricts writes to `cwd` and temp directories.
+/// `allow_net` is true), hides `$HOME` outside `cwd` + safe toolchains, denies read/write to
+/// credential & agent hook directories/files (plus `.env*` inside `cwd`), and restricts writes
+/// to `cwd` and temp directories.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn build_seatbelt_profile(home: &Path, cwd: &Path, allow_net: bool) -> String {
     fn escape_sb(s: &str) -> String {
         s.replace('\\', "\\\\").replace('"', "\\\"")
     }
 
+    let home_str = escape_sb(&home.to_string_lossy());
     let cwd_str = escape_sb(&cwd.to_string_lossy());
     let mut lines = vec![
         "(version 1)".to_string(),
@@ -141,11 +209,26 @@ pub fn build_seatbelt_profile(home: &Path, cwd: &Path, allow_net: bool) -> Strin
         lines.push("(deny network*)".to_string());
     }
 
+    // Isolate $HOME reads to workspace + safe toolchains so sibling repos and shell history stay hidden
+    lines.push(format!("(deny file-read* (subpath \"{home_str}\"))"));
+    lines.push(format!("(allow file-read* (literal \"{home_str}\"))"));
+    lines.push(format!("(allow file-read* (subpath \"{cwd_str}\"))"));
+    for rel in SAFE_HOME_TOOLCHAINS {
+        let p = escape_sb(&home.join(rel).to_string_lossy());
+        lines.push(format!("(allow file-read* (subpath \"{p}\"))"));
+    }
+
     // Restrict file writes outside workspace + temp directories
     lines.push("(deny file-write*)".to_string());
     lines.push(format!("(allow file-write* (subpath \"{cwd_str}\"))"));
     lines.push("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))".to_string());
     lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))".to_string());
+
+    // Deny reads and writes to repo-local .env* files inside cwd
+    for secret_file in find_cwd_secret_files(cwd) {
+        let p = escape_sb(&secret_file.to_string_lossy());
+        lines.push(format!("(deny file-read* file-write* (literal \"{p}\"))"));
+    }
 
     // Deny reads and writes to sensitive credential and agent-config directories/files. Last, because the
     // last matching rule wins: a workspace that contains them (cwd = $HOME) must not allow writes to them.
@@ -159,6 +242,183 @@ pub fn build_seatbelt_profile(home: &Path, cwd: &Path, allow_net: bool) -> Strin
     }
 
     lines.join("\n")
+}
+
+/// Native Linux Landlock LSM sandbox (zero external binaries, works even when unprivileged user
+/// namespaces / `bwrap` are disabled by AppArmor). Restricts filesystem reads to system paths,
+/// safe toolchains, and `cwd`; restricts writes to `cwd` and `/tmp`; and blocks TCP bind/connect
+/// on Landlock ABI v4+ when `allow_net` is false.
+#[cfg(target_os = "linux")]
+mod landlock_lsm {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use anyhow::{Result, bail};
+
+    use super::SAFE_HOME_TOOLCHAINS;
+
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+    const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+    const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+    const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+    const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+    const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+    const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+    const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+    const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+    const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+    const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+    const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+    const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+    const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+    const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+    const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+
+    const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+    const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+        handled_access_net: u64,
+    }
+
+    #[repr(C, packed)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+
+    pub fn abi_version() -> Option<i32> {
+        let v = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<RulesetAttr>(),
+                0usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        if v >= 1 { Some(v as i32) } else { None }
+    }
+
+    fn add_path_rule(ruleset_fd: i32, path: &Path, access: u64) {
+        if !path.exists() {
+            return;
+        }
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return;
+        }
+        let attr = PathBeneathAttr {
+            allowed_access: access,
+            parent_fd: fd,
+        };
+        unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &attr as *const PathBeneathAttr,
+                0u32,
+            );
+            libc::close(fd);
+        }
+    }
+
+    pub fn enforce(home: &Path, cwd: &Path, allow_net: bool) -> Result<()> {
+        let Some(abi) = abi_version() else {
+            bail!("Linux Landlock LSM is not supported by this kernel");
+        };
+
+        let mut handled_fs = LANDLOCK_ACCESS_FS_EXECUTE
+            | LANDLOCK_ACCESS_FS_WRITE_FILE
+            | LANDLOCK_ACCESS_FS_READ_FILE
+            | LANDLOCK_ACCESS_FS_READ_DIR
+            | LANDLOCK_ACCESS_FS_REMOVE_DIR
+            | LANDLOCK_ACCESS_FS_REMOVE_FILE
+            | LANDLOCK_ACCESS_FS_MAKE_CHAR
+            | LANDLOCK_ACCESS_FS_MAKE_DIR
+            | LANDLOCK_ACCESS_FS_MAKE_REG
+            | LANDLOCK_ACCESS_FS_MAKE_SOCK
+            | LANDLOCK_ACCESS_FS_MAKE_FIFO
+            | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+            | LANDLOCK_ACCESS_FS_MAKE_SYM;
+        if abi >= 2 {
+            handled_fs |= LANDLOCK_ACCESS_FS_REFER;
+        }
+        if abi >= 3 {
+            handled_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        }
+
+        let handled_net = if !allow_net && abi >= 4 {
+            LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+        } else {
+            0
+        };
+
+        let attr = RulesetAttr {
+            handled_access_fs: handled_fs,
+            handled_access_net: handled_net,
+        };
+        let attr_size = if abi >= 4 {
+            std::mem::size_of::<RulesetAttr>()
+        } else {
+            std::mem::size_of::<u64>()
+        };
+
+        let ruleset_fd = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &attr as *const RulesetAttr,
+                attr_size,
+                0u32,
+            )
+        };
+        if ruleset_fd < 0 {
+            bail!(
+                "landlock_create_ruleset failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let ruleset_fd = ruleset_fd as i32;
+
+        let ro_access =
+            (LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR)
+                & handled_fs;
+        let rw_access = handled_fs;
+
+        for sys_dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc"] {
+            add_path_rule(ruleset_fd, Path::new(sys_dir), ro_access);
+        }
+        add_path_rule(ruleset_fd, Path::new("/dev"), ro_access | LANDLOCK_ACCESS_FS_WRITE_FILE);
+        for rel in SAFE_HOME_TOOLCHAINS {
+            add_path_rule(ruleset_fd, &home.join(rel), ro_access);
+        }
+        add_path_rule(ruleset_fd, cwd, rw_access);
+        add_path_rule(ruleset_fd, Path::new("/tmp"), rw_access);
+
+        let pr = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        if pr != 0 {
+            unsafe { libc::close(ruleset_fd) };
+            bail!("prctl(PR_SET_NO_NEW_PRIVS) failed");
+        }
+
+        let res = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) };
+        unsafe { libc::close(ruleset_fd) };
+        if res != 0 {
+            bail!(
+                "landlock_restrict_self failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(())
+    }
 }
 
 pub fn run_sandbox(allow_net: bool, print_only: bool, cmd: &[String]) -> Result<ExitCode> {
@@ -207,13 +467,48 @@ pub fn run_sandbox(allow_net: bool, print_only: bool, cmd: &[String]) -> Result<
             return Ok(ExitCode::SUCCESS);
         }
 
-        let status = Command::new("bwrap")
-            .args(&bwrap_args)
-            .status()
-            .context("failed to execute `bwrap` (install bubblewrap, e.g. `zypper in bubblewrap` / `apt install bubblewrap`)")?;
-
-        let code = status.code().unwrap_or(1) as u8;
-        Ok(ExitCode::from(code))
+        match Command::new("bwrap").args(&bwrap_args).status() {
+            Ok(status) => {
+                let code = status.code().unwrap_or(1) as u8;
+                Ok(ExitCode::from(code))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(target_os = "linux")]
+                {
+                    if cwd == home {
+                        bail!(
+                            "`bwrap` is not installed and refusing Landlock fallback with cwd == $HOME (install bubblewrap or run from a project subdirectory)"
+                        );
+                    }
+                    use std::os::unix::process::CommandExt;
+                    let home_clone = home.clone();
+                    let cwd_clone = cwd.clone();
+                    let mut command = Command::new(&cmd[0]);
+                    command.args(&cmd[1..]);
+                    for var in SCRUBBED_ENV_VARS {
+                        command.env_remove(var);
+                    }
+                    unsafe {
+                        command.pre_exec(move || {
+                            landlock_lsm::enforce(&home_clone, &cwd_clone, allow_net)
+                                .map_err(|e| std::io::Error::other(e.to_string()))
+                        });
+                    }
+                    let status = command
+                        .status()
+                        .context("failed to execute command under Linux Landlock fallback")?;
+                    let code = status.code().unwrap_or(1) as u8;
+                    Ok(ExitCode::from(code))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err(err).context("failed to execute `bwrap`")
+                }
+            }
+            Err(err) => Err(err).context(
+                "failed to execute `bwrap` (install bubblewrap, e.g. `zypper in bubblewrap` / `apt install bubblewrap`)",
+            ),
+        }
     }
 }
 
@@ -287,5 +582,36 @@ mod tests {
 
         let net_profile = build_seatbelt_profile(home, cwd, true);
         assert!(!net_profile.contains("(deny network*)"));
+    }
+
+    #[test]
+    fn sandbox_masks_repo_dotenv_files_and_isolates_home() {
+        let dir = std::env::temp_dir().join(format!("agent-taint-sbx-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project = dir.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(project.join(".env.local"), "SECRET=2").unwrap();
+        std::fs::write(project.join(".env.example"), "SECRET=placeholder").unwrap();
+
+        let args = build_bwrap_args(&dir, &project, false, &["cargo".into(), "test".into()]);
+        let home_str = dir.to_string_lossy().to_string();
+        let env_file = project.join(".env").to_string_lossy().to_string();
+        let env_local = project.join(".env.local").to_string_lossy().to_string();
+        let env_example = project.join(".env.example").to_string_lossy().to_string();
+
+        // $HOME is isolated as tmpfs rather than --ro-bind
+        assert!(args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == home_str));
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == env_file));
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == env_local));
+        assert!(!args.iter().any(|a| a == &env_example));
+
+        let profile = build_seatbelt_profile(&dir, &project, false);
+        assert!(profile.contains(&format!("(deny file-read* (subpath \"{home_str}\"))")));
+        assert!(profile.contains(&format!("(deny file-read* file-write* (literal \"{env_file}\"))")));
+        assert!(profile.contains(&format!("(deny file-read* file-write* (literal \"{env_local}\"))")));
+        assert!(!profile.contains(&env_example));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

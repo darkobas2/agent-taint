@@ -55,6 +55,12 @@ agent-taint install vscode            # installs ~/.copilot/hooks/agent-taint.js
 agent-taint install agy               # installs native plugin to ~/.gemini/config/plugins/agent-taint/
 agent-taint install opencode          # installs plugin to ~/.config/opencode/plugins/agent-taint.ts
 
+# Or enable taint-triggered kernel auto-sandboxing for Claude Code Bash calls:
+agent-taint install claude --auto-sandbox
+
+# Or install root-owned system-wide managed settings (allowManagedHooksOnly: true):
+sudo agent-taint install claude --system
+
 # Or enable strict shell confirmation when tainted:
 agent-taint install agy --strict
 ```

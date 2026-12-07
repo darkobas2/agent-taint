@@ -83,6 +83,9 @@ pub struct RepoProfile {
     /// Additional command prefixes requiring confirmation (`Ask`) when tainted inside this repo
     #[serde(default)]
     pub ask_commands: Vec<String>,
+    /// Default `ask_commands` prefixes to stop prompting for inside this repo (ignored if mandated by fleet policy)
+    #[serde(default)]
+    pub skip_ask_commands: Vec<String>,
     /// Additional safe command prefixes allowed without confirmation in `strict_shell` mode inside this repo
     #[serde(default)]
     pub allow_commands: Vec<String>,
@@ -545,6 +548,14 @@ impl Policy {
                 eff.ask_commands.push(c.clone());
             }
         }
+        if !profile.skip_ask_commands.is_empty() {
+            eff.ask_commands.retain(|c| {
+                !profile
+                    .skip_ask_commands
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(c))
+            });
+        }
         for c in &profile.allow_commands {
             if !eff.allow_commands.iter().any(|x| x.eq_ignore_ascii_case(c)) {
                 eff.allow_commands.push(c.clone());
@@ -710,6 +721,25 @@ fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
                 profile.strict_shell = None;
             }
         }
+    }
+    // Local `skip_ask_commands` cannot suppress an `ask_commands` rule mandated by the fleet policy.
+    for (repo, profile) in merged.repo_profiles.iter_mut() {
+        let fleet_repo_asks = fleet.repo_profiles.get(repo);
+        let fleet_repo_skips = fleet_repo_asks.map(|f| &f.skip_ask_commands);
+        profile.skip_ask_commands.retain(|cmd| {
+            let fleet_explicitly_skips = fleet_repo_skips
+                .is_some_and(|skips| skips.iter().any(|s| s.eq_ignore_ascii_case(cmd)));
+            if fleet_explicitly_skips {
+                return true;
+            }
+            let mandated_globally = fleet
+                .ask_commands
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(cmd));
+            let mandated_in_repo = fleet_repo_asks
+                .is_some_and(|f| f.ask_commands.iter().any(|a| a.eq_ignore_ascii_case(cmd)));
+            !(mandated_globally || mandated_in_repo)
+        });
     }
     // Scope & lockdown controls belong solely to the signed fleet policy.
     merged.managed_paths = fleet.managed_paths.clone();
@@ -4666,6 +4696,36 @@ mod tests {
         local_audit2.set_mode(PolicyMode::Audit);
         apply_fleet_floor(&mut local_audit2, &fleet_confirm);
         assert_eq!(local_audit2.effective_mode(), PolicyMode::Confirm);
+    }
+
+    #[test]
+    fn repo_profile_skip_ask_commands_suppresses_prompt_locally_but_not_over_fleet() {
+        let mut pol = Policy::default();
+        pol.repo_profiles.insert(
+            "/work/ansible".into(),
+            RepoProfile {
+                skip_ask_commands: vec!["ansible-playbook".into()],
+                ..Default::default()
+            },
+        );
+        let eff_ansible = pol.effective_for_cwd(Some("/work/ansible/playbooks"));
+        assert!(!eff_ansible
+            .ask_commands
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("ansible-playbook")));
+        let eff_other = pol.effective_for_cwd(Some("/work/other"));
+        assert!(eff_other
+            .ask_commands
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("ansible-playbook")));
+
+        // Fleet policy mandating `ansible-playbook` strips local `skip_ask_commands`.
+        let fleet = Policy::default();
+        let mut merged = pol.clone();
+        apply_fleet_floor(&mut merged, &fleet);
+        assert!(merged.repo_profiles["/work/ansible"]
+            .skip_ask_commands
+            .is_empty());
     }
 }
 

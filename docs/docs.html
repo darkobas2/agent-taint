@@ -884,6 +884,14 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
           <li><strong>Tightened Sandbox &amp; Native Linux Landlock LSM</strong>: isolates <code class="in">$HOME</code> behind a <code class="in">tmpfs</code> with selective read-only toolchain binds, masks repo-local <code class="in">.env*</code> files, and falls back to native Linux Landlock LSM (ABI v1–v4, filesystem + TCP blocking) when <code class="in">bwrap</code> is unavailable.</li>
           <li><strong>Fleet Cloud Unhooked Harness &amp; Drift Alerts</strong>: webhook alerts (<code class="in">ALERT_WEBHOOK_URL</code> + <code class="in">DRIFT_HEARTBEAT_MINUTES</code>) when <code class="in">discover</code> detects an installed harness without active hooks or when an enrolled endpoint stops syncing.</li>
         </ul>
+        <h3>Next Phase</h3>
+        <ul>
+          <li><strong>Dynamic eBPF DNS Refresh &amp; Local Egress Proxy</strong>: background DNS TTL refresh for rotating CDN IPs in eBPF maps, plus an optional local SNI-aware proxy so <code class="in">--allow-host *.domain</code> works on macOS and unprivileged Linux without <code class="in">CAP_BPF</code>.</li>
+          <li><strong>Unprivileged Linux eBPF via BPF Tokens (Linux 6.9+)</strong>: <code class="in">BPF_TOKEN_CREATE</code> delegation so cgroup socket filters run without <code class="in">sudo</code> or <code class="in">setcap</code>.</li>
+          <li><strong>MCP Security Proxy (<code class="in">agent-taint mcp-proxy</code>)</strong>: stdio/SSE wrapper that pins MCP tool schemas against rug-pull description poisoning and enforces taint on unhooked harnesses.</li>
+          <li><strong>CI / Autonomous Bot Guard (<code class="in">agent-taint ci</code>)</strong>: drop-in GitHub Actions / GitLab CI wrapper for autonomous PR agents combining <code class="in">wrap</code>, eBPF <code class="in">--allow-host</code>, and untrusted-PR mode.</li>
+          <li><strong>Fleet Cloud SSO (OIDC), RBAC &amp; SIEM Streaming</strong>: multi-team policy ownership and structured audit export (OTLP, Splunk, Datadog, S3).</li>
+        </ul>
       </section>
     </article>
   </div>

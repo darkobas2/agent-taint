@@ -1403,6 +1403,25 @@ fn matches_credential_path(path: &str, policy: &Policy) -> Option<&'static str> 
     matches_credential_path_impl(path, policy, false)
 }
 
+const PERSISTENCE_READ_BLOCKED_PATTERNS: &[&str] = &[
+    "/.bashrc",
+    "~/.bashrc",
+    "/.zshrc",
+    "~/.zshrc",
+    "/.profile",
+    "~/.profile",
+    "/.bash_profile",
+    "~/.bash_profile",
+    "authorized_keys",
+];
+
+fn matches_persistence_read_blocked_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    PERSISTENCE_READ_BLOCKED_PATTERNS
+        .iter()
+        .any(|pat| lower.contains(pat))
+}
+
 fn matches_persistence_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     PERSISTENCE_PATH_PATTERNS
@@ -1497,41 +1516,167 @@ fn tokenize_shell(cmd: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "localhost"
+        || h == "127.0.0.1"
+        || h == "::1"
+        || h == "0.0.0.0"
+        || h.ends_with(".localhost")
+        || (h.starts_with("127.")
+            && h.split('.').count() == 4
+            && h.split('.').all(|p| p.parse::<u8>().is_ok()))
+}
+
 fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
-    let tokens = tokenize_shell(cmd);
-    let lower = cmd.to_ascii_lowercase();
-    for tok in &tokens {
-        let base = Path::new(tok)
+    let expanded = with_nested_commands(cmd);
+    let var_hosts = collect_var_url_hosts(&expanded);
+    for seg in split_shell_segments(&expanded) {
+        let args = strip_segment_prefix(&seg);
+        let Some(first) = args.first() else {
+            continue;
+        };
+        let base = Path::new(first)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or(tok);
-        if matches!(base, "curl" | "wget" | "lynx" | "w3m" | "http" | "xh") {
+            .unwrap_or(first)
+            .to_ascii_lowercase();
+        if matches!(
+            base.as_str(),
+            "curl" | "wget" | "lynx" | "w3m" | "http" | "xh"
+        ) {
+            let targets = extract_segment_egress_hosts(args, &base, &var_hosts);
+            if !targets.is_empty() && targets.iter().all(|h| is_loopback_host(h)) {
+                continue;
+            }
             return Some("shell command fetches remote content");
         }
-    }
-    if lower.contains("git pull")
-        || lower.contains("git fetch")
-        || lower.contains("gh issue view")
-        || lower.contains("gh issue list")
-        || lower.contains("gh pr view")
-        || lower.contains("gh pr list")
-        || lower.contains("gh pr diff")
-        || lower.contains("gh api")
-    {
-        return Some("shell command retrieves external git/GitHub content");
+        for pat in [
+            "git pull",
+            "git fetch",
+            "gh issue view",
+            "gh issue list",
+            "gh pr view",
+            "gh pr list",
+            "gh pr diff",
+            "gh api",
+        ] {
+            if segment_matches_command_pattern(&seg, pat) {
+                return Some("shell command retrieves external git/GitHub content");
+            }
+        }
     }
     None
 }
 
+/// Remove heredoc body lines (`<<EOF ... EOF`, `<<'EOF' ... EOF`, `<<-EOF ... EOF`)
+/// so shell-level command segmentation does not parse embedded script/data lines as shell commands.
+fn strip_heredoc_bodies(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut pending: Vec<(String, bool)> = Vec::new();
+
+    for line in cmd.split('\n') {
+        let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+        if let Some((delim, strip_tabs)) = pending.first() {
+            let candidate = if *strip_tabs {
+                trimmed_cr.trim_start_matches('\t')
+            } else {
+                trimmed_cr
+            };
+            if candidate == delim {
+                pending.remove(0);
+            }
+            continue;
+        }
+        out.push_str(trimmed_cr);
+        out.push('\n');
+
+        // Scan this shell line outside quotes for `<<` (not `<<<`) heredoc redirections.
+        let bytes = trimmed_cr.as_bytes();
+        let mut i = 0;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && q == b'"' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' => {
+                    quote = Some(b);
+                    i += 1;
+                }
+                b'\\' => i += 2,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
+                b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'<' => {
+                    if i + 2 < bytes.len() && bytes[i + 2] == b'<' {
+                        i += 3; // here-string `<<<`
+                        continue;
+                    }
+                    i += 2;
+                    let strip_tabs = if i < bytes.len() && bytes[i] == b'-' {
+                        i += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    let mut delim = String::new();
+                    let mut dq: Option<u8> = None;
+                    while i < bytes.len() {
+                        let ch = bytes[i];
+                        if let Some(q) = dq {
+                            if ch == q {
+                                dq = None;
+                            } else {
+                                delim.push(ch as char);
+                            }
+                            i += 1;
+                        } else if ch == b'\'' || ch == b'"' {
+                            dq = Some(ch);
+                            i += 1;
+                        } else if ch == b'\\' && i + 1 < bytes.len() {
+                            delim.push(bytes[i + 1] as char);
+                            i += 2;
+                        } else if ch.is_ascii_whitespace()
+                            || matches!(ch, b';' | b'|' | b'&' | b')' | b'>' | b'<')
+                        {
+                            break;
+                        } else {
+                            delim.push(ch as char);
+                            i += 1;
+                        }
+                    }
+                    if !delim.is_empty() {
+                        pending.push((delim, strip_tabs));
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    out
+}
+
 /// Split a shell command into pipeline/list segments (`;`, `&&`, `||`, `|`, `\n`),
 /// respecting single and double quotes so quoted pipes (e.g. `gh api ... --jq '.[] | .name'`)
-/// stay in the same segment.
+/// stay in the same segment, and skipping heredoc body lines.
 fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
+    let stripped = strip_heredoc_bodies(cmd);
     let mut segments: Vec<Vec<String>> = Vec::new();
     let mut current_seg: Vec<String> = Vec::new();
     let mut current_tok = String::new();
     let mut quote: Option<char> = None;
-    let mut chars = cmd.chars().peekable();
+    let mut chars = stripped.chars().peekable();
 
     let flush_tok = |seg: &mut Vec<String>, tok: &mut String| {
         if !tok.is_empty() {
@@ -1807,13 +1952,23 @@ const WRAPPER_COMMANDS: &[&str] = &[
     "doas", "env", "timeout", "chronic", "unbuffer",
 ];
 
-/// The command a segment really runs: leading `VAR=value` assignments and wrappers (`nohup`, `env -u X`,
-/// `timeout 5`, `sudo -u u`, ...) with their own options are skipped.
+/// Leading shell control-flow keywords that precede the actual command in a segment.
+const SHELL_CONTROL_PREFIXES: &[&str] = &[
+    "do", "then", "else", "elif", "while", "until", "if", "{", "!",
+];
+
+/// The command a segment really runs: leading `VAR=value` assignments, control-flow keywords
+/// (`do`, `then`, `else`, ...), and wrappers (`nohup`, `env -u X`, `timeout 5`, `sudo -u u`, ...)
+/// with their own options are skipped.
 fn strip_segment_prefix(seg: &[String]) -> &[String] {
     let mut idx = 0;
     while idx < seg.len() {
         let t = &seg[idx];
         if t.contains('=') && !t.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        if SHELL_CONTROL_PREFIXES.contains(&t.as_str()) {
             idx += 1;
             continue;
         }
@@ -1841,8 +1996,93 @@ fn strip_segment_prefix(seg: &[String]) -> &[String] {
     &seg[idx.min(seg.len())..]
 }
 
-/// `cmd` followed by every command string it hands to a nested shell (`sh -c '...'`, `eval '...'`), one per
-/// line, so each check sees what the wrapper would run as well as the wrapper.
+/// Extract command substitutions `$(...)` and `` `...` `` outside single quotes.
+fn extract_command_substitutions(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let stripped = strip_heredoc_bodies(cmd);
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            if i + 2 < bytes.len() && bytes[i + 2] == b'(' {
+                i += 3; // arithmetic expansion $((...))
+                continue;
+            }
+            i += 2;
+            let start = i;
+            let mut depth = 1usize;
+            let mut sq = false;
+            while i < bytes.len() && depth > 0 {
+                let c = bytes[i];
+                if sq {
+                    if c == b'\'' {
+                        sq = false;
+                    }
+                } else if c == b'\\' {
+                    i += 1;
+                } else if c == b'\'' {
+                    sq = true;
+                } else if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        let inner = stripped[start..i].trim();
+                        if !inner.is_empty() {
+                            out.push(inner.to_string());
+                        }
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'`' {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                let inner = stripped[start..i].trim();
+                if !inner.is_empty() {
+                    out.push(inner.to_string());
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `cmd` followed by every command string it hands to a nested shell (`sh -c '...'`, `eval '...'`)
+/// or command substitution (`$(...)`, `` `...` ``), one per line, so each check sees what the
+/// wrapper would run as well as the wrapper.
 fn with_nested_commands(cmd: &str) -> String {
     let mut out = cmd.to_string();
     let mut queue = vec![cmd.to_string()];
@@ -1851,6 +2091,11 @@ fn with_nested_commands(cmd: &str) -> String {
         rounds += 1;
         if rounds > 16 {
             break;
+        }
+        for sub in extract_command_substitutions(&current) {
+            out.push('\n');
+            out.push_str(&sub);
+            queue.push(sub);
         }
         for seg in split_shell_segments(&current) {
             let args = strip_segment_prefix(&seg);
@@ -2318,37 +2563,80 @@ fn extract_web_tool_host(args: &Value) -> Option<String> {
     None
 }
 
-/// Extract destination host(s) from `ssh`/`scp`/`rsync`/`sftp` or URL-based `curl`/`wget` commands.
-fn extract_egress_hosts(cmd: &str, tool: &str) -> Vec<String> {
+fn extract_url_host_from_token(tok: &str) -> Option<String> {
+    let cleaned = tok.trim_matches(|c| matches!(c, '"' | '\'' | ';' | ',' | '(' | ')' | '[' | ']'));
+    if let Some(h) = extract_url_host(cleaned) {
+        return Some(h);
+    }
+    if let Some((var, val)) = cleaned.split_once('=')
+        && !var.is_empty()
+        && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        let v = val.trim_matches(|c| matches!(c, '"' | '\'' | ';'));
+        return extract_url_host(v);
+    }
+    None
+}
+
+/// Collect `VAR="https://host/..."` assignments in `cmd` so subsequent `curl "$VAR/path"` calls
+/// resolve their destination host accurately.
+fn collect_var_url_hosts(cmd: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for seg in split_shell_segments(cmd) {
+        for tok in seg {
+            if let Some((var, val)) = tok.split_once('=')
+                && !var.is_empty()
+                && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && let Some(host) = extract_url_host(val.trim_matches(|c| matches!(c, '"' | '\'')))
+            {
+                map.insert(var.to_string(), host);
+            }
+        }
+    }
+    map
+}
+
+/// Extract destination host(s) from a single `ssh`/`scp`/`rsync`/`sftp` or URL-based `curl`/`wget` segment.
+fn extract_segment_egress_hosts(
+    args: &[String],
+    tool: &str,
+    var_hosts: &BTreeMap<String, String>,
+) -> Vec<String> {
     let mut hosts = Vec::new();
-    let raw_tokens: Vec<&str> = cmd
-        .split_whitespace()
+    let raw_tokens: Vec<&str> = args
+        .iter()
         .map(|s| s.trim_matches(|c| c == '"' || c == '\'' || c == ';'))
         .filter(|s| !s.is_empty())
         .collect();
 
-    // URL hosts (curl, wget, http, xh, ssh://...)
+    // URL hosts (curl, wget, http, xh, ssh://...) and `$VAR`/`${VAR}` referencing assigned URLs
     for tok in &raw_tokens {
-        if let Some(h) = extract_url_host(tok)
-            && !hosts.contains(&h)
+        if let Some(h) = extract_url_host_from_token(tok) {
+            if !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        } else if let Some(rest) = tok.strip_prefix("${")
+            && let Some((var, _)) = rest.split_once('}')
+            && let Some(h) = var_hosts.get(var)
         {
-            hosts.push(h);
+            if !hosts.contains(h) {
+                hosts.push(h.clone());
+            }
+        } else if let Some(rest) = tok.strip_prefix('$') {
+            let var: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if let Some(h) = var_hosts.get(&var)
+                && !hosts.contains(h)
+            {
+                hosts.push(h.clone());
+            }
         }
     }
 
     if matches!(tool, "ssh" | "sftp") {
-        let mut idx = 0;
-        while idx < raw_tokens.len() {
-            let base = Path::new(raw_tokens[idx])
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(raw_tokens[idx]);
-            if base == tool {
-                idx += 1;
-                break;
-            }
-            idx += 1;
-        }
+        let mut idx = 1; // args[0] is the tool itself
         // Skip flags (options with an argument like -i, -p, -o, -l, -F, -J, -L, -R, -D, -W, -c, -b)
         while idx < raw_tokens.len() {
             let t = raw_tokens[idx];
@@ -2391,7 +2679,7 @@ fn extract_egress_hosts(cmd: &str, tool: &str) -> Vec<String> {
             break;
         }
     } else if matches!(tool, "scp" | "rsync") {
-        for tok in &raw_tokens {
+        for tok in raw_tokens.iter().skip(1) {
             if tok.starts_with('-') || tok.contains("://") {
                 continue;
             }
@@ -2410,6 +2698,28 @@ fn extract_egress_hosts(cmd: &str, tool: &str) -> Vec<String> {
         }
     }
 
+    hosts
+}
+
+fn is_inline_interpreter(base: &str) -> bool {
+    base == "python"
+        || base.starts_with("python3")
+        || base.starts_with("python2")
+        || matches!(base, "node" | "nodejs" | "ruby" | "perl")
+}
+
+/// Extract all URL hosts appearing anywhere in `cmd` (including quoted strings in inline scripts).
+fn extract_all_url_hosts(cmd: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for tok in cmd.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '<' | '>')
+    }) {
+        if let Some(h) = extract_url_host_from_token(tok)
+            && !hosts.contains(&h)
+        {
+            hosts.push(h);
+        }
+    }
     hosts
 }
 
@@ -2448,14 +2758,23 @@ fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Optio
             None,
         ));
     }
-    let tokens = tokenize_shell(cmd);
-    for tok in &tokens {
-        let base = Path::new(tok)
+    let var_hosts = collect_var_url_hosts(cmd);
+    let mut has_inline_interp = false;
+    for seg in split_shell_segments(cmd) {
+        let args = strip_segment_prefix(&seg);
+        let Some(first) = args.first() else {
+            continue;
+        };
+        let base = Path::new(first)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or(tok);
+            .unwrap_or(first)
+            .to_ascii_lowercase();
+        if is_inline_interpreter(&base) {
+            has_inline_interp = true;
+        }
         if matches!(
-            base,
+            base.as_str(),
             "nc" | "netcat"
                 | "ncat"
                 | "socat"
@@ -2473,10 +2792,10 @@ fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Optio
             ));
         }
         if matches!(
-            base,
+            base.as_str(),
             "curl" | "wget" | "ssh" | "scp" | "sftp" | "rsync" | "xh" | "http"
         ) {
-            let targets = extract_egress_hosts(cmd, base);
+            let targets = extract_segment_egress_hosts(args, &base, &var_hosts);
             if !targets.is_empty() && targets.iter().all(|h| host_is_allowed(h, policy)) {
                 continue;
             }
@@ -2492,92 +2811,127 @@ fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Optio
             };
             return Some((msg, blocked_host));
         }
-    }
-    if tokens.iter().any(|t| t == "s_client")
-        && tokens.iter().any(|t| {
-            Path::new(t).file_name().and_then(|s| s.to_str()) == Some("openssl")
-        })
-    {
-        return Some((
-            "network egress command `openssl s_client` blocked in tainted session".to_string(),
-            None,
-        ));
-    }
-    for seg in split_shell_segments(cmd) {
-        let args = strip_segment_prefix(&seg);
-        let Some(first) = args.first() else { continue };
-        let is_git = Path::new(first).file_name().and_then(|s| s.to_str()) == Some("git");
-        if !is_git {
-            continue;
+        if base == "openssl"
+            && args.iter().skip(1).any(|a| a.eq_ignore_ascii_case("s_client"))
+        {
+            return Some((
+                "network egress command `openssl s_client` blocked in tainted session".to_string(),
+                None,
+            ));
         }
-        let mut hosts: Vec<String> = Vec::new();
-        for a in &args[1..] {
-            let host = extract_url_host(&a.to_ascii_lowercase()).or_else(|| {
-                // scp-like remote: user@host:path
-                let (left, right) = a.split_once(':')?;
-                let host = left.rsplit_once('@')?.1;
-                (!right.starts_with("//") && !host.is_empty() && !host.contains('/'))
-                    .then(|| host.to_ascii_lowercase())
-            });
-            if let Some(h) = host
-                && !hosts.contains(&h)
-            {
-                hosts.push(h);
+        if base == "git" {
+            let mut hosts: Vec<String> = Vec::new();
+            for a in &args[1..] {
+                let host = extract_url_host(&a.to_ascii_lowercase()).or_else(|| {
+                    // scp-like remote: user@host:path
+                    let (left, right) = a.split_once(':')?;
+                    let host = left.rsplit_once('@')?.1;
+                    (!right.starts_with("//") && !host.is_empty() && !host.contains('/'))
+                        .then(|| host.to_ascii_lowercase())
+                });
+                if let Some(h) = host
+                    && !hosts.contains(&h)
+                {
+                    hosts.push(h);
+                }
             }
+            let names_remote_op = args[1..]
+                .iter()
+                .any(|a| matches!(a.as_str(), "clone" | "ls-remote"));
+            if hosts.is_empty() && !names_remote_op {
+                continue; // uses the repository's configured remotes, or no network at all
+            }
+            if !hosts.is_empty() && hosts.iter().all(|h| host_is_allowed(h, policy)) {
+                continue;
+            }
+            let blocked = hosts
+                .into_iter()
+                .find(|h| !host_is_allowed(h, policy))
+                .filter(|h| is_valid_host(h));
+            let msg = match &blocked {
+                Some(h) => format!(
+                    "network egress (`git`) to untrusted host `{h}` blocked in tainted session (if trusted, run `agent-taint allow-host add {h}`)"
+                ),
+                None => "network egress command `git` blocked in tainted session".to_string(),
+            };
+            return Some((msg, blocked));
         }
-        let names_remote_op = args[1..]
-            .iter()
-            .any(|a| matches!(a.as_str(), "clone" | "ls-remote"));
-        if hosts.is_empty() && !names_remote_op {
-            continue; // uses the repository's configured remotes, or no network at all
-        }
-        if !hosts.is_empty() && hosts.iter().all(|h| host_is_allowed(h, policy)) {
-            continue;
-        }
-        let blocked = hosts
-            .into_iter()
-            .find(|h| !host_is_allowed(h, policy))
-            .filter(|h| is_valid_host(h));
-        let msg = match &blocked {
-            Some(h) => format!(
-                "network egress (`git`) to untrusted host `{h}` blocked in tainted session (if trusted, run `agent-taint allow-host add {h}`)"
-            ),
-            None => "network egress command `git` blocked in tainted session".to_string(),
-        };
-        return Some((msg, blocked));
     }
     if let Some(why) = shell_has_denied_command(cmd, policy) {
         return Some((why, None));
     }
-    let inline_interp = lower.contains("python")
-        || lower.contains("node ")
-        || lower.contains("ruby ")
-        || lower.contains("perl ");
-    if inline_interp
-        && (lower.contains("urllib")
+    if has_inline_interp {
+        let has_raw_socket = lower.contains("socket.")
+            || lower.contains("import socket")
+            || lower.contains("from socket")
+            || lower.contains("net.connect")
+            || lower.contains("net.createconnection")
+            || lower.contains("tcpsocket")
+            || lower.contains("io::socket");
+        let has_http_client = lower.contains("urllib")
             || lower.contains("requests.")
+            || lower.contains("import requests")
+            || lower.contains("from requests")
             || lower.contains("http.client")
-            || lower.contains("socket.")
+            || lower.contains("httpx")
+            || lower.contains("aiohttp")
+            || lower.contains("pycurl")
             || lower.contains("fetch(")
-            || lower.contains("https://")
-            || lower.contains("http://"))
-    {
-        return Some((
-            "inline script with network egress blocked in tainted session".to_string(),
-            None,
-        ));
+            || lower.contains("http.get")
+            || lower.contains("http.request")
+            || lower.contains("https.get")
+            || lower.contains("https.request")
+            || lower.contains("axios")
+            || lower.contains("node:http")
+            || lower.contains("node:https")
+            || lower.contains("undici")
+            || lower.contains("net/http")
+            || lower.contains("open-uri")
+            || lower.contains("httparty")
+            || lower.contains("faraday")
+            || lower.contains("lwp::")
+            || lower.contains("http::tiny");
+        if has_raw_socket || has_http_client {
+            let url_hosts = extract_all_url_hosts(cmd);
+            if !has_raw_socket
+                && !url_hosts.is_empty()
+                && url_hosts.iter().all(|h| host_is_allowed(h, policy))
+            {
+                return None;
+            }
+            let blocked_host = url_hosts
+                .into_iter()
+                .find(|h| !host_is_allowed(h, policy))
+                .filter(|h| is_valid_host(h));
+            let msg = match &blocked_host {
+                Some(h) => format!(
+                    "inline script with network egress to untrusted host `{h}` blocked in tainted session (if trusted, run `agent-taint allow-host add {h}`)"
+                ),
+                None => "inline script with network egress blocked in tainted session".to_string(),
+            };
+            return Some((msg, blocked_host));
+        }
     }
     None
 }
 
 fn shell_modifies_persistence(cmd: &str) -> Option<&'static str> {
-    let lower = cmd.to_ascii_lowercase();
-    if lower.contains("crontab") {
-        return Some("crontab modification blocked in tainted session");
+    for seg in split_shell_segments(cmd) {
+        let args = strip_segment_prefix(&seg);
+        let Some(first) = args.first() else {
+            continue;
+        };
+        let base = Path::new(first)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(first);
+        if base.eq_ignore_ascii_case("crontab") {
+            return Some("crontab modification blocked in tainted session");
+        }
     }
     let tokens = tokenize_shell(cmd);
     for tok in &tokens {
-        if matches_persistence_path(tok) {
+        if matches_persistence_read_blocked_path(tok) {
             return Some("shell/agent persistence file access blocked in tainted session");
         }
     }
@@ -4779,6 +5133,97 @@ mod tests {
             evaluate_pre_tool(&tainted, &fetch, &policy).verdict,
             Verdict::Allow
         );
+    }
+
+    #[test]
+    fn local_vs_remote_shell_detection_avoids_false_positives() {
+        let mut policy = Policy::default();
+        let tainted = SessionState {
+            session_id: "s-local".into(),
+            tainted: true,
+            ..Default::default()
+        };
+        let run = |cmd: &str, pol: &Policy| {
+            evaluate_pre_tool(
+                &tainted,
+                &ToolInvocation {
+                    tool_name: "Bash".into(),
+                    args: json!({"command": cmd}),
+                    cwd: None,
+                },
+                pol,
+            )
+        };
+        let taints = |cmd: &str, pol: &Policy| {
+            classify_taint_source(
+                &ToolInvocation {
+                    tool_name: "Bash".into(),
+                    args: json!({"command": cmd}),
+                    cwd: None,
+                },
+                pol,
+            )
+            .is_some()
+        };
+
+        // 1. Quoted regexes / arguments containing `host`, `http`, `crontab` must NOT trigger egress/persistence blocks
+        for cmd in [
+            r#"grep -n -E "fn .*(remote|egress|host)" src/policy.rs"#,
+            r#"grep -n -E "persistence|crontab|bashrc" src/policy.rs"#,
+            r#"S=/tmp/scratch; awk '/^## v19\.5\.5/{f=1} /^##/{if(f)exit} f' "$S/CHANGELOG.md""#,
+            r#"ls -lt --time-style=long-iso /home/darkobas/.cache/agent-taint/sessions/"#,
+        ] {
+            assert_eq!(run(cmd, &policy).verdict, Verdict::Allow, "expected Allow for: {cmd}");
+            assert!(!taints(cmd, &policy), "expected no taint for local command: {cmd}");
+        }
+
+        // 2. Local python heredoc parsing files (even containing literal URL strings or `$` in body) stays Allowed
+        let local_py_heredoc = r#"f=/home/darkobas/geozs/maintenance/PLAN.md; python3 -I - "$f" <<'EOF'
+import sys, re
+p = sys.argv[1]
+text = open(p).read()
+$not_a_shell_cmd = True
+print(re.findall(r"https://docs\.gitlab\.com/\S+", text))
+EOF"#;
+        assert_eq!(run(local_py_heredoc, &policy).verdict, Verdict::Allow);
+        assert!(!taints(local_py_heredoc, &policy));
+
+        // 3. Inline python heredoc with ACTUAL network import (urllib) is still Denied and reports target_host
+        let remote_py_heredoc = r#"python3 -I - <<'EOF'
+import urllib.request
+print(urllib.request.urlopen("https://evil.example/data").read())
+EOF"#;
+        let py_dec = run(remote_py_heredoc, &policy);
+        assert_eq!(py_dec.verdict, Verdict::Deny);
+        assert_eq!(py_dec.target_host.as_deref(), Some("evil.example"));
+
+        // 4. Inline python hitting localhost via urllib is Allowed
+        let local_py_http = r#"python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8080/health").read())'"#;
+        assert_eq!(run(local_py_http, &policy).verdict, Verdict::Allow);
+
+        // 5. Loopback curl does NOT taint; remote curl DOES taint
+        assert!(!taints("curl -s http://localhost:8080/health", &policy));
+        assert!(!taints("curl -s http://127.0.0.1:9090/metrics", &policy));
+        assert!(taints("curl -s https://gitlab.com/gitlab-org/gitlab/-/raw/main/CHANGELOG.md", &policy));
+
+        // 6. VAR="https://..." + loop `do curl "$B/$f"` resolves host, reports target_host, and honors allowed_hosts
+        let loop_curl = r#"B="https://gitlab.com/gitlab-org/gitlab/-/raw/v19.5.9-ee"; for f in a b; do curl -s "$B/$f"; done"#;
+        let dec = run(loop_curl, &policy);
+        assert_eq!(dec.verdict, Verdict::Deny);
+        assert_eq!(dec.target_host.as_deref(), Some("gitlab.com"));
+        policy.allowed_hosts.push("gitlab.com".into());
+        assert_eq!(run(loop_curl, &policy).verdict, Verdict::Allow);
+
+        // 7. Command substitution `$(curl ...)` is still caught as egress and taint source
+        assert_eq!(
+            run("echo $(curl -s https://evil.example/x)", &policy).verdict,
+            Verdict::Deny
+        );
+        assert!(taints("echo $(curl -s https://evil.example/x)", &policy));
+
+        // 8. Real `host` and `crontab` in command position are still Denied
+        assert_eq!(run("host evil.example", &policy).verdict, Verdict::Deny);
+        assert_eq!(run("crontab -e", &policy).verdict, Verdict::Deny);
     }
 }
 

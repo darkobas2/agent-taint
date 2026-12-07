@@ -1,5 +1,6 @@
 mod audit;
 mod discover;
+mod ebpf;
 mod hooks;
 mod install;
 mod policy;
@@ -119,10 +120,16 @@ enum Cmd {
     },
     /// Run a command inside an OS-level bubblewrap (`bwrap`) sandbox (no network, credentials hidden, secret env scrubbed)
     Sandbox {
-        /// Allow network access inside the sandbox (default: --unshare-net, no network)
+        /// Allow unrestricted network access inside the sandbox (default: --unshare-net, no network)
         #[arg(long)]
         allow_net: bool,
-        /// Print the generated `bwrap` command without executing it
+        /// Enforce a Linux kernel eBPF cgroup v2 per-host egress allowlist (repeatable, e.g. `--allow-host api.github.com`)
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+        /// Also include `allowed_hosts` from policy.json (and matching repo profile) in the eBPF egress allowlist
+        #[arg(long)]
+        allow_policy_hosts: bool,
+        /// Print the generated `bwrap` command (and eBPF allowlist) without executing it
         #[arg(long)]
         print: bool,
         /// Command and arguments to execute inside the sandbox (pass after `--`)
@@ -136,15 +143,26 @@ enum Cmd {
         /// Also block network access inside the jail (useful for local-model agents)
         #[arg(long)]
         no_net: bool,
+        /// Enforce a Linux kernel eBPF cgroup v2 per-host egress allowlist (repeatable, e.g. `--allow-host api.anthropic.com`)
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+        /// Also include `allowed_hosts` from policy.json (and matching repo profile) in the eBPF egress allowlist
+        #[arg(long)]
+        allow_policy_hosts: bool,
         /// Expose repo-local .env* files inside the jail (default: masked with /dev/null)
         #[arg(long)]
         expose_env: bool,
-        /// Print the generated sandbox command without executing it
+        /// Print the generated sandbox command (and eBPF allowlist) without executing it
         #[arg(long)]
         print: bool,
         /// Extra arguments passed to the wrapped harness (pass after `--`)
         #[arg(last = true)]
         args: Vec<String>,
+    },
+    /// Check Linux kernel eBPF cgroup v2 per-host egress readiness
+    Ebpf {
+        #[command(subcommand)]
+        action: EbpfAction,
     },
     /// Discover local MCP servers and ~/.ssh/config hosts for easier onboarding
     Discover {
@@ -415,6 +433,16 @@ enum AllowCmdAction {
     },
     /// List configured `allow_commands` prefixes (global + current project)
     List,
+}
+
+#[derive(Subcommand)]
+enum EbpfAction {
+    /// Probe cgroup v2 mount, writable cgroup parent, and CAP_BPF/CAP_NET_ADMIN capabilities
+    Check {
+        /// Output diagnostics as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -977,16 +1005,69 @@ fn real_main() -> Result<ExitCode> {
         }
         Cmd::Sandbox {
             allow_net,
+            mut allow_hosts,
+            allow_policy_hosts,
             print,
             cmd,
-        } => run_sandbox(allow_net, print, &cmd),
+        } => {
+            if allow_policy_hosts {
+                let pol = load_policy(&policy_path)?;
+                let cwd = std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string());
+                let effective = pol.effective_for_cwd(cwd.as_deref());
+                allow_hosts.extend(effective.allowed_hosts.iter().cloned());
+            }
+            run_sandbox(allow_net, &allow_hosts, print, &cmd)
+        }
         Cmd::Wrap {
             harness,
             no_net,
+            mut allow_hosts,
+            allow_policy_hosts,
             expose_env,
             print,
             args,
-        } => run_wrap(&harness, no_net, expose_env, print, &args),
+        } => {
+            if allow_policy_hosts {
+                let pol = load_policy(&policy_path)?;
+                let cwd = std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string());
+                let effective = pol.effective_for_cwd(cwd.as_deref());
+                allow_hosts.extend(effective.allowed_hosts.iter().cloned());
+            }
+            run_wrap(&harness, no_net, expose_env, &allow_hosts, print, &args)
+        }
+        Cmd::Ebpf { action } => match action {
+            EbpfAction::Check { json } => {
+                let diag = ebpf::check_support();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&diag)?);
+                } else {
+                    println!("Linux eBPF Per-Host Egress Check:");
+                    println!("  OS supported:           {}", diag.supported_os);
+                    println!("  cgroup v2 mounted:      {}", diag.cgroup_v2_mounted);
+                    println!(
+                        "  Writable cgroup parent: {}",
+                        diag.writable_cgroup_parent.as_deref().unwrap_or("none")
+                    );
+                    println!("  BPF syscall available:  {}", diag.bpf_syscall_available);
+                    if let Some(err) = &diag.bpf_error {
+                        println!("  BPF probe error:        {err}");
+                    }
+                    println!("  Ready:                  {}", diag.ready);
+                    if let Some(hint) = &diag.remediation {
+                        println!("\nNext step:\n  {hint}");
+                    }
+                }
+                Ok(if diag.ready {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                })
+            }
+        },
         Cmd::Discover {
             apply_local_mcp,
             apply_ssh,

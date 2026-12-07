@@ -295,6 +295,10 @@ pub struct ReviewSummary {
     pub other_taints: Vec<TaintSourceItem>,
     pub blocked_hosts: Vec<CountItem>,
     pub blocked_gh_api_prefixes: Vec<CountItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub asked_commands: Vec<CountItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub strict_shell_commands: Vec<CountItem>,
     pub other_blocks: Vec<BlockItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skill_activity: Vec<SkillActivityItem>,
@@ -330,11 +334,56 @@ fn extract_suggested_gh_api_prefix(reason: &str) -> Option<String> {
     }
 }
 
+fn extract_asked_command(reason: &str) -> Option<String> {
+    let marker = "command `";
+    let idx = reason.find(marker)?;
+    let rest = &reason[idx + marker.len()..];
+    let end = rest.find('`')?;
+    let after = &rest[end + 1..];
+    if !after.contains("requires confirmation in tainted session") {
+        return None;
+    }
+    let cmd = rest[..end].trim();
+    if cmd.is_empty() {
+        None
+    } else {
+        Some(cmd.to_string())
+    }
+}
+
+fn extract_strict_shell_command(reason: &str, detail: Option<&str>) -> Option<String> {
+    if !reason.contains("shell command not in allow_commands") {
+        return None;
+    }
+    let cmdline = detail?.trim();
+    // Walk tokens of the first segment to find the leading executable name (skipping env assignments).
+    for tok in cmdline.split_whitespace() {
+        if matches!(tok, "&&" | "||" | ";" | "|") {
+            break;
+        }
+        if tok.contains('=') && !tok.starts_with('-') {
+            continue;
+        }
+        let clean = tok.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')'));
+        if clean.is_empty() || clean.starts_with('$') || clean.starts_with('-') {
+            return None;
+        }
+        let base = clean.rsplit('/').next().unwrap_or(clean);
+        if base.is_empty() {
+            return None;
+        }
+        return Some(base.to_string());
+    }
+    None
+}
+
 pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
     let mut mcp_counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
     let mut other_taints: BTreeMap<(String, String), (usize, Vec<String>)> = BTreeMap::new();
     let mut host_counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
     let mut gh_api_counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    let mut asked_cmd_counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    let mut strict_cmd_counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
     #[derive(Default)]
     struct SkillAgg {
         events: usize,
@@ -407,6 +456,18 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
                 if let Some(ref c) = short_cwd {
                     slot.1.insert(c.clone());
                 }
+            } else if let Some(cmd) = extract_asked_command(&e.reason) {
+                let slot = asked_cmd_counts.entry(cmd).or_default();
+                slot.0 += 1;
+                if let Some(ref c) = short_cwd {
+                    slot.1.insert(c.clone());
+                }
+            } else if let Some(cmd) = extract_strict_shell_command(&e.reason, e.detail.as_deref()) {
+                let slot = strict_cmd_counts.entry(cmd).or_default();
+                slot.0 += 1;
+                if let Some(ref c) = short_cwd {
+                    slot.1.insert(c.clone());
+                }
             } else {
                 let reason = normalize_block_reason(&e.reason);
                 let slot = other_blocks
@@ -447,6 +508,22 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
             })
             .collect(),
         blocked_gh_api_prefixes: gh_api_counts
+            .into_iter()
+            .map(|(value, (count, projects))| CountItem {
+                value,
+                count,
+                projects: projects.into_iter().collect(),
+            })
+            .collect(),
+        asked_commands: asked_cmd_counts
+            .into_iter()
+            .map(|(value, (count, projects))| CountItem {
+                value,
+                count,
+                projects: projects.into_iter().collect(),
+            })
+            .collect(),
+        strict_shell_commands: strict_cmd_counts
             .into_iter()
             .map(|(value, (count, projects))| CountItem {
                 value,
@@ -539,6 +616,32 @@ pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
             let _ = writeln!(
                 out,
                 "  {} ({}x){}  ->  agent-taint allow-gh-api add {}",
+                item.value, item.count, proj, item.value
+            );
+        }
+        out.push('\n');
+    }
+
+    if !summary.asked_commands.is_empty() {
+        let _ = writeln!(out, "Asked commands (`ask_commands` prompts):");
+        for item in &summary.asked_commands {
+            let proj = format_projects_tag(&item.projects);
+            let _ = writeln!(
+                out,
+                "  {} ({}x){}  ->  agent-taint review -i",
+                item.value, item.count, proj
+            );
+        }
+        out.push('\n');
+    }
+
+    if !summary.strict_shell_commands.is_empty() {
+        let _ = writeln!(out, "Strict-shell unallowed commands:");
+        for item in &summary.strict_shell_commands {
+            let proj = format_projects_tag(&item.projects);
+            let _ = writeln!(
+                out,
+                "  {} ({}x){}  ->  agent-taint allow-cmd add \"{}\"",
                 item.value, item.count, proj, item.value
             );
         }
@@ -685,6 +788,8 @@ pub fn run_interactive_review(
         Mcp,
         Host,
         GhApi,
+        AskedCmd,
+        StrictCmd,
     }
     struct Candidate {
         kind: Kind,
@@ -736,11 +841,39 @@ pub fn run_interactive_review(
             });
         }
     }
+    for c in summary.asked_commands {
+        if eff
+            .ask_commands
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(&c.value))
+        {
+            candidates.push(Candidate {
+                kind: Kind::AskedCmd,
+                value: c.value,
+                count: c.count,
+                projects: c.projects,
+            });
+        }
+    }
+    for c in summary.strict_shell_commands {
+        if !eff
+            .allow_commands
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(&c.value))
+        {
+            candidates.push(Candidate {
+                kind: Kind::StrictCmd,
+                value: c.value,
+                count: c.count,
+                projects: c.projects,
+            });
+        }
+    }
     candidates.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
 
     if candidates.is_empty() {
         println!(
-            "All recurring MCPs, hosts, and `gh api` prefixes in audit.jsonl are already allowed."
+            "All recurring MCPs, hosts, `gh api` prefixes, and commands in audit.jsonl are already configured."
         );
         return Ok(());
     }
@@ -760,6 +893,12 @@ pub fn run_interactive_review(
             Kind::Mcp => "MCP server",
             Kind::Host => "Host",
             Kind::GhApi => "gh api prefix",
+            Kind::AskedCmd => "Asked command",
+            Kind::StrictCmd => "Strict-shell command",
+        };
+        let prompt_verb = match cand.kind {
+            Kind::AskedCmd => "Stop asking?",
+            _ => "Allow?",
         };
         let proj_tag = format_projects_tag(&cand.projects);
         println!("  {kind_label} `{}` ({}x){proj_tag}", cand.value, cand.count);
@@ -767,11 +906,11 @@ pub fn run_interactive_review(
             .or_else(|| cand.projects.first().map(String::as_str));
         if let Some(proj) = candidate_project {
             print!(
-                "  Allow? [p]roject ({}) / [g]lobal / [s]kip / [q]uit [s]: ",
+                "  {prompt_verb} [p]roject ({}) / [g]lobal / [s]kip / [q]uit [s]: ",
                 shorten_home(proj)
             );
         } else {
-            print!("  Allow? [g]lobal / [s]kip / [q]uit [s]: ");
+            print!("  {prompt_verb} [g]lobal / [s]kip / [q]uit [s]: ");
         }
         io::stdout().flush()?;
 
@@ -801,44 +940,81 @@ pub fn run_interactive_review(
         let val = cand.value.clone();
         let kind = cand.kind;
         let scope_clone = target_scope.clone();
-        update_policy(policy_path, |pol| {
-            let list = match (kind, &scope_clone) {
-                (Kind::Mcp, Some(repo)) => {
-                    &mut pol
-                        .repo_profiles
-                        .entry(repo.clone())
-                        .or_default()
-                        .trusted_mcp_prefixes
+        update_policy(policy_path, |pol| match (kind, &scope_clone) {
+            (Kind::AskedCmd, Some(repo)) => {
+                let prof = pol.repo_profiles.entry(repo.clone()).or_default();
+                let prev_ask_len = prof.ask_commands.len();
+                prof.ask_commands
+                    .retain(|x| !x.eq_ignore_ascii_case(&val));
+                let mut changed = prof.ask_commands.len() != prev_ask_len;
+                if !prof
+                    .skip_ask_commands
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&val))
+                {
+                    prof.skip_ask_commands.push(val);
+                    changed = true;
                 }
-                (Kind::Mcp, None) => &mut pol.trusted_mcp_prefixes,
-                (Kind::Host, Some(repo)) => {
-                    &mut pol
-                        .repo_profiles
-                        .entry(repo.clone())
-                        .or_default()
-                        .allowed_hosts
+                Ok((changed, ()))
+            }
+            (Kind::AskedCmd, None) => {
+                let prev_len = pol.ask_commands.len();
+                pol.ask_commands
+                    .retain(|x| !x.eq_ignore_ascii_case(&val));
+                Ok((pol.ask_commands.len() != prev_len, ()))
+            }
+            _ => {
+                let list = match (kind, &scope_clone) {
+                    (Kind::Mcp, Some(repo)) => {
+                        &mut pol
+                            .repo_profiles
+                            .entry(repo.clone())
+                            .or_default()
+                            .trusted_mcp_prefixes
+                    }
+                    (Kind::Mcp, None) => &mut pol.trusted_mcp_prefixes,
+                    (Kind::Host, Some(repo)) => {
+                        &mut pol
+                            .repo_profiles
+                            .entry(repo.clone())
+                            .or_default()
+                            .allowed_hosts
+                    }
+                    (Kind::Host, None) => &mut pol.allowed_hosts,
+                    (Kind::GhApi, Some(repo)) => {
+                        &mut pol
+                            .repo_profiles
+                            .entry(repo.clone())
+                            .or_default()
+                            .allowed_gh_api_prefixes
+                    }
+                    (Kind::GhApi, None) => &mut pol.allowed_gh_api_prefixes,
+                    (Kind::StrictCmd, Some(repo)) => {
+                        &mut pol
+                            .repo_profiles
+                            .entry(repo.clone())
+                            .or_default()
+                            .allow_commands
+                    }
+                    (Kind::StrictCmd, None) => &mut pol.allow_commands,
+                    (Kind::AskedCmd, _) => unreachable!(),
+                };
+                if !list.iter().any(|x| x.eq_ignore_ascii_case(&val)) {
+                    list.push(val);
+                    Ok((true, ()))
+                } else {
+                    Ok((false, ()))
                 }
-                (Kind::Host, None) => &mut pol.allowed_hosts,
-                (Kind::GhApi, Some(repo)) => {
-                    &mut pol
-                        .repo_profiles
-                        .entry(repo.clone())
-                        .or_default()
-                        .allowed_gh_api_prefixes
-                }
-                (Kind::GhApi, None) => &mut pol.allowed_gh_api_prefixes,
-            };
-            if !list.iter().any(|x| x.eq_ignore_ascii_case(&val)) {
-                list.push(val);
-                Ok((true, ()))
-            } else {
-                Ok((false, ()))
             }
         })?;
         approved += 1;
+        let done_verb = match kind {
+            Kind::AskedCmd => "Stopped asking",
+            _ => "Allowed",
+        };
         match target_scope {
-            Some(repo) => println!("  -> Allowed for project `{}`\n", shorten_home(&repo)),
-            None => println!("  -> Allowed globally\n"),
+            Some(repo) => println!("  -> {done_verb} for project `{}`\n", shorten_home(&repo)),
+            None => println!("  -> {done_verb} globally\n"),
         }
     }
 
@@ -1027,5 +1203,55 @@ mod tests {
             format_startup_nudge(Path::new("/tmp/a.jsonl"), &entries, &pol, Some("/tmp/proj"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn summarize_review_extracts_asked_and_strict_shell_commands() {
+        let entries = vec![
+            AuditEntry {
+                timestamp_unix: 1,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "ask".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint: command `ansible-playbook` requires confirmation in tainted session".into(),
+                cwd: Some("/tmp/ansible".into()),
+                detail: Some("ansible-playbook -i inventory site.yml".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+            AuditEntry {
+                timestamp_unix: 2,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "ask".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint (strict): shell command not in allow_commands requires confirmation".into(),
+                cwd: Some("/tmp/repo".into()),
+                detail: Some("FOO=1 /usr/bin/jq .foo bar.json".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+        ];
+        let summary = summarize_review(Path::new("/tmp/a.jsonl"), &entries);
+        assert_eq!(summary.asked_commands.len(), 1);
+        assert_eq!(summary.asked_commands[0].value, "ansible-playbook");
+        assert_eq!(summary.strict_shell_commands.len(), 1);
+        assert_eq!(summary.strict_shell_commands[0].value, "jq");
+        assert!(summary.other_blocks.is_empty());
+
+        let formatted = format_review(Path::new("/tmp/a.jsonl"), &entries);
+        assert!(formatted.contains("Asked commands (`ask_commands` prompts):"));
+        assert!(formatted.contains("ansible-playbook (1x)"));
+        assert!(formatted.contains("Strict-shell unallowed commands:"));
+        assert!(formatted.contains("agent-taint allow-cmd add \"jq\""));
     }
 }

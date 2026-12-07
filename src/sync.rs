@@ -1157,6 +1157,7 @@ pub fn run_sync(
             "agent_taint_version": env!("CARGO_PKG_VERSION"),
             "policy_version": env.version,
             "harnesses": report.installed_harnesses,
+            "unhooked_harnesses": report.unhooked_harnesses,
             "mcp_servers": mcp_servers,
             "ssh_hosts": report.ssh_hosts,
         });

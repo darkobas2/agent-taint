@@ -14,6 +14,13 @@ pub struct DiscoveryReport {
     pub remote_mcps: BTreeSet<String>,
     pub ssh_hosts: BTreeSet<String>,
     pub installed_harnesses: BTreeSet<String>,
+    pub unhooked_harnesses: BTreeSet<String>,
+}
+
+fn file_contains(path: &Path, needle: &str) -> bool {
+    fs::read_to_string(path)
+        .map(|s| s.contains(needle))
+        .unwrap_or(false)
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -131,15 +138,31 @@ pub fn discover_local() -> Result<DiscoveryReport> {
     );
     scan_ssh_config(&home.join(".ssh").join("config"), &mut report);
 
-    if home.join(".claude").join("settings.json").exists() {
+    let claude_hooked = file_contains(&home.join(".claude").join("settings.json"), "agent-taint hook ")
+        || file_contains(Path::new("/etc/claude-code/managed-settings.json"), "agent-taint hook ")
+        || file_contains(
+            Path::new("/Library/Application Support/ClaudeCode/managed-settings.json"),
+            "agent-taint hook ",
+        );
+    if claude_hooked {
         report.installed_harnesses.insert("claude".into());
+    } else if home.join(".claude").exists() || home.join(".claude.json").exists() {
+        report.unhooked_harnesses.insert("claude".into());
     }
-    if home.join(".cursor").join("hooks.json").exists() {
+
+    let cursor_hooked = file_contains(&home.join(".cursor").join("hooks.json"), "agent-taint hook ");
+    if cursor_hooked {
         report.installed_harnesses.insert("cursor".into());
+    } else if home.join(".cursor").exists() {
+        report.unhooked_harnesses.insert("cursor".into());
     }
+
     if home.join(".copilot").join("hooks").join("agent-taint.json").exists() {
         report.installed_harnesses.insert("vscode".into());
+    } else if home.join(".copilot").exists() || home.join(".vscode").exists() {
+        report.unhooked_harnesses.insert("vscode".into());
     }
+
     if home
         .join(".gemini")
         .join("config")
@@ -148,7 +171,10 @@ pub fn discover_local() -> Result<DiscoveryReport> {
         .exists()
     {
         report.installed_harnesses.insert("agy".into());
+    } else if home.join(".gemini").join("antigravity").exists() {
+        report.unhooked_harnesses.insert("agy".into());
     }
+
     if home
         .join(".config")
         .join("opencode")
@@ -157,6 +183,8 @@ pub fn discover_local() -> Result<DiscoveryReport> {
         .exists()
     {
         report.installed_harnesses.insert("opencode".into());
+    } else if home.join(".config").join("opencode").exists() {
+        report.unhooked_harnesses.insert("opencode".into());
     }
 
     Ok(report)

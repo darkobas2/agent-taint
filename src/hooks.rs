@@ -290,6 +290,33 @@ pub fn detect_skill_activation(inv: &ToolInvocation) -> Option<String> {
     None
 }
 
+/// Shell-quote a command string with POSIX single quotes so it can be passed safely to `sh -c`.
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Build a Claude Code `PreToolUse` JSON response with `updatedInput` that wraps an allowed
+/// `Bash` command inside `agent-taint sandbox -- sh -c '...'` when a session is tainted.
+pub fn build_claude_sandbox_rewrite(inv: &ToolInvocation) -> Option<Value> {
+    if !inv.tool_name.eq_ignore_ascii_case("bash") {
+        return None;
+    }
+    let cmd = inv.args.get("command").and_then(Value::as_str)?.trim();
+    if cmd.is_empty() || cmd.starts_with("agent-taint sandbox ") {
+        return None;
+    }
+    let wrapped = format!("agent-taint sandbox -- sh -c {}", posix_single_quote(cmd));
+    let mut updated = inv.args.as_object()?.clone();
+    updated.insert("command".to_string(), json!(wrapped));
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": Value::Object(updated)
+        }
+    }))
+}
+
 pub fn run_hook(
     harness: HookHarness,
     phase: HookPhase,
@@ -536,7 +563,16 @@ pub fn run_hook(
                     ExitCode::SUCCESS
                 }
                 HookHarness::Claude => match decision.verdict {
-                    Verdict::Allow => ExitCode::SUCCESS,
+                    Verdict::Allow => {
+                        if policy.auto_sandbox_on_taint
+                            && (state.tainted || state.secrets_accessed)
+                            && !is_audit_only
+                            && let Some(out) = build_claude_sandbox_rewrite(&inv)
+                        {
+                            println!("{out}");
+                        }
+                        ExitCode::SUCCESS
+                    }
                     Verdict::Ask => {
                         let out = json!({
                             "hookSpecificOutput": {
@@ -720,5 +756,39 @@ mod tests {
             cwd: None,
         };
         assert!(detect_skill_activation(&regular_read).is_none());
+    }
+
+    #[test]
+    fn claude_sandbox_rewrite_wraps_bash_and_escapes_quotes() {
+        let bash_inv = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "echo 'hi' && cargo test", "timeout": 120}),
+            cwd: Some("/work/app".into()),
+        };
+        let out = build_claude_sandbox_rewrite(&bash_inv).expect("should rewrite Bash");
+        let hso = &out["hookSpecificOutput"];
+        assert_eq!(hso["hookEventName"], "PreToolUse");
+        assert_eq!(hso["permissionDecision"], "allow");
+        assert_eq!(
+            hso["updatedInput"]["command"],
+            "agent-taint sandbox -- sh -c 'echo '\\''hi'\\'' && cargo test'"
+        );
+        assert_eq!(hso["updatedInput"]["timeout"], 120);
+
+        // Does not double-wrap already sandboxed commands
+        let already = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "agent-taint sandbox -- cargo test"}),
+            cwd: None,
+        };
+        assert!(build_claude_sandbox_rewrite(&already).is_none());
+
+        // Does not touch non-Bash tools
+        let read_inv = ToolInvocation {
+            tool_name: "Read".into(),
+            args: json!({"file_path": "src/main.rs"}),
+            cwd: None,
+        };
+        assert!(build_claude_sandbox_rewrite(&read_inv).is_none());
     }
 }

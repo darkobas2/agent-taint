@@ -10,6 +10,7 @@ dependencies = [
  "base64",
  "clap",
  "ed25519-dalek",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

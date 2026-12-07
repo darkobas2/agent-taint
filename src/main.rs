@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::audit::{print_nudge, print_review, run_interactive_review};
 use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
-use crate::install::{Harness, install_harness, run_interactive_setup};
+use crate::install::{Harness, install_harness, install_system_managed, run_interactive_setup};
 use crate::policy::{
     Policy, PolicyMode, default_policy_path, fleet_policy_path_for, load_policy, save_policy,
     update_policy,
@@ -169,7 +169,7 @@ enum Cmd {
     },
     /// Run the interactive guided setup walkthrough to configure mode, folders, MCPs, and hosts
     Setup,
-    /// Install user-level PreToolUse + PostToolUse hooks and /taint-review, /taint-setup commands
+    /// Install user-level (or --system managed) PreToolUse + PostToolUse hooks and /taint-review, /taint-setup commands
     Install {
         /// Target AI coding harness
         #[arg(value_enum)]
@@ -177,6 +177,15 @@ enum Cmd {
         /// Enable --strict mode in the installed hooks
         #[arg(long)]
         strict: bool,
+        /// Enable taint-triggered auto-sandboxing (`auto_sandbox_on_taint: true`) for Claude Code Bash commands
+        #[arg(long)]
+        auto_sandbox: bool,
+        /// Install root-owned system-wide managed settings (e.g. /etc/claude-code/managed-settings.json with allowManagedHooksOnly: true)
+        #[arg(long)]
+        system: bool,
+        /// Custom output path for --system managed settings (useful for MDM template generation)
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
         /// Skip the interactive guided setup wizard after installing
         #[arg(long)]
         no_setup: bool,
@@ -1018,9 +1027,16 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Install {
             harness,
             strict,
+            auto_sandbox,
+            system,
+            output,
             no_setup,
         } => {
-            install_harness(harness, strict, &policy_path, no_setup)?;
+            if system {
+                install_system_managed(harness, strict, output.as_deref())?;
+            } else {
+                install_harness(harness, strict, auto_sandbox, &policy_path, no_setup)?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Enroll {

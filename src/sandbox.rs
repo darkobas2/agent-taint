@@ -4,6 +4,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, Result, bail};
 
 use crate::ebpf::EgressAllowlist;
+use crate::proxy::LocalEgressProxy;
 
 const HIDDEN_HOME_DIRS: &[&str] = &[
     ".ssh",
@@ -668,24 +669,28 @@ pub fn run_wrap(
     no_net: bool,
     expose_env: bool,
     allow_hosts: &[String],
+    proxy_egress: bool,
     print_only: bool,
     extra_args: &[String],
 ) -> Result<ExitCode> {
-    if no_net && !allow_hosts.is_empty() {
-        bail!("--no-net cannot be combined with --allow-host / --allow-policy-hosts");
+    if no_net && (!allow_hosts.is_empty() || proxy_egress) {
+        bail!("--no-net cannot be combined with --allow-host / --allow-policy-hosts / --proxy-egress");
+    }
+    if proxy_egress && allow_hosts.is_empty() {
+        bail!("--proxy-egress requires at least one --allow-host or --allow-policy-hosts");
     }
 
     let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
     let cwd = std::env::current_dir().context("reading current directory")?;
     let allow_net = !no_net;
 
-    let ebpf_allowlist = if allow_hosts.is_empty() {
+    let ebpf_allowlist = if allow_hosts.is_empty() || proxy_egress {
         None
     } else {
         let al = EgressAllowlist::resolve(allow_hosts)?;
         if !al.skipped_wildcards.is_empty() && !print_only {
             eprintln!(
-                "agent-taint: eBPF per-host egress skipped wildcard host(s) (specify concrete hostnames): {}",
+                "agent-taint: eBPF per-host egress skipped wildcard host(s) (use --proxy-egress for wildcard domains): {}",
                 al.skipped_wildcards.join(", ")
             );
         }
@@ -700,7 +705,9 @@ pub fn run_wrap(
     {
         let profile = build_wrap_seatbelt_profile(&home, &cwd, harness, allow_net, expose_env);
         if print_only {
-            if let Some(al) = &ebpf_allowlist {
+            if proxy_egress {
+                println!("# Local SNI/HTTP CONNECT egress proxy (hosts: {})", allow_hosts.join(", "));
+            } else if let Some(al) = &ebpf_allowlist {
                 println!("{}", al.describe());
             }
             println!("sandbox-exec -p '{profile}' {}", cmd.join(" "));
@@ -708,13 +715,26 @@ pub fn run_wrap(
         }
         if ebpf_allowlist.is_some() {
             bail!(
-                "--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2 (on macOS, use `--no-net` or hook-level `allowed_hosts`)"
+                "--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2 (on macOS, pass `--proxy-egress` alongside `--allow-host`, or use `--no-net`)"
             );
         }
+        let _proxy_guard = if proxy_egress {
+            Some(LocalEgressProxy::start(allow_hosts.to_vec())?)
+        } else {
+            None
+        };
         let mut command = Command::new("sandbox-exec");
         command.arg("-p").arg(&profile).args(&cmd);
         for var in WRAP_SCRUBBED_ENV_VARS {
             command.env_remove(var);
+        }
+        if let Some(p) = &_proxy_guard {
+            let url = p.proxy_url();
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                command.env(k, &url);
+            }
+            command.env("NO_PROXY", "localhost,127.0.0.1,::1");
+            command.env("no_proxy", "localhost,127.0.0.1,::1");
         }
         let status = command
             .status()
@@ -728,12 +748,20 @@ pub fn run_wrap(
         let bwrap_args =
             build_wrap_bwrap_args(&home, &cwd, harness, allow_net, expose_env, &cmd);
         if print_only {
-            if let Some(al) = &ebpf_allowlist {
+            if proxy_egress {
+                println!("# Local SNI/HTTP CONNECT egress proxy (hosts: {})", allow_hosts.join(", "));
+            } else if let Some(al) = &ebpf_allowlist {
                 println!("{}", al.describe());
             }
             println!("bwrap {}", bwrap_args.join(" "));
             return Ok(ExitCode::SUCCESS);
         }
+
+        let _proxy_guard = if proxy_egress {
+            Some(LocalEgressProxy::start(allow_hosts.to_vec())?)
+        } else {
+            None
+        };
 
         #[cfg(target_os = "linux")]
         let _ebpf_guard = match &ebpf_allowlist {
@@ -745,11 +773,19 @@ pub fn run_wrap(
 
         #[cfg(not(target_os = "linux"))]
         if ebpf_allowlist.is_some() {
-            bail!("--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2");
+            bail!("--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2 (use `--proxy-egress` on non-Linux)");
         }
 
         let mut bwrap_cmd = Command::new("bwrap");
         bwrap_cmd.args(&bwrap_args);
+        if let Some(p) = &_proxy_guard {
+            let url = p.proxy_url();
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                bwrap_cmd.env(k, &url);
+            }
+            bwrap_cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+            bwrap_cmd.env("no_proxy", "localhost,127.0.0.1,::1");
+        }
         #[cfg(target_os = "linux")]
         if let Some(procs_fd) = ebpf_procs_fd {
             use std::os::unix::process::CommandExt;
@@ -781,6 +817,14 @@ pub fn run_wrap(
                     for var in WRAP_SCRUBBED_ENV_VARS {
                         command.env_remove(var);
                     }
+                    if let Some(p) = &_proxy_guard {
+                        let url = p.proxy_url();
+                        for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                            command.env(k, &url);
+                        }
+                        command.env("NO_PROXY", "localhost,127.0.0.1,::1");
+                        command.env("no_proxy", "localhost,127.0.0.1,::1");
+                    }
                     unsafe {
                         command.pre_exec(move || {
                             if let Some(procs_fd) = ebpf_procs_fd {
@@ -811,11 +855,15 @@ pub fn run_wrap(
 pub fn run_sandbox(
     allow_net: bool,
     allow_hosts: &[String],
+    proxy_egress: bool,
     print_only: bool,
     cmd: &[String],
 ) -> Result<ExitCode> {
     if cmd.is_empty() {
         bail!("pass a command to run inside the sandbox, e.g. `agent-taint sandbox -- cargo test`");
+    }
+    if proxy_egress && allow_hosts.is_empty() {
+        bail!("--proxy-egress requires at least one --allow-host or --allow-policy-hosts");
     }
 
     let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
@@ -831,27 +879,27 @@ pub fn run_sandbox(
         );
     }
 
-    let ebpf_allowlist = if allow_hosts.is_empty() {
+    let ebpf_allowlist = if allow_hosts.is_empty() || proxy_egress {
         None
     } else {
         let al = EgressAllowlist::resolve(allow_hosts)?;
         if !al.skipped_wildcards.is_empty() && !print_only {
             eprintln!(
-                "agent-taint: eBPF per-host egress skipped wildcard host(s) (specify concrete hostnames): {}",
+                "agent-taint: eBPF per-host egress skipped wildcard host(s) (use --proxy-egress for wildcard domains): {}",
                 al.skipped_wildcards.join(", ")
             );
         }
         Some(al)
     };
-    // When eBPF per-host filtering is active, keep the network namespace shared so the
-    // cgroup v2 eBPF socket filter enforces the per-host allowlist instead of blocking all sockets.
-    let effective_allow_net = allow_net || ebpf_allowlist.is_some();
+    let effective_allow_net = allow_net || ebpf_allowlist.is_some() || proxy_egress;
 
     #[cfg(target_os = "macos")]
     {
         let profile = build_seatbelt_profile(&home, &cwd, effective_allow_net);
         if print_only {
-            if let Some(al) = &ebpf_allowlist {
+            if proxy_egress {
+                println!("# Local SNI/HTTP CONNECT egress proxy (hosts: {})", allow_hosts.join(", "));
+            } else if let Some(al) = &ebpf_allowlist {
                 println!("{}", al.describe());
             }
             println!("sandbox-exec -p '{profile}' {}", cmd.join(" "));
@@ -859,13 +907,26 @@ pub fn run_sandbox(
         }
         if ebpf_allowlist.is_some() {
             bail!(
-                "--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2 (on macOS, use default Seatbelt network deny or hook-level `allowed_hosts`)"
+                "--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2 (on macOS, pass `--proxy-egress` alongside `--allow-host`)"
             );
         }
+        let _proxy_guard = if proxy_egress {
+            Some(LocalEgressProxy::start(allow_hosts.to_vec())?)
+        } else {
+            None
+        };
         let mut command = Command::new("sandbox-exec");
         command.arg("-p").arg(&profile).args(cmd);
         for var in SCRUBBED_ENV_VARS {
             command.env_remove(var);
+        }
+        if let Some(p) = &_proxy_guard {
+            let url = p.proxy_url();
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                command.env(k, &url);
+            }
+            command.env("NO_PROXY", "localhost,127.0.0.1,::1");
+            command.env("no_proxy", "localhost,127.0.0.1,::1");
         }
         let status = command
             .status()
@@ -879,12 +940,20 @@ pub fn run_sandbox(
         let bwrap_args = build_bwrap_args(&home, &cwd, effective_allow_net, cmd);
 
         if print_only {
-            if let Some(al) = &ebpf_allowlist {
+            if proxy_egress {
+                println!("# Local SNI/HTTP CONNECT egress proxy (hosts: {})", allow_hosts.join(", "));
+            } else if let Some(al) = &ebpf_allowlist {
                 println!("{}", al.describe());
             }
             println!("bwrap {}", bwrap_args.join(" "));
             return Ok(ExitCode::SUCCESS);
         }
+
+        let _proxy_guard = if proxy_egress {
+            Some(LocalEgressProxy::start(allow_hosts.to_vec())?)
+        } else {
+            None
+        };
 
         #[cfg(target_os = "linux")]
         let _ebpf_guard = match &ebpf_allowlist {
@@ -896,11 +965,19 @@ pub fn run_sandbox(
 
         #[cfg(not(target_os = "linux"))]
         if ebpf_allowlist.is_some() {
-            bail!("--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2");
+            bail!("--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2 (use `--proxy-egress` on non-Linux)");
         }
 
         let mut bwrap_cmd = Command::new("bwrap");
         bwrap_cmd.args(&bwrap_args);
+        if let Some(p) = &_proxy_guard {
+            let url = p.proxy_url();
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                bwrap_cmd.env(k, &url);
+            }
+            bwrap_cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+            bwrap_cmd.env("no_proxy", "localhost,127.0.0.1,::1");
+        }
         #[cfg(target_os = "linux")]
         if let Some(procs_fd) = ebpf_procs_fd {
             use std::os::unix::process::CommandExt;
@@ -931,6 +1008,14 @@ pub fn run_sandbox(
                     command.args(&cmd[1..]);
                     for var in SCRUBBED_ENV_VARS {
                         command.env_remove(var);
+                    }
+                    if let Some(p) = &_proxy_guard {
+                        let url = p.proxy_url();
+                        for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                            command.env(k, &url);
+                        }
+                        command.env("NO_PROXY", "localhost,127.0.0.1,::1");
+                        command.env("no_proxy", "localhost,127.0.0.1,::1");
                     }
                     unsafe {
                         command.pre_exec(move || {

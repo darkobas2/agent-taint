@@ -1,9 +1,12 @@
 mod audit;
+mod ci;
 mod discover;
 mod ebpf;
 mod hooks;
 mod install;
+mod mcp_proxy;
 mod policy;
+mod proxy;
 mod sandbox;
 mod state;
 mod sync;
@@ -126,10 +129,13 @@ enum Cmd {
         /// Enforce a Linux kernel eBPF cgroup v2 per-host egress allowlist (repeatable, e.g. `--allow-host api.github.com`)
         #[arg(long = "allow-host")]
         allow_hosts: Vec<String>,
-        /// Also include `allowed_hosts` from policy.json (and matching repo profile) in the eBPF egress allowlist
+        /// Also include `allowed_hosts` from policy.json (and matching repo profile) in the eBPF/proxy egress allowlist
         #[arg(long)]
         allow_policy_hosts: bool,
-        /// Print the generated `bwrap` command (and eBPF allowlist) without executing it
+        /// Enforce `--allow-host` via a local HTTP/HTTPS CONNECT egress proxy (supports `*.domain` wildcards; works on macOS & unprivileged Linux without CAP_BPF)
+        #[arg(long)]
+        proxy_egress: bool,
+        /// Print the generated `bwrap` command (and eBPF/proxy allowlist) without executing it
         #[arg(long)]
         print: bool,
         /// Command and arguments to execute inside the sandbox (pass after `--`)
@@ -146,18 +152,64 @@ enum Cmd {
         /// Enforce a Linux kernel eBPF cgroup v2 per-host egress allowlist (repeatable, e.g. `--allow-host api.anthropic.com`)
         #[arg(long = "allow-host")]
         allow_hosts: Vec<String>,
-        /// Also include `allowed_hosts` from policy.json (and matching repo profile) in the eBPF egress allowlist
+        /// Also include `allowed_hosts` from policy.json (and matching repo profile) in the eBPF/proxy egress allowlist
         #[arg(long)]
         allow_policy_hosts: bool,
+        /// Enforce `--allow-host` via a local HTTP/HTTPS CONNECT egress proxy (supports `*.domain` wildcards; works on macOS & unprivileged Linux without CAP_BPF)
+        #[arg(long)]
+        proxy_egress: bool,
         /// Expose repo-local .env* files inside the jail (default: masked with /dev/null)
         #[arg(long)]
         expose_env: bool,
-        /// Print the generated sandbox command (and eBPF allowlist) without executing it
+        /// Print the generated sandbox command (and eBPF/proxy allowlist) without executing it
         #[arg(long)]
         print: bool,
         /// Extra arguments passed to the wrapped harness (pass after `--`)
         #[arg(last = true)]
         args: Vec<String>,
+    },
+    /// Transparent stdio MCP security proxy: pins tool schemas against rug-pull poisoning and enforces taint/policy on unhooked harnesses
+    #[command(name = "mcp-proxy")]
+    McpProxy {
+        /// Logical MCP server name used for pin keys and policy matching (e.g. `github`)
+        #[arg(long, default_value = "mcp")]
+        server_name: String,
+        /// Custom path for the MCP tool schema pin file (default: ~/.local/state/agent-taint/mcp-pins.json)
+        #[arg(long)]
+        pin_file: Option<PathBuf>,
+        /// Reject unpinned tools instead of Trust-On-First-Use (TOFU) pinning
+        #[arg(long)]
+        strict_pins: bool,
+        /// Session ID used for taint state tracking
+        #[arg(long, default_value = "mcp-proxy")]
+        session: String,
+        /// MCP server command and arguments to wrap (pass after `--`)
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// CI / autonomous PR bot guard: wraps coding agents in GitHub Actions / GitLab CI with untrusted-PR lockdown & egress allowlists
+    Ci {
+        /// Coding harness to launch inside the workspace jail (e.g. `claude`, `codex`, `aider`)
+        #[arg(long)]
+        harness: Option<String>,
+        /// Allowlisted egress host (repeatable, e.g. `--allow-host api.anthropic.com`)
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+        /// Enforce `--allow-host` via the local SNI/CONNECT egress proxy (unprivileged; supports `*.domain` wildcards)
+        #[arg(long)]
+        proxy_egress: bool,
+        /// Force untrusted-PR lockdown mode even outside pull_request CI events
+        #[arg(long)]
+        untrusted_pr: bool,
+        /// Print the generated sandbox command without executing it
+        #[arg(long)]
+        print: bool,
+        /// Print a ready-to-use `.github/workflows/agent-guard.yml` workflow template
+        #[arg(long)]
+        generate_github_action: bool,
+        /// Command and arguments to execute (pass after `--`)
+        #[arg(last = true)]
+        cmd: Vec<String>,
     },
     /// Check Linux kernel eBPF cgroup v2 per-host egress readiness
     Ebpf {
@@ -1007,6 +1059,7 @@ fn real_main() -> Result<ExitCode> {
             allow_net,
             mut allow_hosts,
             allow_policy_hosts,
+            proxy_egress,
             print,
             cmd,
         } => {
@@ -1018,13 +1071,14 @@ fn real_main() -> Result<ExitCode> {
                 let effective = pol.effective_for_cwd(cwd.as_deref());
                 allow_hosts.extend(effective.allowed_hosts.iter().cloned());
             }
-            run_sandbox(allow_net, &allow_hosts, print, &cmd)
+            run_sandbox(allow_net, &allow_hosts, proxy_egress, print, &cmd)
         }
         Cmd::Wrap {
             harness,
             no_net,
             mut allow_hosts,
             allow_policy_hosts,
+            proxy_egress,
             expose_env,
             print,
             args,
@@ -1037,8 +1091,43 @@ fn real_main() -> Result<ExitCode> {
                 let effective = pol.effective_for_cwd(cwd.as_deref());
                 allow_hosts.extend(effective.allowed_hosts.iter().cloned());
             }
-            run_wrap(&harness, no_net, expose_env, &allow_hosts, print, &args)
+            run_wrap(&harness, no_net, expose_env, &allow_hosts, proxy_egress, print, &args)
         }
+        Cmd::McpProxy {
+            server_name,
+            pin_file,
+            strict_pins,
+            session,
+            cmd,
+        } => {
+            let pol = load_policy(&policy_path)?;
+            mcp_proxy::run_mcp_proxy(
+                &server_name,
+                pin_file.as_deref(),
+                strict_pins,
+                &session,
+                &state_dir,
+                &pol,
+                &cmd,
+            )
+        }
+        Cmd::Ci {
+            harness,
+            allow_hosts,
+            proxy_egress,
+            untrusted_pr,
+            print,
+            generate_github_action,
+            cmd,
+        } => ci::run_ci(
+            harness.as_deref(),
+            &allow_hosts,
+            proxy_egress,
+            untrusted_pr,
+            print,
+            generate_github_action,
+            &cmd,
+        ),
         Cmd::Ebpf { action } => match action {
             EbpfAction::Check { json } => {
                 let diag = ebpf::check_support();
@@ -1053,6 +1142,7 @@ fn real_main() -> Result<ExitCode> {
                         diag.writable_cgroup_parent.as_deref().unwrap_or("none")
                     );
                     println!("  BPF syscall available:  {}", diag.bpf_syscall_available);
+                    println!("  BPF token (6.9+) avail: {}", diag.bpf_token_available);
                     if let Some(err) = &diag.bpf_error {
                         println!("  BPF probe error:        {err}");
                     }

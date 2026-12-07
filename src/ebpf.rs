@@ -437,6 +437,7 @@ pub struct EbpfDiagnostics {
     pub cgroup_v2_mounted: bool,
     pub writable_cgroup_parent: Option<String>,
     pub bpf_syscall_available: bool,
+    pub bpf_token_available: bool,
     pub bpf_error: Option<String>,
     pub ready: bool,
     pub remediation: Option<String>,
@@ -450,12 +451,17 @@ pub mod linux {
     use std::io::Write;
     use std::os::fd::{AsRawFd, RawFd};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
     const BPF_MAP_CREATE: libc::c_long = 0;
     const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
     const BPF_PROG_LOAD: libc::c_long = 5;
     const BPF_PROG_ATTACH: libc::c_long = 8;
     const BPF_PROG_DETACH: libc::c_long = 9;
+    const BPF_TOKEN_CREATE: libc::c_long = 36;
 
     const BPF_MAP_TYPE_HASH: u32 = 1;
     const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
@@ -466,7 +472,15 @@ pub mod linux {
     const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
 
     const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
+    const BPF_F_TOKEN_FD: u32 = 1 << 16;
     const BPF_ANY: u64 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfTokenCreateAttr {
+        flags: u32,
+        bpffs_fd: u32,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -476,6 +490,17 @@ pub mod linux {
         value_size: u32,
         max_entries: u32,
         map_flags: u32,
+        inner_map_fd: u32,
+        numa_node: u32,
+        map_name: [u8; 16],
+        map_ifindex: u32,
+        btf_fd: u32,
+        btf_key_type_id: u32,
+        btf_value_type_id: u32,
+        btf_vmlinux_value_type_id: u32,
+        map_extra: u64,
+        value_type_btf_obj_fd: i32,
+        map_token_fd: i32,
     }
 
     #[repr(C)]
@@ -503,6 +528,21 @@ pub mod linux {
         prog_name: [u8; 16],
         prog_ifindex: u32,
         expected_attach_type: u32,
+        prog_btf_fd: u32,
+        func_info_rec_size: u32,
+        func_info: u64,
+        func_info_cnt: u32,
+        line_info_rec_size: u32,
+        line_info: u64,
+        line_info_cnt: u32,
+        attach_btf_id: u32,
+        attach_prog_fd: u32,
+        core_relo_cnt: u32,
+        fd_array: u64,
+        core_relos: u64,
+        core_relo_rec_size: u32,
+        log_true_size: u32,
+        prog_token_fd: i32,
     }
 
     #[repr(C)]
@@ -519,25 +559,73 @@ pub mod linux {
         unsafe { libc::syscall(libc::SYS_bpf, cmd, attr, size) }
     }
 
-    fn create_hash_map(key_size: u32, value_size: u32, max_entries: u32) -> Result<RawFd> {
-        let attr = BpfMapCreateAttr {
+    /// Attempt to obtain a delegated Linux 6.9+ BPF token FD from `AGENT_TAINT_BPFFS` or `/sys/fs/bpf`.
+    /// Returns `Some(token_fd)` if the kernel and bpffs mount grant delegated BPF token privileges.
+    fn try_create_bpf_token() -> Option<RawFd> {
+        let bpffs_path = std::env::var("AGENT_TAINT_BPFFS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/sys/fs/bpf".to_string());
+        let dir = File::open(&bpffs_path).ok()?;
+        let attr = BpfTokenCreateAttr {
+            flags: 0,
+            bpffs_fd: dir.as_raw_fd() as u32,
+        };
+        let fd = unsafe {
+            sys_bpf(
+                BPF_TOKEN_CREATE,
+                &attr as *const BpfTokenCreateAttr as *const libc::c_void,
+                std::mem::size_of::<BpfTokenCreateAttr>(),
+            )
+        };
+        if fd >= 0 { Some(fd as RawFd) } else { None }
+    }
+
+    fn create_hash_map(
+        key_size: u32,
+        value_size: u32,
+        max_entries: u32,
+        token_fd: Option<RawFd>,
+    ) -> Result<RawFd> {
+        let mut attr = BpfMapCreateAttr {
             map_type: BPF_MAP_TYPE_HASH,
             key_size,
             value_size,
-            max_entries: max_entries.max(16),
+            max_entries: max_entries.max(64),
             map_flags: 0,
+            inner_map_fd: 0,
+            numa_node: 0,
+            map_name: [0u8; 16],
+            map_ifindex: 0,
+            btf_fd: 0,
+            btf_key_type_id: 0,
+            btf_value_type_id: 0,
+            btf_vmlinux_value_type_id: 0,
+            map_extra: 0,
+            value_type_btf_obj_fd: 0,
+            map_token_fd: 0,
+        };
+        if let Some(tfd) = token_fd {
+            attr.map_flags |= BPF_F_TOKEN_FD;
+            attr.map_token_fd = tfd;
+        }
+        let attr_size = if token_fd.is_some() {
+            std::mem::size_of::<BpfMapCreateAttr>()
+        } else {
+            // Keep minimal prefix size for compatibility with older kernels when no token is used
+            20
         };
         let fd = unsafe {
             sys_bpf(
                 BPF_MAP_CREATE,
                 &attr as *const BpfMapCreateAttr as *const libc::c_void,
-                std::mem::size_of::<BpfMapCreateAttr>(),
+                attr_size,
             )
         };
         if fd < 0 {
             let err = std::io::Error::last_os_error();
             bail!(
-                "bpf(BPF_MAP_CREATE) failed: {err}. eBPF per-host egress requires CAP_BPF + CAP_NET_ADMIN (run with `sudo` or `sudo setcap cap_bpf,cap_net_admin+ep $(which agent-taint)`)"
+                "bpf(BPF_MAP_CREATE) failed: {err}. eBPF per-host egress requires CAP_BPF + CAP_NET_ADMIN (run with `sudo`, grant capabilities, configure Linux 6.9+ BPF tokens via `AGENT_TAINT_BPFFS`, or use `--proxy-egress`)"
             );
         }
         Ok(fd as RawFd)
@@ -572,6 +660,7 @@ pub mod linux {
         name: &str,
         expected_attach_type: u32,
         insns: &[BpfInsn],
+        token_fd: Option<RawFd>,
     ) -> Result<RawFd> {
         let license = CString::new("Dual MIT/GPL").unwrap();
         let mut prog_name = [0u8; 16];
@@ -580,7 +669,7 @@ pub mod linux {
         prog_name[..len].copy_from_slice(&bytes[..len]);
 
         let mut log_buf = vec![0u8; 64 * 1024];
-        let attr = BpfProgLoadAttr {
+        let mut attr = BpfProgLoadAttr {
             prog_type: BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
             insn_cnt: insns.len() as u32,
             insns: insns.as_ptr() as u64,
@@ -593,13 +682,38 @@ pub mod linux {
             prog_name,
             prog_ifindex: 0,
             expected_attach_type,
+            prog_btf_fd: 0,
+            func_info_rec_size: 0,
+            func_info: 0,
+            func_info_cnt: 0,
+            line_info_rec_size: 0,
+            line_info: 0,
+            line_info_cnt: 0,
+            attach_btf_id: 0,
+            attach_prog_fd: 0,
+            core_relo_cnt: 0,
+            fd_array: 0,
+            core_relos: 0,
+            core_relo_rec_size: 0,
+            log_true_size: 0,
+            prog_token_fd: 0,
+        };
+        if let Some(tfd) = token_fd {
+            attr.prog_flags |= BPF_F_TOKEN_FD;
+            attr.prog_token_fd = tfd;
+        }
+        let attr_size = if token_fd.is_some() {
+            std::mem::size_of::<BpfProgLoadAttr>()
+        } else {
+            // Up to expected_attach_type (72 bytes) for compatibility with older kernels
+            72
         };
 
         let fd = unsafe {
             sys_bpf(
                 BPF_PROG_LOAD,
                 &attr as *const BpfProgLoadAttr as *const libc::c_void,
-                std::mem::size_of::<BpfProgLoadAttr>(),
+                attr_size,
             )
         };
         if fd < 0 {
@@ -694,19 +808,32 @@ pub mod linux {
         None
     }
 
-    /// Probe kernel, cgroup v2, and CAP_BPF/CAP_NET_ADMIN readiness.
+    /// Probe kernel, cgroup v2, BPF token delegation (Linux 6.9+), and CAP_BPF/CAP_NET_ADMIN readiness.
     pub fn check_support() -> EbpfDiagnostics {
         let cgroup_v2_mounted = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
         let writable_cgroup_parent = find_writable_cgroup_parent()
             .map(|p| p.to_string_lossy().to_string());
 
-        let (bpf_syscall_available, bpf_error) = match create_hash_map(4, 1, 16) {
+        let token_fd = try_create_bpf_token();
+        let bpf_token_available = token_fd.is_some();
+
+        let (bpf_syscall_available, bpf_error) = match create_hash_map(4, 1, 16, None)
+            .or_else(|e| {
+                if token_fd.is_some() {
+                    create_hash_map(4, 1, 16, token_fd)
+                } else {
+                    Err(e)
+                }
+            }) {
             Ok(fd) => {
                 unsafe { libc::close(fd) };
                 (true, None)
             }
             Err(e) => (false, Some(e.to_string())),
         };
+        if let Some(tfd) = token_fd {
+            unsafe { libc::close(tfd) };
+        }
 
         let ready = cgroup_v2_mounted && writable_cgroup_parent.is_some() && bpf_syscall_available;
         let remediation = if ready {
@@ -715,8 +842,8 @@ pub mod linux {
             Some("Mount cgroup v2 at /sys/fs/cgroup (unified cgroup hierarchy).".into())
         } else {
             Some(
-                "Run with `sudo agent-taint ...` or grant capabilities to the binary: \
-                 `sudo setcap cap_bpf,cap_net_admin,cap_dac_override+ep $(which agent-taint)`"
+                "Run with `sudo agent-taint ...`, grant capabilities (`sudo setcap cap_bpf,cap_net_admin,cap_dac_override+ep $(which agent-taint)`), \
+                 configure a Linux 6.9+ delegated bpffs (`AGENT_TAINT_BPFFS`), or use `--proxy-egress` for unprivileged per-host filtering."
                     .into(),
             )
         };
@@ -726,28 +853,32 @@ pub mod linux {
             cgroup_v2_mounted,
             writable_cgroup_parent,
             bpf_syscall_available,
+            bpf_token_available,
             bpf_error,
             ready,
             remediation,
         }
     }
 
-    /// RAII guard that owns a transient cgroup v2 directory with attached eBPF egress filters.
-    /// Dropping the guard detaches all BPF programs, closes FDs, and removes the cgroup directory.
+    /// RAII guard that owns a transient cgroup v2 directory with attached eBPF egress filters
+    /// and a background DNS TTL refresher thread for rotating CDN IPs.
     pub struct CgroupEgressGuard {
         cgroup_dir: PathBuf,
         cgroup_fd: File,
         procs_fd: File,
         map_v4_fd: RawFd,
         map_v6_fd: RawFd,
+        token_fd: Option<RawFd>,
         attached: Vec<(RawFd, u32)>,
+        refresh_stop: Arc<AtomicBool>,
+        refresh_thread: Option<JoinHandle<()>>,
     }
 
     impl CgroupEgressGuard {
         pub fn install(allowlist: &EgressAllowlist) -> Result<Self> {
             let parent = find_writable_cgroup_parent().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "no writable cgroup v2 parent under /sys/fs/cgroup (run with `sudo` or delegate a systemd user slice)"
+                    "no writable cgroup v2 parent under /sys/fs/cgroup (run with `sudo`, delegate a systemd user slice, or use `--proxy-egress`)"
                 )
             })?;
 
@@ -777,26 +908,56 @@ pub mod linux {
                     )
                 })?;
 
-            let max_v4 = (allowlist.ipv4.len() + allowlist.dns_v4.len() + 16) as u32;
-            let max_v6 = (allowlist.ipv6.len() + allowlist.dns_v6.len() + 16) as u32;
+            // Allow extra map headroom for background DNS TTL refreshes of rotating CDN IPs
+            let max_v4 = (allowlist.ipv4.len() + allowlist.dns_v4.len() + 256) as u32;
+            let max_v6 = (allowlist.ipv6.len() + allowlist.dns_v6.len() + 256) as u32;
 
-            let map_v4_fd = create_hash_map(4, 1, max_v4)?;
-            let map_v6_fd = match create_hash_map(16, 1, max_v6) {
+            // Try direct privileged SYS_bpf first; fall back to Linux 6.9+ BPF_TOKEN_CREATE if unprivileged
+            let mut token_fd: Option<RawFd> = None;
+            let map_v4_fd = match create_hash_map(4, 1, max_v4, None) {
+                Ok(fd) => fd,
+                Err(direct_err) => {
+                    if let Some(tfd) = try_create_bpf_token() {
+                        match create_hash_map(4, 1, max_v4, Some(tfd)) {
+                            Ok(fd) => {
+                                token_fd = Some(tfd);
+                                fd
+                            }
+                            Err(_) => {
+                                unsafe { libc::close(tfd) };
+                                let _ = std::fs::remove_dir(&cgroup_dir);
+                                return Err(direct_err);
+                            }
+                        }
+                    } else {
+                        let _ = std::fs::remove_dir(&cgroup_dir);
+                        return Err(direct_err);
+                    }
+                }
+            };
+            let map_v6_fd = match create_hash_map(16, 1, max_v6, token_fd) {
                 Ok(fd) => fd,
                 Err(e) => {
                     unsafe { libc::close(map_v4_fd) };
+                    if let Some(tfd) = token_fd {
+                        unsafe { libc::close(tfd) };
+                    }
                     let _ = std::fs::remove_dir(&cgroup_dir);
                     return Err(e);
                 }
             };
 
+            let refresh_stop = Arc::new(AtomicBool::new(false));
             let mut guard = Self {
                 cgroup_dir,
                 cgroup_fd,
                 procs_fd,
                 map_v4_fd,
                 map_v6_fd,
+                token_fd,
                 attached: Vec::new(),
+                refresh_stop,
+                refresh_thread: None,
             };
 
             // Insert DNS resolvers first (port 53 only), then allowlisted hosts (all ports)
@@ -824,12 +985,71 @@ pub mod linux {
                 ("taint_c6", BPF_CGROUP_INET6_CONNECT, &v6_insns),
                 ("taint_u6", BPF_CGROUP_UDP6_SENDMSG, &v6_insns),
             ] {
-                let prog_fd = load_sock_addr_prog(name, attach_type, insns)?;
+                let prog_fd = load_sock_addr_prog(name, attach_type, insns, guard.token_fd)?;
                 if let Err(e) = attach_cgroup_prog(cg_raw, prog_fd, attach_type) {
                     unsafe { libc::close(prog_fd) };
                     return Err(e);
                 }
                 guard.attached.push((prog_fd, attach_type));
+            }
+
+            // Spawn background DNS refresher for concrete hostnames (handles rotating CDN IPs)
+            let refresh_hosts: Vec<String> = allowlist
+                .hosts
+                .iter()
+                .filter(|h| h.parse::<IpAddr>().is_err())
+                .cloned()
+                .collect();
+            if !refresh_hosts.is_empty() {
+                let interval_secs = std::env::var("AGENT_TAINT_EBPF_DNS_REFRESH_SECS")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(30)
+                    .clamp(5, 3600);
+                let stop_bg = Arc::clone(&guard.refresh_stop);
+                let v4_fd = guard.map_v4_fd;
+                let v6_fd = guard.map_v6_fd;
+                guard.refresh_thread = Some(thread::spawn(move || {
+                    let mut ticks = 0u64;
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(250));
+                        ticks += 1;
+                        if ticks < interval_secs * 4 {
+                            continue;
+                        }
+                        ticks = 0;
+                        for host in &refresh_hosts {
+                            if stop_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Ok(addrs) = (host.as_str(), 443).to_socket_addrs() {
+                                for sock in addrs {
+                                    match sock.ip() {
+                                        IpAddr::V4(ip4) => {
+                                            let _ = map_update_elem(
+                                                v4_fd,
+                                                &ip4.octets(),
+                                                ALLOW_ALL_PORTS,
+                                            );
+                                            let _ = map_update_elem(
+                                                v6_fd,
+                                                &ip4.to_ipv6_mapped().octets(),
+                                                ALLOW_ALL_PORTS,
+                                            );
+                                        }
+                                        IpAddr::V6(ip6) => {
+                                            let _ = map_update_elem(
+                                                v6_fd,
+                                                &ip6.octets(),
+                                                ALLOW_ALL_PORTS,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }));
             }
 
             Ok(guard)
@@ -859,6 +1079,10 @@ pub mod linux {
 
     impl Drop for CgroupEgressGuard {
         fn drop(&mut self) {
+            self.refresh_stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.refresh_thread.take() {
+                let _ = h.join();
+            }
             let cg_raw = self.cgroup_fd.as_raw_fd();
             for (prog_fd, attach_type) in self.attached.drain(..) {
                 detach_cgroup_prog(cg_raw, prog_fd, attach_type);
@@ -867,6 +1091,9 @@ pub mod linux {
             unsafe {
                 libc::close(self.map_v4_fd);
                 libc::close(self.map_v6_fd);
+                if let Some(tfd) = self.token_fd {
+                    libc::close(tfd);
+                }
             }
             let _ = self.procs_fd.flush();
             let _ = std::fs::remove_dir(&self.cgroup_dir);
@@ -881,9 +1108,10 @@ pub fn check_support() -> EbpfDiagnostics {
         cgroup_v2_mounted: false,
         writable_cgroup_parent: None,
         bpf_syscall_available: false,
+        bpf_token_available: false,
         bpf_error: Some("eBPF cgroup v2 socket filters require Linux".into()),
         ready: false,
-        remediation: Some("eBPF per-host egress enforcement is Linux-only. On macOS, use Seatbelt (`--no-net` / `sandbox`) or hook-level `allowed_hosts`.".into()),
+        remediation: Some("eBPF per-host egress enforcement is Linux-only. On macOS, use `--proxy-egress --allow-host <host>`, Seatbelt (`--no-net` / `sandbox`), or hook-level `allowed_hosts`.".into()),
     }
 }
 

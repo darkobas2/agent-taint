@@ -44,9 +44,39 @@ pub struct SessionState {
     /// (prevents starting in an unmanaged folder, reading a managed file, and exfiltrating it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed_zone: bool,
+    /// Last working directory observed for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cwd: Option<String>,
+    /// Harness name (`claude`, `agy`, `cursor`, `vscode`, `opencode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Last activity unix timestamp (seconds).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_seen_unix: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl SessionState {
+    /// Best-effort last-activity timestamp (prefers `last_seen_unix`, then latest event, then file mtime).
+    pub fn effective_last_seen(&self, file_mtime_unix: Option<u64>) -> u64 {
+        if self.last_seen_unix > 0 {
+            return self.last_seen_unix;
+        }
+        let max_evt = self
+            .taint_events
+            .iter()
+            .chain(self.secret_events.iter())
+            .map(|e| e.timestamp_unix)
+            .max()
+            .unwrap_or(0);
+        if max_evt > 0 {
+            return max_evt;
+        }
+        file_mtime_unix.unwrap_or(0)
+    }
     /// Consume one unexpired remote grant for this blocked call, pruning expired grants. A grant covers a call
     /// only when all of what the operator approved matches: the same tool, a rule that is a meaningful part of
     /// the block reason (not empty, not a wildcard), and the same target when the grant names one.
@@ -189,7 +219,7 @@ pub fn save_session(state_dir: &Path, state: &SessionState) -> Result<()> {
     Ok(())
 }
 
-pub fn list_sessions(state_dir: &Path) -> Result<Vec<SessionState>> {
+pub fn list_sessions_with_mtime(state_dir: &Path) -> Result<Vec<(SessionState, Option<u64>)>> {
     if !state_dir.exists() {
         return Ok(Vec::new());
     }
@@ -200,14 +230,63 @@ pub fn list_sessions(state_dir: &Path) -> Result<Vec<SessionState>> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
         if let Ok(bytes) = fs::read(&path)
             && let Ok(state) = serde_json::from_slice::<SessionState>(&bytes)
         {
-            out.push(state);
+            out.push((state, mtime));
         }
     }
-    out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    out.sort_by(|(a, ma), (b, mb)| {
+        b.effective_last_seen(*mb)
+            .cmp(&a.effective_last_seen(*ma))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
     Ok(out)
+}
+
+pub fn prune_stale_sessions(state_dir: &Path, older_than_secs: u64) -> Result<usize> {
+    if !state_dir.exists() {
+        return Ok(0);
+    }
+    let cutoff = now_unix().saturating_sub(older_than_secs);
+    let mut count = 0;
+    for (s, mtime) in list_sessions_with_mtime(state_dir)? {
+        if s.effective_last_seen(mtime) < cutoff && clear_session(state_dir, &s.session_id)? {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+pub fn cwd_matches_prefix(session_cwd: &str, prefix: &str) -> bool {
+    let sc = session_cwd.trim_end_matches('/');
+    let p = prefix.trim_end_matches('/');
+    if p.is_empty() {
+        return false;
+    }
+    sc == p || sc.starts_with(&format!("{p}/"))
+}
+
+pub fn clear_sessions_for_cwd(state_dir: &Path, cwd: &str) -> Result<usize> {
+    if !state_dir.exists() {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for (s, _) in list_sessions_with_mtime(state_dir)? {
+        if let Some(ref sc) = s.last_cwd
+            && cwd_matches_prefix(sc, cwd)
+            && clear_session(state_dir, &s.session_id)?
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 pub fn clear_session(state_dir: &Path, session_id: &str) -> Result<bool> {
@@ -285,6 +364,7 @@ mod tests {
             approved_grants: vec![],
             active_skill: None,
             managed_zone: false,
+            ..Default::default()
         };
         save_session(&dir, &state).unwrap();
         let loaded = load_session(&dir, "sess-ok");
@@ -294,6 +374,52 @@ mod tests {
         assert!(clear_session(&dir, "sess-ok").unwrap());
         let after_clear = load_session(&dir, "sess-ok");
         assert!(!after_clear.tainted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_sessions_sorts_most_recent_first_and_prunes_stale() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-stale-state-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let now = now_unix();
+        let old = SessionState {
+            session_id: "sess-old".into(),
+            tainted: true,
+            last_cwd: Some("/work/old".into()),
+            harness: Some("claude".into()),
+            last_seen_unix: now.saturating_sub(48 * 3600),
+            ..Default::default()
+        };
+        let recent = SessionState {
+            session_id: "sess-recent".into(),
+            tainted: true,
+            last_cwd: Some("/work/geozs/ansible".into()),
+            harness: Some("agy".into()),
+            last_seen_unix: now.saturating_sub(60),
+            ..Default::default()
+        };
+        save_session(&dir, &old).unwrap();
+        save_session(&dir, &recent).unwrap();
+
+        let listed = list_sessions_with_mtime(&dir).unwrap();
+        assert_eq!(listed[0].0.session_id, "sess-recent");
+        assert_eq!(listed[1].0.session_id, "sess-old");
+
+        let pruned = prune_stale_sessions(&dir, 24 * 3600).unwrap();
+        assert_eq!(pruned, 1);
+        let remaining = list_sessions_with_mtime(&dir).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0.session_id, "sess-recent");
+
+        let cleared_here = clear_sessions_for_cwd(&dir, "/work/geozs").unwrap();
+        assert_eq!(cleared_here, 1);
+        assert!(list_sessions_with_mtime(&dir).unwrap().is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

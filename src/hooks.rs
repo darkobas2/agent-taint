@@ -412,6 +412,13 @@ pub fn run_hook(
                 }
             }
             if dirty {
+                state.last_seen_unix = now_unix();
+                state.harness = Some(harness.as_str().to_string());
+                if let Some(ref cwd) = inv.cwd
+                    && !cwd.is_empty()
+                {
+                    state.last_cwd = Some(cwd.clone());
+                }
                 let _ = save_session(state_dir, &state);
             }
             if harness == HookHarness::Agy {
@@ -432,6 +439,13 @@ pub fn run_hook(
                 dirty = true;
             }
             if dirty {
+                state.last_seen_unix = now_unix();
+                state.harness = Some(harness.as_str().to_string());
+                if let Some(ref cwd) = inv.cwd
+                    && !cwd.is_empty()
+                {
+                    state.last_cwd = Some(cwd.clone());
+                }
                 let _ = save_session(state_dir, &state);
             }
             let mut decision = evaluate_pre_tool(&state, &inv, policy);

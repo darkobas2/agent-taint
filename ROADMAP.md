@@ -2,12 +2,8 @@
 
 This roadmap tracks upcoming capabilities for `agent-taint`, `agent-gate`, and `taintd cloud`, focused on closing gaps beyond user-space harness hooks.
 
-## Defense Beyond Hooks
-
-### 1. eBPF Per-Host Egress Enforcement
-- Optional eBPF egress enforcement for fine-grained per-host allowlists at the kernel socket layer beyond Landlock ABI v4 TCP port blocking and `bwrap --unshare-net`.
-
 ## Completed Milestones
+- **eBPF Per-Host Egress Enforcement** (`--allow-host <host>`, `--allow-policy-hosts`, `agent-taint ebpf check`): pure-Rust Linux cgroup v2 `BPF_PROG_TYPE_CGROUP_SOCK_ADDR` (`connect4`/`connect6`/`sendmsg4`/`sendmsg6`) socket-level IP allowlisting with automatic dual-stack `::ffff:` mapping and `/etc/resolv.conf` port-53 DNS scoping — zero external `clang`/LLVM/libbpf build dependencies.
 - Deterministic runtime taint & reverse-trifecta tracking across Claude Code, Cursor, VS Code Copilot, Antigravity, and OpenCode.
 - Taint-triggered auto-sandboxing (`--auto-sandbox` / `auto_sandbox_on_taint`) via Claude Code `PreToolUse` `updatedInput`.
 - Workspace-jailed harness wrapper (`agent-taint wrap <harness>`): launches any coding harness (`claude`, `codex`, `opencode`, `agy`, `aider`, etc.) inside `bwrap` / Landlock / Seatbelt with only the active repo + target harness config RW and all sibling repos & credentials hidden.

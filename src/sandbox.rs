@@ -3,6 +3,8 @@ use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail};
 
+use crate::ebpf::EgressAllowlist;
+
 const HIDDEN_HOME_DIRS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -637,12 +639,30 @@ pub fn run_wrap(
     harness: &str,
     no_net: bool,
     expose_env: bool,
+    allow_hosts: &[String],
     print_only: bool,
     extra_args: &[String],
 ) -> Result<ExitCode> {
+    if no_net && !allow_hosts.is_empty() {
+        bail!("--no-net cannot be combined with --allow-host / --allow-policy-hosts");
+    }
+
     let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
     let cwd = std::env::current_dir().context("reading current directory")?;
     let allow_net = !no_net;
+
+    let ebpf_allowlist = if allow_hosts.is_empty() {
+        None
+    } else {
+        let al = EgressAllowlist::resolve(allow_hosts)?;
+        if !al.skipped_wildcards.is_empty() && !print_only {
+            eprintln!(
+                "agent-taint: eBPF per-host egress skipped wildcard host(s) (specify concrete hostnames): {}",
+                al.skipped_wildcards.join(", ")
+            );
+        }
+        Some(al)
+    };
 
     let mut cmd = Vec::with_capacity(1 + extra_args.len());
     cmd.push(harness.to_string());
@@ -652,8 +672,16 @@ pub fn run_wrap(
     {
         let profile = build_wrap_seatbelt_profile(&home, &cwd, harness, allow_net, expose_env);
         if print_only {
+            if let Some(al) = &ebpf_allowlist {
+                println!("{}", al.describe());
+            }
             println!("sandbox-exec -p '{profile}' {}", cmd.join(" "));
             return Ok(ExitCode::SUCCESS);
+        }
+        if ebpf_allowlist.is_some() {
+            bail!(
+                "--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2 (on macOS, use `--no-net` or hook-level `allowed_hosts`)"
+            );
         }
         let mut command = Command::new("sandbox-exec");
         command.arg("-p").arg(&profile).args(&cmd);
@@ -672,10 +700,39 @@ pub fn run_wrap(
         let bwrap_args =
             build_wrap_bwrap_args(&home, &cwd, harness, allow_net, expose_env, &cmd);
         if print_only {
+            if let Some(al) = &ebpf_allowlist {
+                println!("{}", al.describe());
+            }
             println!("bwrap {}", bwrap_args.join(" "));
             return Ok(ExitCode::SUCCESS);
         }
-        match Command::new("bwrap").args(&bwrap_args).status() {
+
+        #[cfg(target_os = "linux")]
+        let _ebpf_guard = match &ebpf_allowlist {
+            Some(al) => Some(crate::ebpf::linux::CgroupEgressGuard::install(al)?),
+            None => None,
+        };
+        #[cfg(target_os = "linux")]
+        let ebpf_procs_fd = _ebpf_guard.as_ref().map(|g| g.procs_raw_fd());
+
+        #[cfg(not(target_os = "linux"))]
+        if ebpf_allowlist.is_some() {
+            bail!("--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2");
+        }
+
+        let mut bwrap_cmd = Command::new("bwrap");
+        bwrap_cmd.args(&bwrap_args);
+        #[cfg(target_os = "linux")]
+        if let Some(procs_fd) = ebpf_procs_fd {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                bwrap_cmd.pre_exec(move || {
+                    crate::ebpf::linux::CgroupEgressGuard::enroll_self_fd(procs_fd)
+                });
+            }
+        }
+
+        match bwrap_cmd.status() {
             Ok(status) => {
                 let code = status.code().unwrap_or(1) as u8;
                 Ok(ExitCode::from(code))
@@ -698,6 +755,9 @@ pub fn run_wrap(
                     }
                     unsafe {
                         command.pre_exec(move || {
+                            if let Some(procs_fd) = ebpf_procs_fd {
+                                crate::ebpf::linux::CgroupEgressGuard::enroll_self_fd(procs_fd)?;
+                            }
                             landlock_lsm::enforce(&home_clone, &cwd_clone, allow_net)
                                 .map_err(|e| std::io::Error::other(e.to_string()))
                         });
@@ -720,7 +780,12 @@ pub fn run_wrap(
     }
 }
 
-pub fn run_sandbox(allow_net: bool, print_only: bool, cmd: &[String]) -> Result<ExitCode> {
+pub fn run_sandbox(
+    allow_net: bool,
+    allow_hosts: &[String],
+    print_only: bool,
+    cmd: &[String],
+) -> Result<ExitCode> {
     if cmd.is_empty() {
         bail!("pass a command to run inside the sandbox, e.g. `agent-taint sandbox -- cargo test`");
     }
@@ -738,12 +803,36 @@ pub fn run_sandbox(allow_net: bool, print_only: bool, cmd: &[String]) -> Result<
         );
     }
 
+    let ebpf_allowlist = if allow_hosts.is_empty() {
+        None
+    } else {
+        let al = EgressAllowlist::resolve(allow_hosts)?;
+        if !al.skipped_wildcards.is_empty() && !print_only {
+            eprintln!(
+                "agent-taint: eBPF per-host egress skipped wildcard host(s) (specify concrete hostnames): {}",
+                al.skipped_wildcards.join(", ")
+            );
+        }
+        Some(al)
+    };
+    // When eBPF per-host filtering is active, keep the network namespace shared so the
+    // cgroup v2 eBPF socket filter enforces the per-host allowlist instead of blocking all sockets.
+    let effective_allow_net = allow_net || ebpf_allowlist.is_some();
+
     #[cfg(target_os = "macos")]
     {
-        let profile = build_seatbelt_profile(&home, &cwd, allow_net);
+        let profile = build_seatbelt_profile(&home, &cwd, effective_allow_net);
         if print_only {
+            if let Some(al) = &ebpf_allowlist {
+                println!("{}", al.describe());
+            }
             println!("sandbox-exec -p '{profile}' {}", cmd.join(" "));
             return Ok(ExitCode::SUCCESS);
+        }
+        if ebpf_allowlist.is_some() {
+            bail!(
+                "--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2 (on macOS, use default Seatbelt network deny or hook-level `allowed_hosts`)"
+            );
         }
         let mut command = Command::new("sandbox-exec");
         command.arg("-p").arg(&profile).args(cmd);
@@ -759,14 +848,42 @@ pub fn run_sandbox(allow_net: bool, print_only: bool, cmd: &[String]) -> Result<
 
     #[cfg(not(target_os = "macos"))]
     {
-        let bwrap_args = build_bwrap_args(&home, &cwd, allow_net, cmd);
+        let bwrap_args = build_bwrap_args(&home, &cwd, effective_allow_net, cmd);
 
         if print_only {
+            if let Some(al) = &ebpf_allowlist {
+                println!("{}", al.describe());
+            }
             println!("bwrap {}", bwrap_args.join(" "));
             return Ok(ExitCode::SUCCESS);
         }
 
-        match Command::new("bwrap").args(&bwrap_args).status() {
+        #[cfg(target_os = "linux")]
+        let _ebpf_guard = match &ebpf_allowlist {
+            Some(al) => Some(crate::ebpf::linux::CgroupEgressGuard::install(al)?),
+            None => None,
+        };
+        #[cfg(target_os = "linux")]
+        let ebpf_procs_fd = _ebpf_guard.as_ref().map(|g| g.procs_raw_fd());
+
+        #[cfg(not(target_os = "linux"))]
+        if ebpf_allowlist.is_some() {
+            bail!("--allow-host kernel eBPF per-host egress enforcement requires Linux cgroup v2");
+        }
+
+        let mut bwrap_cmd = Command::new("bwrap");
+        bwrap_cmd.args(&bwrap_args);
+        #[cfg(target_os = "linux")]
+        if let Some(procs_fd) = ebpf_procs_fd {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                bwrap_cmd.pre_exec(move || {
+                    crate::ebpf::linux::CgroupEgressGuard::enroll_self_fd(procs_fd)
+                });
+            }
+        }
+
+        match bwrap_cmd.status() {
             Ok(status) => {
                 let code = status.code().unwrap_or(1) as u8;
                 Ok(ExitCode::from(code))
@@ -789,7 +906,10 @@ pub fn run_sandbox(allow_net: bool, print_only: bool, cmd: &[String]) -> Result<
                     }
                     unsafe {
                         command.pre_exec(move || {
-                            landlock_lsm::enforce(&home_clone, &cwd_clone, allow_net)
+                            if let Some(procs_fd) = ebpf_procs_fd {
+                                crate::ebpf::linux::CgroupEgressGuard::enroll_self_fd(procs_fd)?;
+                            }
+                            landlock_lsm::enforce(&home_clone, &cwd_clone, effective_allow_net)
                                 .map_err(|e| std::io::Error::other(e.to_string()))
                         });
                     }

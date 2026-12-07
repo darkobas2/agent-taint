@@ -2305,6 +2305,19 @@ fn extract_url_host(tok: &str) -> Option<String> {
     }
 }
 
+fn extract_web_tool_host(args: &Value) -> Option<String> {
+    let obj = args.as_object()?;
+    for key in ["url", "uri", "href", "target_url", "page_url", "Url"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str)
+            && let Some(host) = extract_url_host(s.trim())
+            && is_valid_host(&host)
+        {
+            return Some(host);
+        }
+    }
+    None
+}
+
 /// Extract destination host(s) from `ssh`/`scp`/`rsync`/`sftp` or URL-based `curl`/`wget` commands.
 fn extract_egress_hosts(cmd: &str, tool: &str) -> Vec<String> {
     let mut hosts = Vec::new();
@@ -2813,10 +2826,20 @@ pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Po
     // content, egress, or spawn a subagent, guard the lethal trifecta!
     if !guard_mode && !effectively_tainted {
         if state.secrets_accessed && is_web_or_browser_tool(&name_lower) && !name_lower.contains("search") {
-            return Decision::ask(format!(
-                "agent-taint: session already accessed credentials; web/browser tool `{}` requires confirmation (clear with `agent-taint clear {}`)",
-                inv.tool_name, state.session_id
-            ));
+            let host = extract_web_tool_host(&inv.args);
+            if let Some(ref h) = host
+                && host_is_allowed(h, policy)
+            {
+                return Decision::allow();
+            }
+            return Decision {
+                verdict: Verdict::Ask,
+                reason: Some(format!(
+                    "agent-taint: session already accessed credentials; web/browser tool `{}` requires confirmation (clear with `agent-taint clear {}`)",
+                    inv.tool_name, state.session_id
+                )),
+                target_host: host,
+            };
         }
         if state.secrets_accessed && is_subagent_tool(&name_lower) {
             return Decision::ask(format!(
@@ -2921,12 +2944,18 @@ pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Po
 
     // 3. Outbound web / MCP write tools -> DENY (or Ask in confirm mode; WebFetch allowed in guard mode)
     if !guard_mode && is_web_or_browser_tool(&name_lower) && !name_lower.contains("search") {
+        let host = extract_web_tool_host(&inv.args);
+        if let Some(ref h) = host
+            && host_is_allowed(h, policy)
+        {
+            return Decision::allow();
+        }
         return soft_deny(
             format!(
                 "agent-taint: BLOCKED outbound web/browser tool `{}` in tainted session{suffix}",
                 inv.tool_name
             ),
-            None,
+            host,
         );
     }
     if is_mcp_tool(&name_lower)
@@ -4726,6 +4755,30 @@ mod tests {
         assert!(merged.repo_profiles["/work/ansible"]
             .skip_ask_commands
             .is_empty());
+    }
+
+    #[test]
+    fn webfetch_respects_allowed_hosts_and_records_target_host() {
+        let mut policy = Policy::default();
+        let tainted = SessionState {
+            session_id: "s-web".into(),
+            tainted: true,
+            ..Default::default()
+        };
+        let fetch = ToolInvocation {
+            tool_name: "WebFetch".into(),
+            args: json!({"url": "https://docs.gitlab.com/update/versions/"}),
+            cwd: None,
+        };
+        let dec = evaluate_pre_tool(&tainted, &fetch, &policy);
+        assert_eq!(dec.verdict, Verdict::Deny);
+        assert_eq!(dec.target_host.as_deref(), Some("docs.gitlab.com"));
+
+        policy.allowed_hosts.push("*.gitlab.com".into());
+        assert_eq!(
+            evaluate_pre_tool(&tainted, &fetch, &policy).verdict,
+            Verdict::Allow
+        );
     }
 }
 

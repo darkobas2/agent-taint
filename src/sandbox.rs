@@ -121,7 +121,16 @@ pub fn build_bwrap_args(
     }
 
     // Read-only system mounts (only include paths that exist on this distro)
-    for sys_dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
+    for sys_dir in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc",
+        "/opt",
+        "/var/lib/ca-certificates",
+    ] {
         if Path::new(sys_dir).exists() {
             args.push("--ro-bind".into());
             args.push(sys_dir.into());
@@ -395,7 +404,17 @@ mod landlock_lsm {
                 & handled_fs;
         let rw_access = handled_fs;
 
-        for sys_dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc"] {
+        for sys_dir in [
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/etc",
+            "/opt",
+            "/proc",
+            "/var/lib/ca-certificates",
+        ] {
             add_path_rule(ruleset_fd, Path::new(sys_dir), ro_access);
         }
         add_path_rule(ruleset_fd, Path::new("/dev"), ro_access | LANDLOCK_ACCESS_FS_WRITE_FILE);
@@ -495,7 +514,16 @@ pub fn build_wrap_bwrap_args(
         args.push("--unshare-net".into());
     }
 
-    for sys_dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
+    for sys_dir in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc",
+        "/opt",
+        "/var/lib/ca-certificates",
+    ] {
         if Path::new(sys_dir).exists() {
             args.push("--ro-bind".into());
             args.push(sys_dir.into());

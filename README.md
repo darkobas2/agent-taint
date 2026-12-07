@@ -39,11 +39,14 @@ bash examples/demo.sh
 ## Install
 
 ```sh
-# Prebuilt binary (Linux/macOS x86_64 & arm64, SHA256-verified):
-curl -fsSL https://taintd.dev/install.sh | bash
+# Homebrew (macOS & Linux):
+brew install darkobas2/tap/agent-taint
 
 # Or build from crates.io:
 cargo install agent-taint
+
+# Or prebuilt binary (Linux/macOS x86_64 & arm64, SHA256-verified):
+curl -fsSL https://taintd.dev/install.sh | bash
 
 # Install global PreToolUse + PostToolUse hooks for your harness:
 agent-taint install claude            # merges into ~/.claude/settings.json

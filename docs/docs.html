@@ -875,16 +875,16 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
       <!-- 15. ROADMAP -->
       <section id="roadmap">
         <h2>15. Roadmap — Defense Beyond Hooks</h2>
-        <h3>Shipped in v0.3.9</h3>
+        <h3>Shipped</h3>
         <ul>
+          <li><strong>Workspace-Jailed Harness Wrapper (<code class="in">agent-taint wrap &lt;harness&gt;</code>)</strong>: launches any coding harness (<code class="in">claude</code>, <code class="in">codex</code>, <code class="in">opencode</code>, <code class="in">agy</code>, <code class="in">aider</code>, etc.) inside <code class="in">bwrap</code> / Landlock / Seatbelt with only the active repo and target harness config mounted RW — sibling repos and credential dirs stay hidden, even for unhooked harnesses.</li>
           <li><strong>Taint-Triggered Auto-Sandboxing (<code class="in">agent-taint install claude --auto-sandbox</code>)</strong>: automatically rewrites allowed Claude Code <code class="in">Bash</code> commands in tainted/sensitive sessions via <code class="in">PreToolUse</code> <code class="in">updatedInput</code> to execute inside <code class="in">agent-taint sandbox</code>.</li>
           <li><strong>System-wide Managed Settings (<code class="in">agent-taint install claude --system</code>)</strong>: generates root-owned managed configs (<code class="in">/etc/claude-code/managed-settings.json</code> on Linux, <code class="in">/Library/Application Support/ClaudeCode/managed-settings.json</code> on macOS with <code class="in">allowManagedHooksOnly: true</code>, plus MDM templates for Cursor &amp; VS Code via <code class="in">--output</code>).</li>
           <li><strong>Tightened Sandbox &amp; Native Linux Landlock LSM</strong>: isolates <code class="in">$HOME</code> behind a <code class="in">tmpfs</code> with selective read-only toolchain binds, masks repo-local <code class="in">.env*</code> files, and falls back to native Linux Landlock LSM (ABI v1–v4, filesystem + TCP blocking) when <code class="in">bwrap</code> is unavailable.</li>
+          <li><strong>Fleet Cloud Unhooked Harness &amp; Drift Alerts</strong>: webhook alerts (<code class="in">ALERT_WEBHOOK_URL</code> + <code class="in">DRIFT_HEARTBEAT_MINUTES</code>) when <code class="in">discover</code> detects an installed harness without active hooks or when an enrolled endpoint stops syncing.</li>
         </ul>
         <h3>Upcoming</h3>
         <ul>
-          <li><strong>Workspace-Jailed Harness Wrapper (<code class="in">agent-taint wrap &lt;harness&gt;</code>)</strong>: run the entire agent process inside <code class="in">bwrap</code> / macOS Seatbelt with only the active repo bind-mounted RW and sibling folders / credential dirs hidden — works even for unhooked harnesses.</li>
-          <li><strong>Fleet Cloud Unhooked Harness &amp; Drift Alerts</strong>: webhook alerts when <code class="in">discover</code> detects an installed harness without active hooks or when an enrolled endpoint stops syncing.</li>
           <li><strong>eBPF Per-Host Egress Enforcement</strong>: optional kernel socket-level per-host allowlists beyond Landlock ABI v4 TCP blocking and <code class="in">bwrap --unshare-net</code>.</li>
         </ul>
       </section>

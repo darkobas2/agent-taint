@@ -421,6 +421,305 @@ mod landlock_lsm {
     }
 }
 
+/// Cloud/vault/git tokens scrubbed in `wrap` mode (keeps LLM provider API keys so the wrapped
+/// coding harness can still talk to its model backend).
+const WRAP_SCRUBBED_ENV_VARS: &[&str] = &[
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "BW_SESSION",
+    "BWS_ACCESS_TOKEN",
+    "VAULT_TOKEN",
+    "OP_SERVICE_ACCOUNT_TOKEN",
+];
+
+/// Relative paths under `$HOME` that a wrapped coding harness needs read-write access to in order
+/// to authenticate, store session history, and invoke `agent-taint` hooks.
+pub fn wrap_harness_home_paths(harness: &str) -> Vec<&'static str> {
+    let mut paths = vec![".config/agent-taint", ".local/state/agent-taint"];
+    let bin = Path::new(harness)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(harness)
+        .to_ascii_lowercase();
+    match bin.as_str() {
+        "claude" => {
+            paths.extend([".claude", ".claude.json"]);
+        }
+        "codex" => {
+            paths.push(".codex");
+        }
+        "opencode" => {
+            paths.extend([".config/opencode", ".local/share/opencode"]);
+        }
+        "agy" | "antigravity" => {
+            paths.push(".gemini");
+        }
+        "cursor" => {
+            paths.extend([".cursor", ".config/Cursor"]);
+        }
+        "aider" => {
+            paths.extend([".aider", ".aider.conf.yml"]);
+        }
+        _ => {}
+    }
+    paths
+}
+
+pub fn build_wrap_bwrap_args(
+    home: &Path,
+    cwd: &Path,
+    harness: &str,
+    allow_net: bool,
+    expose_env: bool,
+    cmd: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--die-with-parent".into(),
+        "--unshare-pid".into(),
+        "--new-session".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+    ];
+
+    if !allow_net {
+        args.push("--unshare-net".into());
+    }
+
+    for sys_dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
+        if Path::new(sys_dir).exists() {
+            args.push("--ro-bind".into());
+            args.push(sys_dir.into());
+            args.push(sys_dir.into());
+        }
+    }
+
+    let home_str = home.to_string_lossy().to_string();
+    args.push("--tmpfs".into());
+    args.push(home_str);
+
+    for rel in SAFE_HOME_TOOLCHAINS {
+        let p = home.join(rel);
+        if p.exists() {
+            let p_str = p.to_string_lossy().to_string();
+            args.push("--ro-bind".into());
+            args.push(p_str.clone());
+            args.push(p_str);
+        }
+    }
+
+    for rel in wrap_harness_home_paths(harness) {
+        let p = home.join(rel);
+        if p.exists() {
+            let p_str = p.to_string_lossy().to_string();
+            args.push("--bind".into());
+            args.push(p_str.clone());
+            args.push(p_str);
+        }
+    }
+
+    let cwd_str = cwd.to_string_lossy().to_string();
+    args.push("--bind".into());
+    args.push(cwd_str.clone());
+    args.push(cwd_str.clone());
+
+    if !expose_env {
+        for secret_file in find_cwd_secret_files(cwd) {
+            args.push("--ro-bind".into());
+            args.push("/dev/null".into());
+            args.push(secret_file.to_string_lossy().to_string());
+        }
+    }
+
+    // Never expose SSH/cloud/vault credential dirs even if cwd == $HOME
+    let allowed_harness_paths = wrap_harness_home_paths(harness);
+    for rel in HIDDEN_HOME_DIRS {
+        if allowed_harness_paths.contains(rel) {
+            continue;
+        }
+        let p = home.join(rel);
+        if p.exists() {
+            args.push("--tmpfs".into());
+            args.push(p.to_string_lossy().to_string());
+        }
+    }
+    for rel in HIDDEN_HOME_FILES {
+        let p = home.join(rel);
+        if p.exists() {
+            args.push("--ro-bind".into());
+            args.push("/dev/null".into());
+            args.push(p.to_string_lossy().to_string());
+        }
+    }
+
+    args.push("--chdir".into());
+    args.push(cwd_str);
+
+    for var in WRAP_SCRUBBED_ENV_VARS {
+        args.push("--unsetenv".into());
+        args.push((*var).into());
+    }
+
+    args.push("--".into());
+    args.extend(cmd.iter().cloned());
+    args
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn build_wrap_seatbelt_profile(
+    home: &Path,
+    cwd: &Path,
+    harness: &str,
+    allow_net: bool,
+    expose_env: bool,
+) -> String {
+    fn escape_sb(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    let home_str = escape_sb(&home.to_string_lossy());
+    let cwd_str = escape_sb(&cwd.to_string_lossy());
+    let allowed_harness_paths = wrap_harness_home_paths(harness);
+    let mut lines = vec!["(version 1)".to_string(), "(allow default)".to_string()];
+
+    if !allow_net {
+        lines.push("(deny network*)".to_string());
+    }
+
+    lines.push(format!("(deny file-read* (subpath \"{home_str}\"))"));
+    lines.push(format!("(allow file-read* (literal \"{home_str}\"))"));
+    lines.push(format!("(allow file-read* (subpath \"{cwd_str}\"))"));
+    for rel in SAFE_HOME_TOOLCHAINS {
+        let p = escape_sb(&home.join(rel).to_string_lossy());
+        lines.push(format!("(allow file-read* (subpath \"{p}\"))"));
+    }
+
+    lines.push("(deny file-write*)".to_string());
+    lines.push(format!("(allow file-write* (subpath \"{cwd_str}\"))"));
+    lines.push("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))".to_string());
+    lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))".to_string());
+
+    for rel in &allowed_harness_paths {
+        let p = escape_sb(&home.join(rel).to_string_lossy());
+        lines.push(format!("(allow file-read* file-write* (subpath \"{p}\"))"));
+    }
+
+    if !expose_env {
+        for secret_file in find_cwd_secret_files(cwd) {
+            let p = escape_sb(&secret_file.to_string_lossy());
+            lines.push(format!("(deny file-read* file-write* (literal \"{p}\"))"));
+        }
+    }
+
+    for rel in HIDDEN_HOME_DIRS {
+        if allowed_harness_paths.contains(rel) {
+            continue;
+        }
+        let p = escape_sb(&home.join(rel).to_string_lossy());
+        lines.push(format!("(deny file-read* file-write* (subpath \"{p}\"))"));
+    }
+    for rel in HIDDEN_HOME_FILES {
+        let p = escape_sb(&home.join(rel).to_string_lossy());
+        lines.push(format!("(deny file-read* file-write* (literal \"{p}\"))"));
+    }
+
+    lines.join("\n")
+}
+
+pub fn run_wrap(
+    harness: &str,
+    no_net: bool,
+    expose_env: bool,
+    print_only: bool,
+    extra_args: &[String],
+) -> Result<ExitCode> {
+    let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
+    let cwd = std::env::current_dir().context("reading current directory")?;
+    let allow_net = !no_net;
+
+    let mut cmd = Vec::with_capacity(1 + extra_args.len());
+    cmd.push(harness.to_string());
+    cmd.extend(extra_args.iter().cloned());
+
+    #[cfg(target_os = "macos")]
+    {
+        let profile = build_wrap_seatbelt_profile(&home, &cwd, harness, allow_net, expose_env);
+        if print_only {
+            println!("sandbox-exec -p '{profile}' {}", cmd.join(" "));
+            return Ok(ExitCode::SUCCESS);
+        }
+        let mut command = Command::new("sandbox-exec");
+        command.arg("-p").arg(&profile).args(&cmd);
+        for var in WRAP_SCRUBBED_ENV_VARS {
+            command.env_remove(var);
+        }
+        let status = command
+            .status()
+            .context("failed to execute macOS `sandbox-exec`")?;
+        let code = status.code().unwrap_or(1) as u8;
+        return Ok(ExitCode::from(code));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let bwrap_args =
+            build_wrap_bwrap_args(&home, &cwd, harness, allow_net, expose_env, &cmd);
+        if print_only {
+            println!("bwrap {}", bwrap_args.join(" "));
+            return Ok(ExitCode::SUCCESS);
+        }
+        match Command::new("bwrap").args(&bwrap_args).status() {
+            Ok(status) => {
+                let code = status.code().unwrap_or(1) as u8;
+                Ok(ExitCode::from(code))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(target_os = "linux")]
+                {
+                    if cwd == home {
+                        bail!(
+                            "`bwrap` is not installed and refusing Landlock fallback with cwd == $HOME (install bubblewrap or run from a project subdirectory)"
+                        );
+                    }
+                    use std::os::unix::process::CommandExt;
+                    let home_clone = home.clone();
+                    let cwd_clone = cwd.clone();
+                    let mut command = Command::new(&cmd[0]);
+                    command.args(&cmd[1..]);
+                    for var in WRAP_SCRUBBED_ENV_VARS {
+                        command.env_remove(var);
+                    }
+                    unsafe {
+                        command.pre_exec(move || {
+                            landlock_lsm::enforce(&home_clone, &cwd_clone, allow_net)
+                                .map_err(|e| std::io::Error::other(e.to_string()))
+                        });
+                    }
+                    let status = command
+                        .status()
+                        .context("failed to execute wrapped harness under Linux Landlock fallback")?;
+                    let code = status.code().unwrap_or(1) as u8;
+                    Ok(ExitCode::from(code))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err(err).context("failed to execute `bwrap`")
+                }
+            }
+            Err(err) => Err(err).context(
+                "failed to execute `bwrap` (install bubblewrap, e.g. `zypper in bubblewrap` / `apt install bubblewrap`)",
+            ),
+        }
+    }
+}
+
 pub fn run_sandbox(allow_net: bool, print_only: bool, cmd: &[String]) -> Result<ExitCode> {
     if cmd.is_empty() {
         bail!("pass a command to run inside the sandbox, e.g. `agent-taint sandbox -- cargo test`");
@@ -611,6 +910,46 @@ mod tests {
         assert!(profile.contains(&format!("(deny file-read* file-write* (literal \"{env_file}\"))")));
         assert!(profile.contains(&format!("(deny file-read* file-write* (literal \"{env_local}\"))")));
         assert!(!profile.contains(&env_example));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrap_jail_exposes_only_target_harness_config_and_hides_credentials() {
+        let dir = std::env::temp_dir().join(format!("agent-taint-wrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project = dir.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+        std::fs::create_dir_all(dir.join(".aws")).unwrap();
+        std::fs::write(project.join(".env"), "DB_PASS=123").unwrap();
+
+        let args = build_wrap_bwrap_args(
+            &dir,
+            &project,
+            "claude",
+            true,
+            false,
+            &["claude".into(), "--continue".into()],
+        );
+        let claude_dir = dir.join(".claude").to_string_lossy().to_string();
+        let ssh_dir = dir.join(".ssh").to_string_lossy().to_string();
+        let env_file = project.join(".env").to_string_lossy().to_string();
+
+        // Network allowed by default in wrap mode, claude dir bound RW, .ssh masked, .env masked
+        assert!(!args.contains(&"--unshare-net".to_string()));
+        assert!(args.windows(3).any(|w| w[0] == "--bind" && w[1] == claude_dir && w[2] == claude_dir));
+        assert!(args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ssh_dir));
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == env_file));
+        assert!(args.contains(&"AWS_SECRET_ACCESS_KEY".to_string()));
+        assert!(!args.contains(&"ANTHROPIC_API_KEY".to_string()));
+
+        // Seatbelt profile allows .claude while denying .ssh and .aws
+        let sb = build_wrap_seatbelt_profile(&dir, &project, "claude", false, false);
+        assert!(sb.contains("(deny network*)"));
+        assert!(sb.contains(&format!("(allow file-read* file-write* (subpath \"{claude_dir}\"))")));
+        assert!(sb.contains(&format!("(deny file-read* file-write* (subpath \"{ssh_dir}\"))")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

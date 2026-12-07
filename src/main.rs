@@ -22,7 +22,7 @@ use crate::policy::{
     Policy, PolicyMode, default_policy_path, fleet_policy_path_for, load_policy, save_policy,
     update_policy,
 };
-use crate::sandbox::run_sandbox;
+use crate::sandbox::{run_sandbox, run_wrap};
 use crate::state::{
     TaintEvent, clear_all_sessions, clear_session, default_state_dir, list_sessions, load_session,
     now_unix, save_session,
@@ -128,6 +128,23 @@ enum Cmd {
         /// Command and arguments to execute inside the sandbox (pass after `--`)
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
+    },
+    /// Launch a coding harness inside a workspace-jailed OS sandbox (only active repo RW; sibling repos & credentials hidden)
+    Wrap {
+        /// Harness command to launch (e.g. `claude`, `codex`, `opencode`, `agy`, `aider`, or any binary)
+        harness: String,
+        /// Also block network access inside the jail (useful for local-model agents)
+        #[arg(long)]
+        no_net: bool,
+        /// Expose repo-local .env* files inside the jail (default: masked with /dev/null)
+        #[arg(long)]
+        expose_env: bool,
+        /// Print the generated sandbox command without executing it
+        #[arg(long)]
+        print: bool,
+        /// Extra arguments passed to the wrapped harness (pass after `--`)
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Discover local MCP servers and ~/.ssh/config hosts for easier onboarding
     Discover {
@@ -963,6 +980,13 @@ fn real_main() -> Result<ExitCode> {
             print,
             cmd,
         } => run_sandbox(allow_net, print, &cmd),
+        Cmd::Wrap {
+            harness,
+            no_net,
+            expose_env,
+            print,
+            args,
+        } => run_wrap(&harness, no_net, expose_env, print, &args),
         Cmd::Discover {
             apply_local_mcp,
             apply_ssh,

@@ -261,7 +261,7 @@ pub fn build_seatbelt_profile(home: &Path, cwd: &Path, allow_net: bool) -> Strin
 /// safe toolchains, and `cwd`; restricts writes to `cwd` and `/tmp`; and blocks TCP bind/connect
 /// on Landlock ABI v4+ when `allow_net` is false.
 #[cfg(target_os = "linux")]
-mod landlock_lsm {
+pub(crate) mod landlock_lsm {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;

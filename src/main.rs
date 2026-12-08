@@ -185,6 +185,15 @@ enum Cmd {
         /// Logical MCP server name used for pin keys and policy matching (e.g. `github`)
         #[arg(long, default_value = "mcp")]
         server_name: String,
+        /// Remote Streamable HTTP / SSE MCP server URL (enables remote transport proxy instead of stdio child)
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional local HTTP listen address when proxying `--url` (e.g. `127.0.0.1:8787`; omits for stdio bridge)
+        #[arg(long)]
+        listen: Option<String>,
+        /// Extra HTTP header to forward to `--url` (repeatable, e.g. `--header "Authorization: Bearer ..."`)
+        #[arg(long = "header")]
+        headers: Vec<String>,
         /// Custom path for the MCP tool schema pin file (default: ~/.local/state/agent-taint/mcp-pins.json)
         #[arg(long)]
         pin_file: Option<PathBuf>,
@@ -194,8 +203,8 @@ enum Cmd {
         /// Session ID used for taint state tracking
         #[arg(long, default_value = "mcp-proxy")]
         session: String,
-        /// MCP server command and arguments to wrap (pass after `--`)
-        #[arg(last = true, required = true)]
+        /// MCP server command and arguments to wrap for stdio transport (pass after `--`)
+        #[arg(last = true)]
         cmd: Vec<String>,
     },
     /// CI / autonomous PR bot guard: wraps coding agents in GitHub Actions / GitLab CI with untrusted-PR lockdown & egress allowlists
@@ -1177,21 +1186,38 @@ fn real_main() -> Result<ExitCode> {
         }
         Cmd::McpProxy {
             server_name,
+            url,
+            listen,
+            headers,
             pin_file,
             strict_pins,
             session,
             cmd,
         } => {
             let pol = load_policy(&policy_path)?;
-            mcp_proxy::run_mcp_proxy(
-                &server_name,
-                pin_file.as_deref(),
-                strict_pins,
-                &session,
-                &state_dir,
-                &pol,
-                &cmd,
-            )
+            if let Some(remote_url) = url {
+                mcp_proxy::run_remote_mcp_proxy(
+                    &server_name,
+                    &remote_url,
+                    listen.as_deref(),
+                    &headers,
+                    pin_file.as_deref(),
+                    strict_pins,
+                    &session,
+                    &state_dir,
+                    &pol,
+                )
+            } else {
+                mcp_proxy::run_mcp_proxy(
+                    &server_name,
+                    pin_file.as_deref(),
+                    strict_pins,
+                    &session,
+                    &state_dir,
+                    &pol,
+                    &cmd,
+                )
+            }
         }
         Cmd::Ci {
             harness,

@@ -200,6 +200,30 @@ pub fn default_pin_file(state_dir: &Path) -> PathBuf {
     state_dir.join("mcp-pins.json")
 }
 
+/// Path where `agent-taint sync --sync-mcp-pins` stores the Ed25519-verified org MCP pin catalog.
+pub fn default_org_pin_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("org-mcp-pins.json")
+}
+
+/// Load the effective pin store for `mcp-proxy`.
+/// Returns `(store, path, using_org_catalog)`.
+/// When no explicit `--pin-file` is given and an org-synced `org-mcp-pins.json` exists,
+/// it is loaded read-only and enforced strictly (no local TOFU writes).
+pub fn load_effective_pin_store(
+    pin_file: Option<&Path>,
+    state_dir: &Path,
+) -> (McpPinStore, PathBuf, bool) {
+    if let Some(p) = pin_file {
+        return (McpPinStore::load(p), p.to_path_buf(), false);
+    }
+    let org_path = default_org_pin_file(state_dir);
+    if org_path.is_file() {
+        return (McpPinStore::load(&org_path), org_path, true);
+    }
+    let local_path = default_pin_file(state_dir);
+    (McpPinStore::load(&local_path), local_path, false)
+}
+
 pub fn run_mcp_proxy(
     server_name: &str,
     pin_file: Option<&Path>,
@@ -215,10 +239,16 @@ pub fn run_mcp_proxy(
         );
     }
 
-    let pin_path = pin_file
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| default_pin_file(state_dir));
-    let pin_store = Arc::new(Mutex::new(McpPinStore::load(&pin_path)));
+    let (loaded_store, pin_path, using_org_catalog) = load_effective_pin_store(pin_file, state_dir);
+    let effective_strict = strict_pins || using_org_catalog;
+    if using_org_catalog {
+        eprintln!(
+            "agent-taint mcp-proxy: enforcing org-signed MCP pin catalog ({} pins) from {}",
+            loaded_store.pins.len(),
+            pin_path.display()
+        );
+    }
+    let pin_store = Arc::new(Mutex::new(loaded_store));
 
     let mut child = Command::new(&cmd[0])
         .args(&cmd[1..])
@@ -247,8 +277,9 @@ pub fn run_mcp_proxy(
             let out_line = if let Ok(val) = serde_json::from_str::<Value>(&line) {
                 let (filtered, blocked, newly_pinned) = {
                     let mut store = pins_out.lock().unwrap();
-                    let res = verify_tools_list_response(&srv_out, val, &mut store, strict_pins);
-                    if res.2 > 0 {
+                    let res =
+                        verify_tools_list_response(&srv_out, val, &mut store, effective_strict);
+                    if res.2 > 0 && !using_org_catalog {
                         let _ = store.save(&pin_path_out);
                     }
                     res
@@ -368,5 +399,37 @@ mod tests {
         assert_eq!(pinned, 0);
         assert_eq!(blocked, vec!["new_tool".to_string()]);
         assert!(resp["result"]["tools"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn effective_pin_store_prefers_synced_org_catalog_over_local_tofu() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-org-pins-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Without org-mcp-pins.json, loads local mcp-pins.json
+        let (_, path1, using_org1) = load_effective_pin_store(None, &dir);
+        assert!(!using_org1);
+        assert_eq!(path1, default_pin_file(&dir));
+
+        // Save org catalog
+        let mut org_pins = BTreeMap::new();
+        org_pins.insert("github::list_issues".into(), "a".repeat(64));
+        McpPinStore { pins: org_pins }
+            .save(&default_org_pin_file(&dir))
+            .unwrap();
+
+        let (store2, path2, using_org2) = load_effective_pin_store(None, &dir);
+        assert!(using_org2);
+        assert_eq!(path2, default_org_pin_file(&dir));
+        assert_eq!(
+            store2.pins.get("github::list_issues").map(String::as_str),
+            Some("a".repeat(64).as_str())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

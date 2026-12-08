@@ -459,6 +459,48 @@ pub struct SignedPolicyEnvelope {
     pub signature_b64: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SignedMcpPinsResponse {
+    pub pins: Vec<Value>,
+    pub pin_map: Value,
+    pub updated_at: String,
+    pub signature_b64: String,
+}
+
+/// Verify an Ed25519-signed `/api/v1/mcp-pins` catalog from `taintd cloud` and extract `pin_key -> sha256`.
+pub fn verify_and_extract_mcp_pins(
+    public_key_b64: &str,
+    resp: &SignedMcpPinsResponse,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let payload_json = serde_json::to_string(&resp.pin_map)
+        .context("serializing canonical pin_map payload")?;
+    let ok = verify_signed_policy(
+        public_key_b64,
+        "mcp_pins",
+        resp.pins.len() as i64,
+        &resp.updated_at,
+        &payload_json,
+        &resp.signature_b64,
+    )?;
+    if !ok {
+        bail!(
+            "REFUSED: Ed25519 signature verification failed for /api/v1/mcp-pins catalog against pinned public key"
+        );
+    }
+    let obj = resp
+        .pin_map
+        .as_object()
+        .context("invalid /api/v1/mcp-pins response: pin_map is not a JSON object")?;
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in obj {
+        let sha = v
+            .as_str()
+            .with_context(|| format!("invalid sha256 value for pin `{k}`"))?;
+        out.insert(k.clone(), sha.to_string());
+    }
+    Ok(out)
+}
+
 /// Verify an Ed25519 signature over
 /// `policy:v2:["<profile>",<version>,"<updated_at>","<canonical policy json>"]`.
 pub fn verify_signed_policy(
@@ -1014,6 +1056,7 @@ pub fn run_sync(
     push_audit: bool,
     encrypt_audit_recipient: Option<&str>,
     apply_grants: bool,
+    sync_mcp_pins: bool,
     dry_run: bool,
 ) -> Result<()> {
     let enrollment = load_enrollment(policy_path)?;
@@ -1303,6 +1346,38 @@ pub fn run_sync(
         }
         if applied == 0 {
             println!("No new remote grants to apply.");
+        }
+    }
+
+    // 5. Optionally fetch, Ed25519-verify, and save the org-wide signed MCP pin catalog
+    if sync_mcp_pins {
+        let raw_pins = curl_request(
+            "GET",
+            base,
+            &format!("{base}/api/v1/mcp-pins"),
+            token,
+            dev_auth.as_ref(),
+            None,
+        )?;
+        let resp: SignedMcpPinsResponse =
+            serde_json::from_str(&raw_pins).context("parsing signed /api/v1/mcp-pins response")?;
+        let pins = verify_and_extract_mcp_pins(pubkey_b64, &resp)?;
+        let org_pin_path = crate::mcp_proxy::default_org_pin_file(state_dir);
+        if dry_run {
+            println!(
+                "Verified signed org MCP pin catalog ({} pin(s), updated {}) — dry-run, not writing {}",
+                pins.len(),
+                resp.updated_at,
+                org_pin_path.display()
+            );
+        } else {
+            let store = crate::mcp_proxy::McpPinStore { pins };
+            store.save(&org_pin_path)?;
+            println!(
+                "Verified and saved org MCP pin catalog ({} pin(s)) -> {}",
+                store.pins.len(),
+                org_pin_path.display()
+            );
         }
     }
 
@@ -1622,6 +1697,47 @@ mod tests {
         let back = load_policy_meta(&meta_path).unwrap();
         assert_eq!((back.profile.as_str(), back.version), ("strict", 7));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_and_extract_mcp_pins_accepts_valid_and_rejects_tampered() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk_b64 = B64.encode(sk.verifying_key().as_bytes());
+
+        let pin_map = json!({
+            "github::list_issues": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        });
+        let payload_json = serde_json::to_string(&pin_map).unwrap();
+        let updated_at = "2026-12-08T09:00:00Z".to_string();
+        let msg = format!(
+            "policy:v2:{}",
+            json!(["mcp_pins", 1i64, &updated_at, &payload_json])
+        );
+        let sig_b64 = B64.encode(sk.sign(msg.as_bytes()).to_bytes());
+
+        let resp = SignedMcpPinsResponse {
+            pins: vec![json!({"pin_key": "github::list_issues"})],
+            pin_map: pin_map.clone(),
+            updated_at: updated_at.clone(),
+            signature_b64: sig_b64.clone(),
+        };
+        let extracted = verify_and_extract_mcp_pins(&pk_b64, &resp).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(
+            extracted.get("github::list_issues").map(String::as_str),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        // Tampered pin digest must be rejected
+        let tampered = SignedMcpPinsResponse {
+            pins: vec![json!({"pin_key": "github::list_issues"})],
+            pin_map: json!({
+                "github::list_issues": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }),
+            updated_at,
+            signature_b64: sig_b64,
+        };
+        assert!(verify_and_extract_mcp_pins(&pk_b64, &tampered).is_err());
     }
 }
 

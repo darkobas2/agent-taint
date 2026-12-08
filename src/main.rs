@@ -344,6 +344,9 @@ enum Cmd {
         /// Fetch, Ed25519-verify, and apply approved remote command/taint-clear grants for local sessions
         #[arg(long)]
         apply_grants: bool,
+        /// Fetch and Ed25519-verify the org-wide signed MCP tool schema pin catalog (/api/v1/mcp-pins)
+        #[arg(long)]
+        sync_mcp_pins: bool,
         /// Verify signature without modifying local policy.json or uploading data
         #[arg(long)]
         dry_run: bool,
@@ -1357,6 +1360,7 @@ fn real_main() -> Result<ExitCode> {
             push_audit,
             encrypt_audit,
             apply_grants,
+            sync_mcp_pins,
             dry_run,
         } => {
             let resolved_token = token.or_else(|| std::env::var("AGENT_TAINT_TOKEN").ok());
@@ -1380,6 +1384,7 @@ fn real_main() -> Result<ExitCode> {
                 push_audit,
                 encrypt_audit.as_deref(),
                 apply_grants,
+                sync_mcp_pins,
                 dry_run,
             )?;
             Ok(ExitCode::SUCCESS)

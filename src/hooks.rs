@@ -52,15 +52,34 @@ pub enum HookPhase {
     Post,
 }
 
-fn read_stdin_json() -> Value {
+enum StdinJson {
+    Empty,
+    Valid(Value),
+    Malformed(String),
+}
+
+fn read_stdin_json() -> StdinJson {
     if io::stdin().is_terminal() {
-        return Value::Null;
+        return StdinJson::Empty;
     }
     let mut buf = String::new();
-    if io::stdin().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
-        return Value::Null;
+    if let Err(err) = io::stdin().read_to_string(&mut buf) {
+        return StdinJson::Malformed(format!("stdin read error: {err}"));
     }
-    serde_json::from_str(&buf).unwrap_or(Value::Null)
+    if buf.trim().is_empty() {
+        return StdinJson::Empty;
+    }
+    match serde_json::from_str(&buf) {
+        Ok(v) => StdinJson::Valid(v),
+        Err(err) => StdinJson::Malformed(format!("invalid JSON hook payload: {err}")),
+    }
+}
+
+fn parse_stringified_args(args: Value) -> Value {
+    match args {
+        Value::String(ref s) => serde_json::from_str::<Value>(s).unwrap_or(args),
+        other => other,
+    }
 }
 
 fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvocation) {
@@ -76,7 +95,9 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let args = payload.get("tool_input").cloned().unwrap_or(Value::Null);
+            let args = parse_stringified_args(
+                payload.get("tool_input").cloned().unwrap_or(Value::Null),
+            );
             let cwd = payload
                 .get("cwd")
                 .and_then(|v| v.as_str())
@@ -101,6 +122,7 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
                 .get("tool_name")
                 .or_else(|| payload.get("tool"))
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| {
                     if payload.get("command").is_some() {
@@ -115,11 +137,13 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
                         String::new()
                     }
                 });
-            let args = payload
-                .get("tool_input")
-                .or_else(|| payload.get("arguments"))
-                .cloned()
-                .unwrap_or_else(|| payload.clone());
+            let args = parse_stringified_args(
+                payload
+                    .get("tool_input")
+                    .or_else(|| payload.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| payload.clone()),
+            );
             let cwd = payload
                 .get("cwd")
                 .and_then(|v| v.as_str())
@@ -379,6 +403,19 @@ fn posix_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// True only if `cmd` is already a single, unchained `agent-taint sandbox -- <cmd>` invocation
+/// with no extra sandbox flags (`--allow-net`, `--expose-env`, etc.) and no shell metacharacters
+/// that could break out of the sandboxed command.
+fn is_safe_already_sandboxed(cmd: &str) -> bool {
+    let Some(rest) = cmd.strip_prefix("agent-taint sandbox -- ") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest
+            .chars()
+            .any(|c| matches!(c, ';' | '|' | '&' | '\n' | '\r' | '`' | '$' | '<' | '>' | '(' | ')'))
+}
+
 /// Build a Claude Code `PreToolUse` JSON response with `updatedInput` that wraps an allowed
 /// `Bash` command inside `agent-taint sandbox -- sh -c '...'` when a session is tainted.
 pub fn build_claude_sandbox_rewrite(inv: &ToolInvocation) -> Option<Value> {
@@ -386,9 +423,11 @@ pub fn build_claude_sandbox_rewrite(inv: &ToolInvocation) -> Option<Value> {
         return None;
     }
     let cmd = inv.args.get("command").and_then(Value::as_str)?.trim();
-    if cmd.is_empty() || cmd.starts_with("agent-taint sandbox ") {
+    if cmd.is_empty() || is_safe_already_sandboxed(cmd) {
         return None;
     }
+    // Never trust arbitrary `agent-taint sandbox ...` prefixes to skip wrapping:
+    // `agent-taint sandbox -- true; <unsandboxed>` or `--allow-net` would bypass isolation.
     let wrapped = format!("agent-taint sandbox -- sh -c {}", posix_single_quote(cmd));
     let mut updated = inv.args.as_object()?.clone();
     updated.insert("command".to_string(), json!(wrapped));
@@ -409,7 +448,17 @@ pub fn run_hook(
     strict_override: bool,
     audit_override: bool,
 ) -> ExitCode {
-    let payload = read_stdin_json();
+    let payload = match read_stdin_json() {
+        StdinJson::Valid(v) => v,
+        StdinJson::Empty => Value::Null,
+        StdinJson::Malformed(err) => {
+            if phase == HookPhase::Pre {
+                eprintln!("agent-taint: BLOCKED ({err})");
+                return ExitCode::from(2);
+            }
+            return ExitCode::SUCCESS;
+        }
+    };
     let (session_id, inv) = parse_invocation(harness, &payload);
     let _session_lock = lock_session(state_dir, &session_id);
 

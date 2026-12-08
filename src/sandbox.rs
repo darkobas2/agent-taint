@@ -40,6 +40,8 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "AWS_SESSION_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
+    "GITLAB_TOKEN",
+    "NPM_TOKEN",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
@@ -48,6 +50,9 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "BWS_ACCESS_TOKEN",
     "VAULT_TOKEN",
     "OP_SERVICE_ACCOUNT_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "DATABASE_URL",
+    "SSH_AUTH_SOCK",
 ];
 
 /// Non-secret user toolchain / runtime paths under `$HOME` that are safe to expose read-only
@@ -57,7 +62,6 @@ const SAFE_HOME_TOOLCHAINS: &[&str] = &[
     ".cargo/config.toml",
     ".rustup",
     ".local/bin",
-    ".local/share",
     ".nvm",
     ".pyenv",
     ".rbenv",
@@ -99,6 +103,7 @@ pub fn find_cwd_secret_files(cwd: &Path) -> Vec<PathBuf> {
     out
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn build_bwrap_args(
     home: &Path,
     cwd: &Path,
@@ -451,17 +456,24 @@ const WRAP_SCRUBBED_ENV_VARS: &[&str] = &[
     "AWS_SESSION_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
+    "GITLAB_TOKEN",
+    "NPM_TOKEN",
     "CARGO_REGISTRY_TOKEN",
     "BW_SESSION",
     "BWS_ACCESS_TOKEN",
     "VAULT_TOKEN",
     "OP_SERVICE_ACCOUNT_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "DATABASE_URL",
+    "SSH_AUTH_SOCK",
 ];
 
 /// Relative paths under `$HOME` that a wrapped coding harness needs read-write access to in order
 /// to authenticate, store session history, and invoke `agent-taint` hooks.
+/// Note: `.config/agent-taint` is intentionally mounted READ-ONLY so a prompt-injected agent
+/// cannot weaken its own policy.json.
 pub fn wrap_harness_home_paths(harness: &str) -> Vec<&'static str> {
-    let mut paths = vec![".config/agent-taint", ".local/state/agent-taint"];
+    let mut paths = vec![".cache/agent-taint", ".local/state/agent-taint"];
     let bin = Path::new(harness)
         .file_name()
         .and_then(|s| s.to_str())
@@ -491,6 +503,7 @@ pub fn wrap_harness_home_paths(harness: &str) -> Vec<&'static str> {
     paths
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn build_wrap_bwrap_args(
     home: &Path,
     cwd: &Path,
@@ -544,6 +557,16 @@ pub fn build_wrap_bwrap_args(
             args.push(p_str.clone());
             args.push(p_str);
         }
+    }
+
+    // Mount `.config/agent-taint` read-only so the wrapped harness can read policy/enrollment
+    // without being able to tamper with `policy.json`.
+    let at_cfg = home.join(".config/agent-taint");
+    if at_cfg.exists() {
+        let p_str = at_cfg.to_string_lossy().to_string();
+        args.push("--ro-bind".into());
+        args.push(p_str.clone());
+        args.push(p_str);
     }
 
     for rel in wrap_harness_home_paths(harness) {
@@ -637,6 +660,9 @@ pub fn build_wrap_seatbelt_profile(
     lines.push("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))".to_string());
     lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))".to_string());
 
+    let at_cfg = escape_sb(&home.join(".config/agent-taint").to_string_lossy());
+    lines.push(format!("(allow file-read* (subpath \"{at_cfg}\"))"));
+
     for rel in &allowed_harness_paths {
         let p = escape_sb(&home.join(rel).to_string_lossy());
         lines.push(format!("(allow file-read* file-write* (subpath \"{p}\"))"));
@@ -680,8 +706,17 @@ pub fn run_wrap(
         bail!("--proxy-egress requires at least one --allow-host or --allow-policy-hosts");
     }
 
-    let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
-    let cwd = std::env::current_dir().context("reading current directory")?;
+    let raw_home = crate::state::trusted_home_dir().context("resolving trusted home directory")?;
+    let home = std::fs::canonicalize(&raw_home).unwrap_or(raw_home);
+    let raw_cwd = std::env::current_dir().context("reading current directory")?;
+    let cwd = std::fs::canonicalize(&raw_cwd).unwrap_or(raw_cwd);
+    if home.starts_with(&cwd) && cwd != home {
+        bail!(
+            "refusing to wrap from {}: it is an ancestor of $HOME ({})",
+            cwd.display(),
+            home.display()
+        );
+    }
     let allow_net = !no_net;
 
     let ebpf_allowlist = if allow_hosts.is_empty() || proxy_egress {
@@ -740,7 +775,7 @@ pub fn run_wrap(
             .status()
             .context("failed to execute macOS `sandbox-exec`")?;
         let code = status.code().unwrap_or(1) as u8;
-        return Ok(ExitCode::from(code));
+        Ok(ExitCode::from(code))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -866,8 +901,17 @@ pub fn run_sandbox(
         bail!("--proxy-egress requires at least one --allow-host or --allow-policy-hosts");
     }
 
-    let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
-    let cwd = std::env::current_dir().context("reading current directory")?;
+    let raw_home = crate::state::trusted_home_dir().context("resolving trusted home directory")?;
+    let home = std::fs::canonicalize(&raw_home).unwrap_or(raw_home);
+    let raw_cwd = std::env::current_dir().context("reading current directory")?;
+    let cwd = std::fs::canonicalize(&raw_cwd).unwrap_or(raw_cwd);
+    if home.starts_with(&cwd) && cwd != home {
+        bail!(
+            "refusing to sandbox from {}: it is an ancestor of $HOME ({})",
+            cwd.display(),
+            home.display()
+        );
+    }
     if let Some(masked) = HIDDEN_HOME_DIRS
         .iter()
         .map(|rel| home.join(rel))
@@ -932,7 +976,7 @@ pub fn run_sandbox(
             .status()
             .context("failed to execute macOS `sandbox-exec`")?;
         let code = status.code().unwrap_or(1) as u8;
-        return Ok(ExitCode::from(code));
+        Ok(ExitCode::from(code))
     }
 
     #[cfg(not(target_os = "macos"))]

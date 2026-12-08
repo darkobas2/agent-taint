@@ -15,6 +15,7 @@ This roadmap tracks capabilities across OSS (`agent-taint`, `agent-gate`) and Co
 - **`agent-gate`**: GPG/SSH signed repo configs, static skill risk profiling, and automatic `agent-taint` binary/hook pinning.
 
 ## Completed Milestones — Commercial Fleet Cloud (`taintd cloud`)
+- **Fleet-Scale Tuning (10–50+ Endpoints, Zero Clutter)**: atomic `POST /api/v1/machines/bulk` (profiles, tags, kind) with multi-select + sticky Bulk Action Bar; instant search, profile/tag/health facets, sorting, collapsible grouping, and slide-over endpoint detail drawer; triage-first Overview & collapsible templates; multi-scope Learn (`?machines=`, `?profile=`, `?tag=`, `?since=`) with baseline subtraction, `*.domain` wildcard collapse, `top_rules` chips, and bulk promotion; plus `--scale 50` fleet seed script and expanded API/RBAC/MCP-pin tests.
 - **Enterprise SSO (OIDC), RBAC & SIEM Streaming**: `TAINTD_TIER=enterprise` / license gate, OIDC group-to-role RBAC (`admin`, `operator`, `viewer`), and live audit streaming in OTLP JSON, Splunk HEC, Datadog Logs, and JSONL (`SIEM_WEBHOOK_URL` + `SIEM_FORMAT`).
 - **Org-Wide Signed MCP Pin Catalog (`/api/v1/mcp-pins`)**: centrally managed, Ed25519-signed MCP tool schema allowlists so endpoints verify against org-approved hashes rather than local TOFU.
 - **Fleet Posture, Unhooked-Harness & Heartbeat Drift Alerts**: webhook alerts (`ALERT_WEBHOOK_URL` + `DRIFT_HEARTBEAT_MINUTES`) for unhooked harnesses and stale endpoints.

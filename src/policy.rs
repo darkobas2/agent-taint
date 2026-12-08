@@ -1125,7 +1125,15 @@ pub fn cwd_is_untrusted_repo(cwd: Option<&str>, policy: &Policy) -> Option<Strin
 fn is_shell_tool(name_lower: &str) -> bool {
     matches!(
         name_lower,
-        "bash" | "run_command" | "shell" | "execute_command" | "terminal"
+        "bash"
+            | "bash_tool"
+            | "run_command"
+            | "run_in_terminal"
+            | "run_shell_command"
+            | "shell"
+            | "shell_command"
+            | "execute_command"
+            | "terminal"
     )
 }
 
@@ -1580,11 +1588,12 @@ fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
 /// so shell-level command segmentation does not parse embedded script/data lines as shell commands.
 fn strip_heredoc_bodies(cmd: &str) -> String {
     let mut out = String::with_capacity(cmd.len());
-    let mut pending: Vec<(String, bool)> = Vec::new();
+    // (delimiter, strip_tabs, quoted)
+    let mut pending: Vec<(String, bool, bool)> = Vec::new();
 
     for line in cmd.split('\n') {
         let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
-        if let Some((delim, strip_tabs)) = pending.first() {
+        if let Some((delim, strip_tabs, quoted)) = pending.first() {
             let candidate = if *strip_tabs {
                 trimmed_cr.trim_start_matches('\t')
             } else {
@@ -1592,6 +1601,12 @@ fn strip_heredoc_bodies(cmd: &str) -> String {
             };
             if candidate == delim {
                 pending.remove(0);
+            } else if !*quoted && (trimmed_cr.contains("$(") || trimmed_cr.contains('`')) {
+                // Unquoted heredocs execute `$(...)` and backtick command substitutions in POSIX shell.
+                for sub in extract_command_substitutions(trimmed_cr) {
+                    out.push_str(&sub);
+                    out.push('\n');
+                }
             }
             continue;
         }
@@ -1639,6 +1654,7 @@ fn strip_heredoc_bodies(cmd: &str) -> String {
                     }
                     let mut delim = String::new();
                     let mut dq: Option<u8> = None;
+                    let mut was_quoted = false;
                     while i < bytes.len() {
                         let ch = bytes[i];
                         if let Some(q) = dq {
@@ -1649,9 +1665,11 @@ fn strip_heredoc_bodies(cmd: &str) -> String {
                             }
                             i += 1;
                         } else if ch == b'\'' || ch == b'"' {
+                            was_quoted = true;
                             dq = Some(ch);
                             i += 1;
                         } else if ch == b'\\' && i + 1 < bytes.len() {
+                            was_quoted = true;
                             delim.push(bytes[i + 1] as char);
                             i += 2;
                         } else if ch.is_ascii_whitespace()
@@ -1664,7 +1682,7 @@ fn strip_heredoc_bodies(cmd: &str) -> String {
                         }
                     }
                     if !delim.is_empty() {
-                        pending.push((delim, strip_tabs));
+                        pending.push((delim, strip_tabs, was_quoted));
                     }
                 }
                 _ => i += 1,
@@ -3179,41 +3197,107 @@ fn contains_secret_env_var(cmd: &str) -> bool {
     false
 }
 
+fn is_shell_interpreter(base: &str) -> bool {
+    matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+}
+
+fn is_shell_or_script_interpreter(base: &str) -> bool {
+    is_shell_interpreter(base)
+        || matches!(base, "node" | "nodejs" | "ruby" | "perl")
+        || base == "python"
+        || base.starts_with("python3")
+        || base.starts_with("python2")
+}
+
 fn shell_has_obfuscated_exec(cmd: &str) -> Option<&'static str> {
-    let lower = cmd.to_ascii_lowercase();
-    if (lower.contains("base64 -d") || lower.contains("base64 --decode"))
-        && (lower.contains("| sh")
-            || lower.contains("| bash")
-            || lower.contains("| zsh")
-            || lower.contains("| python")
-            || lower.contains("| node"))
-    {
-        return Some("base64-decoded pipe-to-shell blocked in tainted session");
-    }
-    if lower.contains("eval $(")
-        || lower.contains("eval \"$(")
-        || lower.contains("eval `")
-        || lower.contains("eval $")
-        || lower.contains("eval \"$")
-    {
-        return Some("dynamic eval execution blocked in tainted session");
-    }
     if cmd.contains("${!") {
         return Some("indirect shell variable expansion (`${!...}`) blocked in tainted session");
     }
-    if lower.contains("xargs")
-        && (lower.contains(" sh") || lower.contains(" bash") || lower.contains(" zsh"))
-    {
-        return Some("`xargs` shell execution blocked in tainted session");
-    }
-    if lower.contains("sh <<")
-        || lower.contains("bash <<")
-        || lower.contains("zsh <<")
-        || lower.contains("python <<")
-        || lower.contains("python3 <<")
-        || lower.contains("node <<")
-    {
-        return Some("heredoc interpreter execution blocked in tainted session");
+
+    let segments = split_shell_segments(cmd);
+    let has_pipe = cmd.contains('|');
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        let args = strip_segment_prefix(seg);
+        let Some(first) = args.first() else {
+            continue;
+        };
+        let base = Path::new(first)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(first)
+            .to_ascii_lowercase();
+
+        if base == "eval" {
+            return Some("dynamic eval execution blocked in tainted session");
+        }
+
+        // Heredoc or here-string fed into a shell interpreter (`bash -s <<EOF`, `sh <<< "..."`).
+        // Script interpreters (`python3`, `node`, `ruby`, `perl`) are inspected by the inline
+        // network/credential analyzers so local benign heredocs remain allowed.
+        if is_shell_interpreter(&base) && args.iter().skip(1).any(|a| a.starts_with("<<")) {
+            return Some("heredoc interpreter execution blocked in tainted session");
+        }
+
+        if is_shell_or_script_interpreter(&base) {
+            // Piped-to-interpreter reading stdin (`... | sh`, `base64 -d|bash -s`, `... | python3 -`).
+            if has_pipe && seg_idx > 0 {
+                let has_script_file = args.iter().skip(1).any(|a| {
+                    !a.starts_with('-') && !a.starts_with('<') && !a.starts_with('>')
+                });
+                let has_inline_flag = args.iter().skip(1).any(|a| {
+                    matches!(a.as_str(), "-c" | "-e" | "--eval")
+                        || (a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+                });
+                if !has_script_file && !has_inline_flag {
+                    return Some("piped interpreter execution blocked in tainted session");
+                }
+            }
+        }
+
+        if base == "xargs" {
+            // Find the target command invoked by `xargs` (skipping flags and their arguments).
+            let mut idx = 1;
+            while idx < args.len() {
+                let a = args[idx].as_str();
+                if a == "--" {
+                    idx += 1;
+                    break;
+                }
+                if a.starts_with('-') {
+                    if matches!(
+                        a,
+                        "-I" | "-L" | "-n" | "-P" | "-d" | "-E" | "-s" | "-a" | "--replace"
+                            | "--max-args"
+                            | "--max-lines"
+                            | "--max-procs"
+                            | "--delimiter"
+                            | "--eof"
+                            | "--arg-file"
+                    ) {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if let Some(target) = args.get(idx) {
+                let target_base = Path::new(target)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(target)
+                    .to_ascii_lowercase();
+                if is_shell_or_script_interpreter(&target_base)
+                    || matches!(
+                        target_base.as_str(),
+                        "curl" | "wget" | "ssh" | "scp" | "nc" | "netcat" | "eval"
+                    )
+                {
+                    return Some("`xargs` shell or egress execution blocked in tainted session");
+                }
+            }
+        }
     }
     None
 }

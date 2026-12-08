@@ -162,6 +162,29 @@ pub fn trusted_home_dir() -> Result<PathBuf> {
 }
 
 /// Validate an `XDG_CONFIG_HOME` or `XDG_CACHE_HOME` override against untrusted repo env injection.
+/// Canonicalize the longest existing ancestor prefix of `path` and re-append any non-existent
+/// trailing components so symlinks in parent directories cannot evade containment checks.
+fn canonicalize_with_nonexistent_tail(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for comp in tail.into_iter().rev() {
+                canon.push(comp);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 /// Rejects relative paths, paths outside the user's trusted home directory, paths inside or equal
 /// to the current working directory (when `cwd` is a subdirectory of home), and existing paths
 /// that are not owned by the current UID or are world-writable.
@@ -169,16 +192,15 @@ pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Optio
     if !candidate.is_absolute() {
         return false;
     }
-    let norm_home = fs::canonicalize(trusted_home).unwrap_or_else(|_| trusted_home.to_path_buf());
-    let norm_cand = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-
-    // Reject any path containing parent traversal components if canonicalize failed (non-existent path).
+    // Reject any path containing parent traversal components before canonicalization.
     if candidate
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return false;
     }
+    let norm_home = fs::canonicalize(trusted_home).unwrap_or_else(|_| trusted_home.to_path_buf());
+    let norm_cand = canonicalize_with_nonexistent_tail(candidate);
 
     // Must live inside the user's trusted home directory (blocks `/tmp/evil`, `/var/tmp/...`, etc.).
     if !norm_cand.starts_with(&norm_home) {
@@ -221,7 +243,24 @@ pub fn default_state_dir() -> Result<PathBuf> {
 }
 
 pub fn sanitize_session_id(id: &str) -> String {
-    let clean: String = id
+    let is_already_safe = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if is_already_safe {
+        return id.to_string();
+    }
+    if id.is_empty() {
+        return "default".to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let hash_hex: String = Sha256::digest(id.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let prefix: String = id
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -230,13 +269,9 @@ pub fn sanitize_session_id(id: &str) -> String {
                 '_'
             }
         })
-        .take(128)
+        .take(115)
         .collect();
-    if clean.is_empty() {
-        "default".to_string()
-    } else {
-        clean
-    }
+    format!("{prefix}_{hash_hex}")
 }
 
 pub fn session_file_path(state_dir: &Path, session_id: &str) -> PathBuf {

@@ -245,34 +245,63 @@ pub fn run_discover(
         return Ok(());
     }
 
-    println!("Discovered local stdio MCP servers ({}):", report.local_mcps.len());
+    let st = crate::ui::Style::stdout();
+
+    println!(
+        "{}",
+        st.bold(&format!(
+            "Local stdio MCP servers ({})",
+            report.local_mcps.len()
+        ))
+    );
+    if report.local_mcps.is_empty() {
+        println!("  {}", st.dim("(none found)"));
+    }
     for srv in &report.local_mcps {
         let trusted = policy
             .trusted_mcp_prefixes
             .iter()
             .any(|p| p.eq_ignore_ascii_case(srv));
-        let tag = if trusted { " [trusted]" } else { "" };
-        println!("  {srv}{tag}");
+        let tag = if trusted {
+            format!(" {}", st.green("[trusted]"))
+        } else {
+            format!(" {}", st.yellow("[untrusted]"))
+        };
+        println!("  {}{tag}", st.cyan(srv));
     }
 
     if !report.remote_mcps.is_empty() {
         println!(
-            "\nDiscovered remote HTTP/SSE MCP servers ({} — kept untrusted by default):",
-            report.remote_mcps.len()
+            "\n{} {}",
+            st.bold(&format!("Remote HTTP/SSE MCP servers ({})", report.remote_mcps.len())),
+            st.dim("— kept untrusted by default")
         );
         for srv in &report.remote_mcps {
-            println!("  {srv}");
+            println!("  {} {}", st.cyan(srv), st.yellow("[remote]"));
         }
     }
 
-    println!("\nDiscovered explicit SSH hosts from ~/.ssh/config ({}):", report.ssh_hosts.len());
+    println!(
+        "\n{}",
+        st.bold(&format!(
+            "SSH hosts from ~/.ssh/config ({})",
+            report.ssh_hosts.len()
+        ))
+    );
+    if report.ssh_hosts.is_empty() {
+        println!("  {}", st.dim("(none found)"));
+    }
     for h in &report.ssh_hosts {
         let allowed = policy
             .allowed_hosts
             .iter()
             .any(|a| a.eq_ignore_ascii_case(h));
-        let tag = if allowed { " [allowed]" } else { "" };
-        println!("  {h}{tag}");
+        let tag = if allowed {
+            format!(" {}", st.green("[allowed]"))
+        } else {
+            String::new()
+        };
+        println!("  {}{tag}", st.cyan(h));
     }
 
     if apply_local_mcp || apply_ssh {
@@ -308,17 +337,31 @@ pub fn run_discover(
             Ok((changed, changed))
         })?;
         if changed {
-            println!("\nUpdated {}", policy_path.display());
+            println!("\n{} Updated {}", st.ok(), st.dim(&policy_path.display().to_string()));
+        } else {
+            println!("\n{} Policy already up to date.", st.ok());
         }
     } else {
-        println!("\nNext steps (review before trusting):");
+        println!("\n{}", st.bold("Next steps (review before trusting):"));
         if !report.local_mcps.is_empty() {
-            println!("  agent-taint discover --apply-local-mcp   # trust discovered local stdio MCPs");
+            println!(
+                "  {}   {}",
+                st.cyan("agent-taint discover --apply-local-mcp"),
+                st.dim("# trust discovered local stdio MCPs")
+            );
         }
         if !report.ssh_hosts.is_empty() {
-            println!("  agent-taint discover --apply-ssh         # allow discovered ~/.ssh/config hosts");
+            println!(
+                "  {}         {}",
+                st.cyan("agent-taint discover --apply-ssh"),
+                st.dim("# allow discovered ~/.ssh/config hosts")
+            );
         }
-        println!("  agent-taint allow-host add <host>        # or add individual hosts manually");
+        println!(
+            "  {}        {}",
+            st.cyan("agent-taint allow-host add <host>"),
+            st.dim("# or add individual hosts manually")
+        );
     }
 
     Ok(())

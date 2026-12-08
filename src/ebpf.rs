@@ -624,9 +624,7 @@ pub mod linux {
         };
         if fd < 0 {
             let err = std::io::Error::last_os_error();
-            bail!(
-                "bpf(BPF_MAP_CREATE) failed: {err}. eBPF per-host egress requires CAP_BPF + CAP_NET_ADMIN (run with `sudo`, grant capabilities, configure Linux 6.9+ BPF tokens via `AGENT_TAINT_BPFFS`, or use `--proxy-egress`)"
-            );
+            bail!("bpf(BPF_MAP_CREATE) failed: {err} (requires CAP_BPF + CAP_NET_ADMIN)");
         }
         Ok(fd as RawFd)
     }
@@ -842,8 +840,7 @@ pub mod linux {
             Some("Mount cgroup v2 at /sys/fs/cgroup (unified cgroup hierarchy).".into())
         } else {
             Some(
-                "Run with `sudo agent-taint ...`, grant capabilities (`sudo setcap cap_bpf,cap_net_admin,cap_dac_override+ep $(which agent-taint)`), \
-                 configure a Linux 6.9+ delegated bpffs (`AGENT_TAINT_BPFFS`), or use `--proxy-egress` for unprivileged per-host filtering."
+                "Use `--proxy-egress` (no privileges needed), or run `agent-taint ebpf check` for CAP_BPF setup."
                     .into(),
             )
         };

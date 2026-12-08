@@ -769,14 +769,15 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         );
     }
 
-    println!("\n--- agent-taint guided setup ---");
+    let st = crate::ui::Style::stdout();
+    println!("\n{}", st.bold("agent-taint guided setup"));
     let report = discover_local()?;
     let is_first_run = !policy_path.exists();
     let mut pol = load_policy(policy_path)?;
     let mut changed = is_first_run;
 
     // 1. Mode & enforcement decisions
-    println!("\n[1/4] Enforcement mode & decisions");
+    println!("\n{} {}", st.cyan("[1/4]"), st.bold("Enforcement mode & decisions"));
     let default_audit = if is_first_run {
         true
     } else {
@@ -813,7 +814,7 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
     }
 
     // 2. Folders & per-project profiles
-    println!("\n[2/4] Folders & project boundaries (supports ~/ and * / ** globs)");
+    println!("\n{} {}", st.cyan("[2/4]"), st.bold("Folders & project boundaries (supports ~/ and * / ** globs)"));
     let untrusted_input = prompt_line(
         "  Untrusted folders that always start tainted (e.g. /tmp/*,~/Downloads/**, or Enter to skip): ",
     )?;
@@ -852,7 +853,7 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
     }
 
     // 3. Discovered MCP servers
-    println!("\n[3/4] MCP servers & network allowlists");
+    println!("\n{} {}", st.cyan("[3/4]"), st.bold("MCP servers & network allowlists"));
     let new_mcps: Vec<&String> = report
         .local_mcps
         .iter()
@@ -909,7 +910,7 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
     }
 
     // 4. Optional gh api prefixes
-    println!("\n[4/4] GitHub API allowlist");
+    println!("\n{} {}", st.cyan("[4/4]"), st.bold("GitHub API allowlist"));
     let gh_input = prompt_line(
         "  Optional read-only `gh api` prefixes to allow (e.g. repos/myorg/,orgs/myorg/, or Enter to skip): ",
     )?;
@@ -930,10 +931,14 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
 
     if changed {
         save_policy(policy_path, &pol)?;
-        println!("\nSaved policy to {}", policy_path.display());
+        println!("\n{} Saved policy to {}", st.ok(), st.dim(&policy_path.display().to_string()));
     }
     println!(
-        "Setup complete. Re-run anytime with `agent-taint setup`, or approve observed hosts/MCPs with `agent-taint review -i` (or `/taint-review`)."
+        "{} Setup complete. Re-run anytime with {}, or approve observed hosts/MCPs with {} (or {}).",
+        st.ok(),
+        st.cyan("agent-taint setup"),
+        st.cyan("agent-taint review -i"),
+        st.cyan("/taint-review")
     );
     Ok(())
 }

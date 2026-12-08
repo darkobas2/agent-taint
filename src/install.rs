@@ -26,6 +26,10 @@ pub enum Harness {
     Agy,
     /// OpenCode (~/.config/opencode/plugins/agent-taint.ts plugin)
     Opencode,
+    /// OpenAI Codex CLI (~/.codex/hooks.json PreToolUse + PostToolUse hooks)
+    Codex,
+    /// Google Gemini CLI (~/.gemini/settings.json BeforeTool + AfterTool hooks)
+    Gemini,
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -173,6 +177,8 @@ pub fn default_system_managed_path(harness: Harness) -> PathBuf {
         }
         Harness::Agy => PathBuf::from("/etc/antigravity/plugins/agent-taint/plugin.json"),
         Harness::Opencode => PathBuf::from("/etc/opencode/plugins/agent-taint.ts"),
+        Harness::Codex => PathBuf::from("/etc/codex/hooks.json"),
+        Harness::Gemini => PathBuf::from("/etc/gemini-cli/settings.json"),
     }
 }
 
@@ -278,7 +284,7 @@ pub fn install_system_managed(
             });
             serde_json::to_vec_pretty(&doc)?
         }
-        Harness::Agy | Harness::Opencode => {
+        Harness::Agy | Harness::Opencode | Harness::Codex | Harness::Gemini => {
             anyhow::bail!(
                 "--system managed-settings install is supported for `claude`, `cursor`, and `vscode` (pass --output <path> to generate an MDM template)"
             );
@@ -651,6 +657,80 @@ export default {{
                 "Installed VS Code / Copilot preToolUse + postToolUse hooks in {}",
                 hooks_path.display()
             );
+        }
+        Harness::Codex => {
+            let hooks_path = home.join(".codex").join("hooks.json");
+            if let Some(parent) = hooks_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut doc: Value = if hooks_path.exists() {
+                let raw = fs::read_to_string(&hooks_path)?;
+                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({})
+            };
+            let bin = resolve_hook_binary_shell(false);
+            let pre_cmd = format!(
+                "{bin} hook codex pre{strict_flag}; s=$?; [ $s -eq 0 ] || {{ [ $s -eq 2 ] || echo \"agent-taint: guard failed (exit $s), blocking\" >&2; exit 2; }}"
+            );
+            let post_cmd = format!("{bin} hook codex post");
+            let hooks = doc
+                .as_object_mut()
+                .context("~/.codex/hooks.json must be a JSON object")?
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .context("hooks must be a JSON object")?;
+            let added_pre = ensure_claude_event(hooks, "PreToolUse", &pre_cmd)?;
+            let added_post = ensure_claude_event(hooks, "PostToolUse", &post_cmd)?;
+            if added_pre || added_post {
+                fs::write(&hooks_path, serde_json::to_vec_pretty(&doc)?)?;
+                println!(
+                    "Installed Codex CLI PreToolUse (fail-closed) + PostToolUse hooks in {}",
+                    hooks_path.display()
+                );
+            } else {
+                println!(
+                    "Codex CLI agent-taint hooks already present in {}",
+                    hooks_path.display()
+                );
+            }
+        }
+        Harness::Gemini => {
+            let settings_path = home.join(".gemini").join("settings.json");
+            if let Some(parent) = settings_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut doc: Value = if settings_path.exists() {
+                let raw = fs::read_to_string(&settings_path)?;
+                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({})
+            };
+            let bin = resolve_hook_binary_shell(false);
+            let pre_cmd = format!("{bin} hook gemini pre{strict_flag}");
+            let post_cmd = format!("{bin} hook gemini post");
+            let hooks = doc
+                .as_object_mut()
+                .context("~/.gemini/settings.json must be a JSON object")?
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .context("hooks must be a JSON object")?;
+            let added_pre = ensure_claude_event(hooks, "BeforeTool", &pre_cmd)?;
+            let added_post = ensure_claude_event(hooks, "AfterTool", &post_cmd)?;
+            if added_pre || added_post {
+                fs::write(&settings_path, serde_json::to_vec_pretty(&doc)?)?;
+                println!(
+                    "Installed Gemini CLI BeforeTool + AfterTool hooks in {}",
+                    settings_path.display()
+                );
+            } else {
+                println!(
+                    "Gemini CLI agent-taint hooks already present in {}",
+                    settings_path.display()
+                );
+            }
         }
     }
 

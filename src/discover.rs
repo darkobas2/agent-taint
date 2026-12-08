@@ -187,6 +187,18 @@ pub fn discover_local() -> Result<DiscoveryReport> {
         report.unhooked_harnesses.insert("opencode".into());
     }
 
+    if file_contains(&home.join(".codex").join("hooks.json"), "agent-taint") {
+        report.installed_harnesses.insert("codex".into());
+    } else if home.join(".codex").exists() {
+        report.unhooked_harnesses.insert("codex".into());
+    }
+
+    if file_contains(&home.join(".gemini").join("settings.json"), "agent-taint") {
+        report.installed_harnesses.insert("gemini".into());
+    } else if home.join(".gemini").join("settings.json").exists() {
+        report.unhooked_harnesses.insert("gemini".into());
+    }
+
     Ok(report)
 }
 

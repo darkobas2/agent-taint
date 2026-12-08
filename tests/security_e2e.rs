@@ -90,6 +90,18 @@ fn build_payload(harness: &str, session_id: &str, tool: &str, input: Value, cwd:
             "args": input,
             "directory": cwd,
         }),
+        "codex" => json!({
+            "thread_id": session_id,
+            "tool_name": tool,
+            "tool_input": input,
+            "workdir": cwd,
+        }),
+        "gemini" => json!({
+            "sessionId": session_id,
+            "toolName": tool,
+            "toolInput": input,
+            "cwd": cwd,
+        }),
         other => panic!("unsupported harness {other}"),
     }
 }
@@ -168,6 +180,37 @@ fn parse_verdict(harness: &str, out: &Output) -> HookVerdict {
                 HookVerdict::Allow
             }
         }
+        "codex" => {
+            if code == 2 {
+                return HookVerdict::Deny;
+            }
+            assert_eq!(code, 0, "codex unexpected exit {code}: stderr={stderr}");
+            if let Ok(v) = serde_json::from_str::<Value>(stdout.trim())
+                && v["hookSpecificOutput"]["permissionDecision"] == "ask"
+            {
+                return HookVerdict::Ask;
+            }
+            HookVerdict::Allow
+        }
+        "gemini" => {
+            let v: Value = serde_json::from_str(stdout.trim())
+                .unwrap_or_else(|e| panic!("gemini invalid json ({e}): {stdout:?} stderr={stderr}"));
+            match v["decision"].as_str() {
+                Some("deny") => {
+                    assert_eq!(code, 2, "gemini deny must also exit 2");
+                    HookVerdict::Deny
+                }
+                Some("ask") => {
+                    assert_eq!(code, 0);
+                    HookVerdict::Ask
+                }
+                Some("allow") => {
+                    assert_eq!(code, 0);
+                    HookVerdict::Allow
+                }
+                other => panic!("gemini unexpected decision {other:?}: {v}"),
+            }
+        }
         other => panic!("unsupported harness {other}"),
     }
 }
@@ -179,7 +222,7 @@ fn all_five_harnesses_enforce_taint_exfil_self_tamper_and_strict_shell() {
     let policy_path = work.join("missing-policy.json");
     let cwd = "/home/u/proj";
 
-    for harness in ["claude", "cursor", "vscode", "agy", "opencode"] {
+    for harness in ["claude", "cursor", "vscode", "agy", "opencode", "codex", "gemini"] {
         let tainted_sess = format!("sess-tainted-{harness}");
         let clean_sess = format!("sess-clean-{harness}");
 

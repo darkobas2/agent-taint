@@ -29,16 +29,68 @@ pub enum Harness {
 }
 
 fn home_dir() -> Result<PathBuf> {
-    let h = std::env::var("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(h))
+    crate::state::trusted_home_dir()
+}
+
+/// Shell-quote an executable path only when it contains whitespace or shell metacharacters.
+fn shell_quote_bin(path: &str) -> String {
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':'))
+    {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// Resolve the `agent-taint` binary path to embed in installed hooks so an untrusted repo
+/// overriding `PATH` cannot intercept hook execution.
+/// - For user installs (`system_install == false`): pins the canonical absolute path of the
+///   running `agent-taint` binary (falling back to `"agent-taint"` when invoked from a cargo
+///   test binary whose filename is not `agent-taint`).
+/// - For system/MDM installs (`system_install == true`): pins only when the running binary
+///   already lives in a standard system bin directory (`/usr/local/bin`, `/usr/bin`,
+///   `/opt/homebrew/bin`); otherwise emits `"agent-taint"` for cross-host MDM portability.
+fn resolve_hook_binary_raw(system_install: bool) -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return "agent-taint".to_string();
+    };
+    let canonical = fs::canonicalize(&exe).unwrap_or(exe);
+    let is_named_agent_taint = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "agent-taint");
+    if !is_named_agent_taint {
+        return "agent-taint".to_string();
+    }
+    let path_str = canonical.to_string_lossy().to_string();
+    if system_install {
+        const SYSTEM_PREFIXES: &[&str] = &["/usr/local/bin/", "/usr/bin/", "/opt/homebrew/bin/"];
+        if SYSTEM_PREFIXES.iter().any(|p| path_str.starts_with(p)) {
+            path_str
+        } else {
+            "agent-taint".to_string()
+        }
+    } else {
+        path_str
+    }
+}
+
+fn resolve_hook_binary_shell(system_install: bool) -> String {
+    shell_quote_bin(&resolve_hook_binary_raw(system_install))
 }
 
 /// Claude Code's pre hook, failing closed: Claude Code runs a tool when a hook exits with anything but 2 (a missing
 /// binary is 127, an internal error 1), so any failure becomes a block.
-fn claude_pre_command(strict_flag: &str) -> String {
+fn claude_pre_command(bin: &str, strict_flag: &str) -> String {
     format!(
-        "agent-taint hook claude pre{strict_flag}; s=$?; [ $s -eq 0 ] || {{ [ $s -eq 2 ] || echo \"agent-taint: guard failed (exit $s), blocking; is agent-taint on PATH?\" >&2; exit 2; }}"
+        "{bin} hook claude pre{strict_flag}; s=$?; [ $s -eq 0 ] || {{ [ $s -eq 2 ] || echo \"agent-taint: guard failed (exit $s), blocking; is agent-taint on PATH?\" >&2; exit 2; }}"
     )
+}
+
+fn is_agent_taint_hook_cmd(cmd: &str) -> bool {
+    cmd.contains("agent-taint") && (cmd.contains(" hook ") || cmd.contains(" review "))
 }
 
 fn ensure_claude_event(
@@ -62,7 +114,7 @@ fn ensure_claude_event(
             let Some(c) = h.get("command").and_then(Value::as_str) else {
                 continue;
             };
-            if c.contains("agent-taint hook ") {
+            if is_agent_taint_hook_cmd(c) {
                 found = true;
                 if c != cmd {
                     h["command"] = json!(cmd);
@@ -126,10 +178,11 @@ pub fn default_system_managed_path(harness: Harness) -> PathBuf {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn build_claude_managed_settings(strict: bool) -> Value {
+    let bin = resolve_hook_binary_shell(true);
     let strict_flag = if strict { " --strict" } else { "" };
-    let pre_cmd = claude_pre_command(strict_flag);
-    let post_cmd = "agent-taint hook claude post";
-    let start_cmd = "agent-taint review --nudge";
+    let pre_cmd = claude_pre_command(&bin, strict_flag);
+    let post_cmd = format!("{bin} hook claude post");
+    let start_cmd = format!("{bin} review --nudge");
     json!({
         "allowManagedHooksOnly": true,
         "hooks": {
@@ -178,10 +231,11 @@ pub fn install_system_managed(
             } else {
                 json!({})
             };
+            let bin = resolve_hook_binary_shell(true);
             let strict_flag = if strict { " --strict" } else { "" };
-            let pre_cmd = claude_pre_command(strict_flag);
-            let post_cmd = "agent-taint hook claude post";
-            let start_cmd = "agent-taint review --nudge";
+            let pre_cmd = claude_pre_command(&bin, strict_flag);
+            let post_cmd = format!("{bin} hook claude post");
+            let start_cmd = format!("{bin} review --nudge");
             let obj = doc
                 .as_object_mut()
                 .context("managed-settings.json must be a JSON object")?;
@@ -191,15 +245,16 @@ pub fn install_system_managed(
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .context("hooks must be a JSON object")?;
-            ensure_claude_event(hooks, "SessionStart", start_cmd)?;
+            ensure_claude_event(hooks, "SessionStart", &start_cmd)?;
             ensure_claude_event(hooks, "PreToolUse", &pre_cmd)?;
-            ensure_claude_event(hooks, "PostToolUse", post_cmd)?;
+            ensure_claude_event(hooks, "PostToolUse", &post_cmd)?;
             serde_json::to_vec_pretty(&doc)?
         }
         Harness::Cursor => {
+            let bin = resolve_hook_binary_shell(true);
             let strict_flag = if strict { " --strict" } else { "" };
-            let pre_cmd = format!("agent-taint hook cursor pre{strict_flag}");
-            let post_cmd = "agent-taint hook cursor post";
+            let pre_cmd = format!("{bin} hook cursor pre{strict_flag}");
+            let post_cmd = format!("{bin} hook cursor post");
             let doc = json!({
                 "version": 1,
                 "hooks": {
@@ -210,9 +265,10 @@ pub fn install_system_managed(
             serde_json::to_vec_pretty(&doc)?
         }
         Harness::Vscode => {
+            let bin = resolve_hook_binary_shell(true);
             let strict_flag = if strict { " --strict" } else { "" };
-            let pre_cmd = format!("agent-taint hook vscode pre{strict_flag}");
-            let post_cmd = "agent-taint hook vscode post";
+            let pre_cmd = format!("{bin} hook vscode pre{strict_flag}");
+            let post_cmd = format!("{bin} hook vscode post");
             let doc = json!({
                 "version": 1,
                 "hooks": {
@@ -290,9 +346,10 @@ pub fn install_harness(
                 json!({})
             };
 
-            let pre_cmd = claude_pre_command(strict_flag);
-            let post_cmd = "agent-taint hook claude post";
-            let start_cmd = "agent-taint review --nudge";
+            let bin = resolve_hook_binary_shell(false);
+            let pre_cmd = claude_pre_command(&bin, strict_flag);
+            let post_cmd = format!("{bin} hook claude post");
+            let start_cmd = format!("{bin} review --nudge");
 
             let hooks = doc
                 .as_object_mut()
@@ -302,9 +359,9 @@ pub fn install_harness(
                 .as_object_mut()
                 .context("hooks must be a JSON object")?;
 
-            let added_start = ensure_claude_event(hooks, "SessionStart", start_cmd)?;
+            let added_start = ensure_claude_event(hooks, "SessionStart", &start_cmd)?;
             let added_pre = ensure_claude_event(hooks, "PreToolUse", &pre_cmd)?;
-            let added_post = ensure_claude_event(hooks, "PostToolUse", post_cmd)?;
+            let added_post = ensure_claude_event(hooks, "PostToolUse", &post_cmd)?;
 
             if added_start || added_pre || added_post {
                 fs::write(&settings_path, serde_json::to_vec_pretty(&doc)?)?;
@@ -336,8 +393,10 @@ pub fn install_harness(
                 .join("agent-taint");
             fs::create_dir_all(&dir)?;
 
-            let pre_cmd = format!("agent-taint hook agy pre{strict_flag}");
-            let post_cmd = "agent-taint hook agy post";
+            let bin = resolve_hook_binary_shell(false);
+            let pre_cmd = format!("{bin} hook agy pre{strict_flag}");
+            let post_cmd = format!("{bin} hook agy post");
+            let start_cmd = format!("{bin} review --nudge");
 
             let plugin_json = json!({
                 "name": "agent-taint",
@@ -348,7 +407,7 @@ pub fn install_harness(
                     "SessionStart": [
                         {
                             "type": "command",
-                            "command": "agent-taint review --nudge",
+                            "command": start_cmd,
                             "timeout": 5
                         }
                     ],
@@ -402,12 +461,18 @@ pub fn install_harness(
             let dir = home.join(".config").join("opencode").join("plugins");
             fs::create_dir_all(&dir)?;
             let plugin_path = dir.join("agent-taint.ts");
+            let pinned_bin_json = serde_json::to_string(&resolve_hook_binary_raw(false))?;
             let ts = format!(
                 r#"import {{ spawnSync }} from "node:child_process";
 import {{ existsSync }} from "node:fs";
 import {{ join }} from "node:path";
 
+const PINNED_BIN = {pinned_bin_json};
+
 function execAgentTaint(args: string[], cwd: string, input: string) {{
+  if (PINNED_BIN.startsWith("/") && existsSync(PINNED_BIN)) {{
+    return spawnSync(PINNED_BIN, args, {{ cwd, input, encoding: "utf8" }});
+  }}
   let res = spawnSync("agent-taint", args, {{ cwd, input, encoding: "utf8" }});
   if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT" && process.env.HOME) {{
     const fallback = join(process.env.HOME, ".cargo", "bin", "agent-taint");
@@ -499,8 +564,9 @@ export default {{
                 .as_object_mut()
                 .context("hooks must be a JSON object")?;
 
-            let pre_cmd = format!("agent-taint hook cursor pre{strict_flag}");
-            let post_cmd = "agent-taint hook cursor post";
+            let bin = resolve_hook_binary_shell(false);
+            let pre_cmd = format!("{bin} hook cursor pre{strict_flag}");
+            let post_cmd = format!("{bin} hook cursor post");
 
             let upsert = |hooks: &mut serde_json::Map<String, Value>,
                           event: &str,
@@ -516,7 +582,7 @@ export default {{
                     if item
                         .get("command")
                         .and_then(Value::as_str)
-                        .is_some_and(|c| c.contains("agent-taint hook "))
+                        .is_some_and(is_agent_taint_hook_cmd)
                     {
                         let mut changed = false;
                         if item.get("command").and_then(Value::as_str) != Some(cmd) {
@@ -540,7 +606,7 @@ export default {{
             };
 
             let added_pre = upsert(hooks, "preToolUse", &pre_cmd, true)?;
-            let added_post = upsert(hooks, "postToolUse", post_cmd, false)?;
+            let added_post = upsert(hooks, "postToolUse", &post_cmd, false)?;
             if added_pre || added_post {
                 fs::write(&hooks_path, serde_json::to_vec_pretty(&doc)?)?;
                 println!(
@@ -558,8 +624,9 @@ export default {{
             let dir = home.join(".copilot").join("hooks");
             fs::create_dir_all(&dir)?;
             let hooks_path = dir.join("agent-taint.json");
-            let pre_cmd = format!("agent-taint hook vscode pre{strict_flag}");
-            let post_cmd = "agent-taint hook vscode post";
+            let bin = resolve_hook_binary_shell(false);
+            let pre_cmd = format!("{bin} hook vscode pre{strict_flag}");
+            let post_cmd = format!("{bin} hook vscode post");
             let doc = json!({
                 "version": 1,
                 "hooks": {

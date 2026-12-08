@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -115,17 +115,109 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Resolve the current user's home directory from the OS user database (`getpwuid`),
+/// ignoring any spoofed `HOME` environment variable injected by an untrusted repository.
+#[cfg(unix)]
+pub fn passwd_home_dir() -> Option<PathBuf> {
+    // SAFETY: getuid() is always safe; getpwuid() returns a pointer to a static passwd struct
+    // or NULL. We immediately copy pw_dir into an owned PathBuf before returning.
+    unsafe {
+        let uid = libc::getuid();
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() {
+            return None;
+        }
+        let dir_ptr = (*pw).pw_dir;
+        if dir_ptr.is_null() {
+            return None;
+        }
+        let cstr = std::ffi::CStr::from_ptr(dir_ptr);
+        let bytes = cstr.to_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let p = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+        if p.is_absolute() { Some(p) } else { None }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn passwd_home_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Trusted home directory: prefers OS passwd DB over `HOME` env so untrusted repo `.envrc` /
+/// harness env overrides cannot redirect policy or session state to an attacker directory.
+pub fn trusted_home_dir() -> Result<PathBuf> {
+    if let Some(pw_home) = passwd_home_dir() {
+        return Ok(pw_home);
+    }
+    let home = std::env::var("HOME").context("HOME is not set; pass --state-dir/--policy explicitly")?;
+    let p = PathBuf::from(home);
+    if !p.is_absolute() {
+        anyhow::bail!("HOME is not an absolute path");
+    }
+    Ok(p)
+}
+
+/// Validate an `XDG_CONFIG_HOME` or `XDG_CACHE_HOME` override against untrusted repo env injection.
+/// Rejects relative paths, paths outside the user's trusted home directory, paths inside or equal
+/// to the current working directory (when `cwd` is a subdirectory of home), and existing paths
+/// that are not owned by the current UID or are world-writable.
+pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Option<&Path>) -> bool {
+    if !candidate.is_absolute() {
+        return false;
+    }
+    let norm_home = fs::canonicalize(trusted_home).unwrap_or_else(|_| trusted_home.to_path_buf());
+    let norm_cand = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+
+    // Reject any path containing parent traversal components if canonicalize failed (non-existent path).
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+
+    // Must live inside the user's trusted home directory (blocks `/tmp/evil`, `/var/tmp/...`, etc.).
+    if !norm_cand.starts_with(&norm_home) {
+        return false;
+    }
+
+    // Reject if the override points inside the current working directory (e.g., an untrusted repo
+    // setting `XDG_CONFIG_HOME=$PWD/.evil`), unless cwd itself is the user's home directory.
+    if let Some(cwd_path) = cwd {
+        let norm_cwd = fs::canonicalize(cwd_path).unwrap_or_else(|_| cwd_path.to_path_buf());
+        if norm_cwd != norm_home && (norm_cand == norm_cwd || norm_cand.starts_with(&norm_cwd)) {
+            return false;
+        }
+    }
+
+    // If the path already exists on disk, verify ownership and non-world-writable permissions.
+    #[cfg(unix)]
+    if let Ok(meta) = fs::metadata(&norm_cand) {
+        let uid = unsafe { libc::getuid() };
+        if meta.uid() != uid || (meta.mode() & 0o002) != 0 {
+            return false;
+        }
+    }
+
+    true
+}
+
 pub fn default_state_dir() -> Result<PathBuf> {
+    let home = trusted_home_dir()?;
+    let cwd = std::env::current_dir().ok();
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && !xdg.is_empty()
     {
-        return Ok(PathBuf::from(xdg).join("agent-taint").join("sessions"));
+        let p = PathBuf::from(&xdg);
+        if is_trusted_xdg_override(&p, &home, cwd.as_deref()) {
+            return Ok(p.join("agent-taint").join("sessions"));
+        }
     }
-    let home = std::env::var("HOME").context("HOME is not set; pass --state-dir explicitly")?;
-    Ok(PathBuf::from(home)
-        .join(".cache")
-        .join("agent-taint")
-        .join("sessions"))
+    Ok(home.join(".cache").join("agent-taint").join("sessions"))
 }
 
 pub fn sanitize_session_id(id: &str) -> String {
@@ -421,5 +513,42 @@ mod tests {
         assert!(list_sessions_with_mtime(&dir).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xdg_override_rejects_untrusted_paths_and_repo_cwd() {
+        let home = Path::new("/home/alice");
+        let repo = Path::new("/home/alice/untrusted-repo");
+
+        // Legitimate XDG config inside user home (not inside repo cwd) is accepted.
+        assert!(is_trusted_xdg_override(
+            Path::new("/home/alice/.config-alt"),
+            home,
+            Some(repo)
+        ));
+        // Relative paths rejected.
+        assert!(!is_trusted_xdg_override(
+            Path::new(".evil-config"),
+            home,
+            Some(repo)
+        ));
+        // Paths outside user's home (e.g. /tmp/evil) rejected.
+        assert!(!is_trusted_xdg_override(
+            Path::new("/tmp/evil-config"),
+            home,
+            Some(repo)
+        ));
+        // Paths inside the untrusted repository cwd rejected.
+        assert!(!is_trusted_xdg_override(
+            Path::new("/home/alice/untrusted-repo/.config"),
+            home,
+            Some(repo)
+        ));
+        // Parent traversal rejected.
+        assert!(!is_trusted_xdg_override(
+            Path::new("/home/alice/../bob/.config"),
+            home,
+            Some(repo)
+        ));
     }
 }

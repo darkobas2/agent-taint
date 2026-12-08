@@ -7,12 +7,7 @@ This roadmap tracks capabilities across OSS (`agent-taint`, `agent-gate`) and Co
 ### 1. MCP Proxy v2 — Remote Transports
 - Add Streamable HTTP / SSE MCP transport support to `agent-taint mcp-proxy` alongside stdio.
 
-### 2. Security Hardening & Supply-Chain Verification
-- Expand the E2E security test suite across all 5 supported harnesses (Cursor, VS Code Copilot, Antigravity, OpenCode, Claude Code), plus parallel session-lock stress tests and macOS Seatbelt CI verification.
-- Harden hook binary and config path resolution against untrusted repository `env` overrides.
-- Signed release artifacts (GPG / Cosign attestations) and `cargo audit` in CI.
-
-### 3. Broader Harness & OS Coverage
+### 2. Broader Harness & OS Coverage
 - Native hook/plugin support for Codex CLI and Gemini CLI (beyond `agent-taint wrap`).
 - Optional Windows support (PowerShell hook adapter + AppContainer / Job Object sandboxing) for mixed-OS enterprise fleets.
 
@@ -32,6 +27,7 @@ This roadmap tracks capabilities across OSS (`agent-taint`, `agent-gate`) and Co
 - Scheduled SOC2 / ISO 27001 fleet posture and Shadow MCP digests (CSV/JSON/PDF) with automated evidence bundles.
 
 ## Completed Milestones — OSS (`agent-taint` & `agent-gate`)
+- **Security Hardening & Supply-Chain Verification**: hardened default policy/state path resolution against untrusted repo `HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME` overrides via OS passwd DB lookup (`getpwuid`) and XDG path validation; pinned canonical absolute binary paths in installed hooks across all 5 harnesses (preventing repo `PATH` hijacking); added integration E2E tests covering all 5 harnesses, parallel `flock` session-lock stress, env-poisoning resistance, and macOS Seatbelt verification; expanded `run_cases.py` with `--harness all --check-parity`; and added `macos-15` CI, `rustsec/audit-check`, keyless Cosign `SHA256SUMS.bundle` signing, and SLSA build provenance attestations (`actions/attest-build-provenance`).
 - **Org-Synced MCP Pin Enforcement (`agent-taint sync --sync-mcp-pins` → `mcp-proxy`)**: fetches and Ed25519-verifies the signed `/api/v1/mcp-pins` catalog from `taintd cloud` into `org-mcp-pins.json`; `agent-taint mcp-proxy` automatically loads and strictly enforces org-signed pins read-only without local TOFU overrides.
 - **Diagnostics & Shell UX (`agent-taint doctor` + Literal Command-Var Resolution)**: single-command read-only health check (`--json` supported) covering binary/PATH, policy/fleet version, hooked vs. unhooked harnesses & fail-closed status, `agent-gate` pairing, `bwrap`/Landlock/Seatbelt, eBPF/`--proxy-egress`, and active/tainted sessions; plus safe resolution of unambiguous literal `VAR=value` command shorthands (eliminating false-positive prompts while hard-blocking obfuscated `$a$b` egress).
 - **Dynamic eBPF DNS Refresh & Cross-Platform Local Egress Proxy (`--proxy-egress`)**: background DNS TTL refresh for rotating CDN IPs in Linux eBPF hash maps (`AGENT_TAINT_EBPF_DNS_REFRESH_SECS`), plus a pure-Rust local HTTP/HTTPS CONNECT egress proxy supporting `*.domain` wildcards on macOS and unprivileged Linux without `CAP_BPF`.

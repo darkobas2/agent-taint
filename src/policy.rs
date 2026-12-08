@@ -566,16 +566,17 @@ impl Policy {
 }
 
 pub fn default_policy_path() -> Result<PathBuf> {
+    let home = crate::state::trusted_home_dir()?;
+    let cwd = std::env::current_dir().ok();
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return Ok(PathBuf::from(xdg).join("agent-taint").join("policy.json"));
+        let p = PathBuf::from(&xdg);
+        if crate::state::is_trusted_xdg_override(&p, &home, cwd.as_deref()) {
+            return Ok(p.join("agent-taint").join("policy.json"));
+        }
     }
-    let home = std::env::var("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("agent-taint")
-        .join("policy.json"))
+    Ok(home.join(".config").join("agent-taint").join("policy.json"))
 }
 
 pub fn fleet_policy_path_for(policy_path: &Path) -> PathBuf {

@@ -56,6 +56,10 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -65,6 +69,20 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: artifacts
         run: sha256sum agent-taint-*.tar.gz > SHA256SUMS
+
+      - name: Sign SHA256SUMS with Cosign (keyless OIDC)
+        uses: sigstore/cosign-installer@v3
+
+      - name: Produce Cosign bundle for SHA256SUMS
+        working-directory: artifacts
+        run: cosign sign-blob --yes --bundle SHA256SUMS.bundle SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/agent-taint-*.tar.gz
+            artifacts/SHA256SUMS
 
       - name: Create GitHub Release
         env:

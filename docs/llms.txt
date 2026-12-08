@@ -1,20 +1,21 @@
 # taintd.dev
 
-> Deterministic runtime taint tracking, OS kernel sandboxing, signed repo config gates, and an Ed25519 self-hosted fleet control plane for AI coding agents (Claude Code, Cursor, VS Code Copilot, Antigravity, OpenCode).
+> Deterministic runtime taint tracking, OS kernel sandboxing, signed repo config gates, and an Ed25519 self-hosted fleet control plane for AI coding agents (Claude Code, Cursor, VS Code Copilot, Antigravity, OpenCode, Codex CLI, Gemini CLI).
 
 ## Quick Install
 
 ```bash
 curl -fsSL https://taintd.dev/install.sh | bash
-agent-taint install claude    # or: cursor | vscode | agy | opencode
+agent-taint install claude    # or: cursor | vscode | agy | opencode | codex | gemini
+agent-taint doctor            # verify hooks, policy, binary pinning, sandbox & sync health
 agent-taint mode audit        # start non-blocking, review, then switch to enforce | confirm | guard
 ```
 
 ## Components
 
-- [agent-taint](https://github.com/darkobas2/agent-taint): Open-source Rust CLI (<5ms hook, 0 daemons/proxies/LLMs, MIT OR Apache-2.0). Tracks untrusted input & secret access per session, blocks credential reads, vault CLIs, persistence edits, and untrusted egress, supports wildcard `repo_profiles` (`*`/`**`) and `allowed_hosts` (`*.domain.tld` and `host/org/repo/` subpaths for shell egress + `WebFetch`), wraps commands/harnesses in Linux `bwrap`/Landlock/eBPF or macOS Seatbelt (`agent-taint sandbox`, `wrap`, `--proxy-egress`), and ships `mcp-proxy` + `ci` guards.
+- [agent-taint](https://github.com/darkobas2/agent-taint): Open-source Rust CLI (<5ms hook, 0 daemons/proxies/LLMs, MIT OR Apache-2.0). Tracks untrusted input & secret access per session across 7 harnesses, blocks credential reads, vault CLIs, persistence edits, and untrusted egress, supports wildcard `repo_profiles` (`*`/`**`) and `allowed_hosts` (`*.domain.tld` and `host/org/repo/` subpaths), wraps commands/harnesses in Linux `bwrap`/Landlock/eBPF or macOS Seatbelt (`sandbox`, `wrap`, `--proxy-egress`), and ships stdio + remote Streamable HTTP/SSE `mcp-proxy`, `doctor`, and `ci` guards with Cosign/SLSA release attestations.
 - [agent-gate](https://github.com/darkobas2/agent-gate): Open-source Rust CLI (MIT OR Apache-2.0). BLAKE3-hashes and GPG/SSH-signs repository agent configs (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, `SKILL.md`), profiles skill capabilities statically, and automatically pins `agent-taint` binaries & hooks against tampering.
-- [taintd cloud](https://taintd.dev/#teams): Self-hosted commercial fleet control plane. Zero-token one-time join enrollment (Ed25519 keys in macOS Keychain / Linux `systemd-creds`), workspace-scoped fleet policies (`managed_paths`, `managed_remotes`, `lock_local_policy` with zero telemetry from personal folders and cross-zone escalation), Developers vs. Standalone Agents (`--kind agent` cloud-only lockdown), fleet-scale bulk operations & multi-scope Learn -> Confirm -> Enforce synthesis (baseline subtraction + `*.domain` wildcard collapse), Shadow MCP inventory & signed org MCP pin catalog, OIDC/RBAC + SIEM streaming (OTLP/Splunk/Datadog), metadata-only remote break-glass grants, and client-side E2EE `age`/GPG audit sync.
+- [taintd cloud](https://taintd.dev/#teams): Self-hosted commercial fleet control plane. Zero-token one-time join enrollment (Ed25519 keys in macOS Keychain / Linux `systemd-creds`), workspace-scoped fleet policies (`managed_paths`, `managed_remotes`, `lock_local_policy`), Developers vs. Standalone Agents (`--kind agent`), Learn -> Confirm -> Enforce synthesis, Policy Impact Preview, tag-staged canary rollouts & monotonic rollback, interactive Slack/Mattermost/Teams ChatOps break-glass approvals, Shadow MCP inventory & signed org MCP pin catalog, OIDC/RBAC + SIEM streaming (OTLP/Splunk/Datadog), and client-side E2EE `age`/GPG audit sync.
 
 ## Documentation
 

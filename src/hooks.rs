@@ -24,6 +24,10 @@ pub enum HookHarness {
     Agy,
     /// OpenCode plugin (tool.execute.before / tool.execute.after; exit code 2 blocks)
     Opencode,
+    /// OpenAI Codex CLI (~/.codex/hooks.json PreToolUse / PostToolUse; exit code 2 blocks)
+    Codex,
+    /// Google Gemini CLI (~/.gemini/settings.json BeforeTool / AfterTool; JSON decision + exit code 2)
+    Gemini,
 }
 
 impl HookHarness {
@@ -34,6 +38,8 @@ impl HookHarness {
             HookHarness::Vscode => "vscode",
             HookHarness::Agy => "agy",
             HookHarness::Opencode => "opencode",
+            HookHarness::Codex => "codex",
+            HookHarness::Gemini => "gemini",
         }
     }
 }
@@ -233,6 +239,84 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
             let cwd = payload
                 .get("cwd")
                 .or_else(|| payload.get("directory"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            (
+                session_id,
+                ToolInvocation {
+                    tool_name,
+                    args,
+                    cwd,
+                },
+            )
+        }
+        HookHarness::Codex => {
+            let session_id = payload
+                .get("session_id")
+                .or_else(|| payload.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("default")
+                .to_string();
+            let tool_name = payload
+                .get("tool_name")
+                .or_else(|| payload.get("name"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    if payload.get("command").is_some() {
+                        "Bash".to_string()
+                    } else {
+                        String::new()
+                    }
+                });
+            let args = payload
+                .get("tool_input")
+                .or_else(|| payload.get("arguments"))
+                .or_else(|| payload.get("input"))
+                .cloned()
+                .map(|v| {
+                    if let Some(s) = v.as_str() {
+                        serde_json::from_str(s).unwrap_or(v)
+                    } else {
+                        v
+                    }
+                })
+                .unwrap_or_else(|| payload.clone());
+            let cwd = payload
+                .get("cwd")
+                .or_else(|| payload.get("workdir"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            (
+                session_id,
+                ToolInvocation {
+                    tool_name,
+                    args,
+                    cwd,
+                },
+            )
+        }
+        HookHarness::Gemini => {
+            let session_id = payload
+                .get("session_id")
+                .or_else(|| payload.get("sessionId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("default")
+                .to_string();
+            let tool_name = payload
+                .get("tool_name")
+                .or_else(|| payload.get("toolName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args = payload
+                .get("tool_input")
+                .or_else(|| payload.get("toolInput"))
+                .or_else(|| payload.get("args"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let cwd = payload
+                .get("cwd")
                 .and_then(|v| v.as_str())
                 .map(String::from);
             (
@@ -489,7 +573,7 @@ pub fn run_hook(
                     fleet_managed_tag,
                 );
                 if is_audit_only {
-                    if harness == HookHarness::Agy {
+                    if harness == HookHarness::Agy || harness == HookHarness::Gemini {
                         println!("{}", json!({ "decision": "allow" }));
                     } else if harness == HookHarness::Cursor {
                         println!("{}", json!({ "permission": "allow", "decision": "allow" }));
@@ -611,6 +695,52 @@ pub fn run_hook(
                         if let Some(reason) = decision.reason {
                             eprintln!("{reason}");
                         }
+                        ExitCode::from(2)
+                    }
+                },
+                HookHarness::Codex => match decision.verdict {
+                    Verdict::Allow => ExitCode::SUCCESS,
+                    Verdict::Ask => {
+                        let out = json!({
+                            "hookSpecificOutput": {
+                                "hookEventName": "PreToolUse",
+                                "permissionDecision": "ask",
+                                "permissionDecisionReason": decision.reason.unwrap_or_default()
+                            }
+                        });
+                        println!("{out}");
+                        ExitCode::SUCCESS
+                    }
+                    Verdict::Deny => {
+                        if let Some(reason) = decision.reason {
+                            eprintln!("{reason}");
+                        }
+                        ExitCode::from(2)
+                    }
+                },
+                HookHarness::Gemini => match decision.verdict {
+                    Verdict::Allow => {
+                        println!("{}", json!({ "decision": "allow" }));
+                        ExitCode::SUCCESS
+                    }
+                    Verdict::Ask => {
+                        println!(
+                            "{}",
+                            json!({
+                                "decision": "ask",
+                                "reason": decision.reason.unwrap_or_default()
+                            })
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Verdict::Deny => {
+                        println!(
+                            "{}",
+                            json!({
+                                "decision": "deny",
+                                "reason": decision.reason.unwrap_or_default()
+                            })
+                        );
                         ExitCode::from(2)
                     }
                 },

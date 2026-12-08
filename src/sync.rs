@@ -1384,6 +1384,83 @@ pub fn run_sync(
     Ok(())
 }
 
+/// Request a short-lived `oauth-wag+jwt` Workload Authorization Grant from `taintd cloud`
+/// using the enrolled machine's `device:v2` Ed25519 signature.
+pub fn request_wag_mint(
+    policy_path: &Path,
+    server_override: Option<&str>,
+    audience: &str,
+    scope: Option<&str>,
+    ttl_secs: u64,
+) -> Result<String> {
+    let enrollment = load_enrollment(policy_path)?.ok_or_else(|| {
+        anyhow::anyhow!("machine is not enrolled in taintd cloud (run `agent-taint enroll` first)")
+    })?;
+    let server = server_override
+        .unwrap_or(&enrollment.server)
+        .trim_end_matches('/');
+    let config_dir = config_dir_for_policy(policy_path);
+    let backend = KeyBackend::parse(&enrollment.key_backend)?;
+    let signing_key = load_device_signing_key(backend, &config_dir, &enrollment.machine)?;
+
+    let req_body = serde_json::to_vec(&serde_json::json!({
+        "audience": audience,
+        "scope": scope,
+        "ttl_secs": ttl_secs,
+    }))?;
+    let path_only = "/api/v1/wag/mint";
+    let url = format!("{server}{path_only}");
+    let ts = crate::state::now_unix() as i64;
+    let nonce = random_nonce()?;
+    let sig = sign_device_request(&signing_key, "POST", path_only, ts, &nonce, &req_body);
+
+    let args = vec![
+        "-fsSL".to_string(),
+        "--max-time".to_string(),
+        "15".to_string(),
+        "-X".to_string(),
+        "POST".to_string(),
+        "-H".to_string(),
+        "Content-Type: application/json".to_string(),
+        "-H".to_string(),
+        format!("X-Taintd-Machine: {}", enrollment.machine),
+        "-H".to_string(),
+        format!("X-Taintd-Timestamp: {ts}"),
+        "-H".to_string(),
+        format!("X-Taintd-Nonce: {nonce}"),
+        "-H".to_string(),
+        format!("X-Taintd-Signature: {sig}"),
+        "--data-binary".to_string(),
+        "@-".to_string(),
+        url.clone(),
+    ];
+
+    let mut child = Command::new("curl")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning curl for /api/v1/wag/mint")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(&req_body)?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("WAG mint at {url} failed: {}", err.trim());
+    }
+    let resp: Value =
+        serde_json::from_slice(&out.stdout).context("parsing /api/v1/wag/mint response JSON")?;
+    let assertion = resp
+        .get("assertion")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing `assertion` in /api/v1/wag/mint response"))?;
+    Ok(assertion.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

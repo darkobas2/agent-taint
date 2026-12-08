@@ -11,6 +11,8 @@ mod proxy;
 mod sandbox;
 mod state;
 mod sync;
+mod ui;
+mod wag;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -203,9 +205,35 @@ enum Cmd {
         /// Session ID used for taint state tracking
         #[arg(long, default_value = "mcp-proxy")]
         session: String,
+        /// Inbound WAG verification (on `--listen`): trusted platform `iss`
+        #[arg(long)]
+        wag_issuer: Option<String>,
+        /// Inbound WAG JWKS URL or local file path
+        #[arg(long)]
+        wag_jwks: Option<String>,
+        /// Inbound WAG expected `aud` claim
+        #[arg(long)]
+        wag_audience: Option<String>,
+        /// Outbound RFC 7523 `jwt-bearer` token endpoint for `--url`
+        #[arg(long)]
+        wag_token_endpoint: Option<String>,
+        /// Env var holding `oauth-wag+jwt` assertion for outbound token exchange
+        #[arg(long)]
+        wag_assertion_env: Option<String>,
+        /// Shell command printing `oauth-wag+jwt` assertion to stdout (e.g. `agent-taint wag mint --audience ...`)
+        #[arg(long)]
+        wag_assertion_cmd: Option<String>,
+        /// Optional OAuth `scope` requested during outbound WAG token exchange
+        #[arg(long)]
+        wag_scope: Option<String>,
         /// MCP server command and arguments to wrap for stdio transport (pass after `--`)
         #[arg(last = true)]
         cmd: Vec<String>,
+    },
+    /// Workload Authorization Grants (WAG, `oauth-wag+jwt` / RFC 7523): mint or verify agent assertions
+    Wag {
+        #[command(subcommand)]
+        action: WagAction,
     },
     /// CI / autonomous PR bot guard: wraps coding agents in GitHub Actions / GitLab CI with untrusted-PR lockdown & egress allowlists
     Ci {
@@ -526,6 +554,39 @@ enum EbpfAction {
     },
 }
 
+#[derive(Subcommand)]
+enum WagAction {
+    /// Request a short-lived `oauth-wag+jwt` assertion from `taintd cloud` using this machine's Ed25519 identity
+    Mint {
+        /// Target audience (`aud`) of the Workload Authorization Grant (e.g. `https://mcp.example.com`)
+        #[arg(long)]
+        audience: String,
+        /// Optional OAuth scope claim
+        #[arg(long)]
+        scope: Option<String>,
+        /// Assertion lifetime in seconds (capped at 300s by server)
+        #[arg(long, default_value_t = 120)]
+        ttl: u64,
+        /// Override `taintd cloud` server URL (defaults to enrolled server)
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Verify an `oauth-wag+jwt` assertion against a JWKS URL or local file
+    Verify {
+        /// The `oauth-wag+jwt` token string to verify
+        token: String,
+        /// Expected issuer (`iss`)
+        #[arg(long)]
+        issuer: String,
+        /// Expected audience (`aud`)
+        #[arg(long)]
+        audience: String,
+        /// JWKS URL (`https://.../.well-known/jwks.json`) or local file path
+        #[arg(long)]
+        jwks: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunMode {
     /// Session taint tracking + hard deny on credential reads and untrusted egress when tainted
@@ -568,32 +629,53 @@ fn real_main() -> Result<ExitCode> {
             audit,
         } => Ok(run_hook(harness, phase, &state_dir, &policy_path, strict, audit)),
         Cmd::Status { session_id, here } => {
+            let st = ui::Style::stdout();
             let now = now_unix();
             if let Some(id) = session_id {
                 let s = load_session(&state_dir, &id);
-                println!("Session:          {}", s.session_id);
+                println!("{}          {}", st.bold("Session:"), s.session_id);
                 if let Some(ref h) = s.harness {
-                    println!("Harness:          {h}");
+                    println!("{}          {h}", st.bold("Harness:"));
                 }
                 if let Some(ref c) = s.last_cwd {
-                    println!("Directory:        {}", shorten_home_path(c));
+                    println!("{}        {}", st.bold("Directory:"), shorten_home_path(c));
                 }
                 let last = s.effective_last_seen(None);
                 if last > 0 {
-                    println!("Last activity:    {}", format_age(last, now));
+                    println!("{}    {}", st.bold("Last activity:"), format_age(last, now));
                 }
-                println!("Tainted:          {}", s.tainted);
-                println!("Secrets accessed: {}", s.secrets_accessed);
+                let taint_val = if s.tainted {
+                    st.red("TAINTED")
+                } else {
+                    st.green("CLEAN")
+                };
+                let sec_val = if s.secrets_accessed {
+                    st.yellow("YES")
+                } else {
+                    st.green("no")
+                };
+                println!("{}          {taint_val}", st.bold("Tainted:"));
+                println!("{} {sec_val}", st.bold("Secrets accessed:"));
                 if !s.taint_events.is_empty() {
-                    println!("Taint events ({}):", s.taint_events.len());
+                    println!("\n{}", st.bold(&format!("Taint events ({}):", s.taint_events.len())));
                     for e in &s.taint_events {
-                        println!("  [{}] {} — {}", e.timestamp_unix, e.tool, e.reason);
+                        println!(
+                            "  {} {} {}",
+                            st.dim(&format!("[{}]", e.timestamp_unix)),
+                            st.cyan(&e.tool),
+                            e.reason
+                        );
                     }
                 }
                 if !s.secret_events.is_empty() {
-                    println!("Secret events ({}):", s.secret_events.len());
+                    println!("\n{}", st.bold(&format!("Secret events ({}):", s.secret_events.len())));
                     for e in &s.secret_events {
-                        println!("  [{}] {} — {}", e.timestamp_unix, e.tool, e.reason);
+                        println!(
+                            "  {} {} {}",
+                            st.dim(&format!("[{}]", e.timestamp_unix)),
+                            st.yellow(&e.tool),
+                            e.reason
+                        );
                     }
                 }
             } else {
@@ -617,9 +699,9 @@ fn real_main() -> Result<ExitCode> {
                     .collect();
                 if sessions.is_empty() {
                     if let Some(ref prefix) = cwd_filter {
-                        println!("No tracked sessions under {}", shorten_home_path(prefix));
+                        println!("{}", st.dim(&format!("No tracked sessions under {}", shorten_home_path(prefix))));
                     } else {
-                        println!("No tracked sessions in {}", state_dir.display());
+                        println!("{}", st.dim(&format!("No tracked sessions in {}", state_dir.display())));
                     }
                 } else {
                     for (s, mtime) in sessions {
@@ -630,14 +712,21 @@ fn real_main() -> Result<ExitCode> {
                             .as_deref()
                             .map(shorten_home_path)
                             .unwrap_or_else(|| "-".to_string());
+                        let state_badge = if s.tainted {
+                            st.red("TAINTED")
+                        } else {
+                            st.green("CLEAN  ")
+                        };
+                        let sec_badge = if s.secrets_accessed {
+                            st.yellow("secrets=yes")
+                        } else {
+                            st.dim("secrets=no ")
+                        };
                         println!(
-                            "{}  {:>7}  {:>8}  tainted={:<5}  secrets={:<5}  events={:<3}  {}",
-                            s.session_id,
-                            age,
-                            harness,
-                            s.tainted,
-                            s.secrets_accessed,
-                            s.taint_events.len(),
+                            "{state_badge}  {}  {}  {harness:>8}  {sec_badge}  {}  {}",
+                            st.cyan(&s.session_id),
+                            st.dim(&format!("{age:>7}")),
+                            st.dim(&format!("events={:<3}", s.taint_events.len())),
                             dir
                         );
                     }
@@ -1192,10 +1281,26 @@ fn real_main() -> Result<ExitCode> {
             pin_file,
             strict_pins,
             session,
+            wag_issuer,
+            wag_jwks,
+            wag_audience,
+            wag_token_endpoint,
+            wag_assertion_env,
+            wag_assertion_cmd,
+            wag_scope,
             cmd,
         } => {
             let pol = load_policy(&policy_path)?;
             if let Some(remote_url) = url {
+                let wag_cfg = mcp_proxy::WagProxyConfig {
+                    inbound_issuer: wag_issuer,
+                    inbound_jwks: wag_jwks,
+                    inbound_audience: wag_audience,
+                    token_endpoint: wag_token_endpoint,
+                    assertion_env: wag_assertion_env,
+                    assertion_cmd: wag_assertion_cmd,
+                    scope: wag_scope,
+                };
                 mcp_proxy::run_remote_mcp_proxy(
                     &server_name,
                     &remote_url,
@@ -1206,6 +1311,7 @@ fn real_main() -> Result<ExitCode> {
                     &session,
                     &state_dir,
                     &pol,
+                    &wag_cfg,
                 )
             } else {
                 mcp_proxy::run_mcp_proxy(
@@ -1219,6 +1325,44 @@ fn real_main() -> Result<ExitCode> {
                 )
             }
         }
+        Cmd::Wag { action } => match action {
+            WagAction::Mint {
+                audience,
+                scope,
+                ttl,
+                server,
+            } => {
+                let assertion = sync::request_wag_mint(
+                    &policy_path,
+                    server.as_deref(),
+                    &audience,
+                    scope.as_deref(),
+                    ttl,
+                )?;
+                println!("{assertion}");
+                Ok(ExitCode::SUCCESS)
+            }
+            WagAction::Verify {
+                token,
+                issuer,
+                audience,
+                jwks,
+            } => {
+                let st = ui::Style::stdout();
+                let doc = wag::load_jwks(&jwks)?;
+                let claims =
+                    wag::verify_wag_jwt(&token, &issuer, &audience, &doc, now_unix(), None)?;
+                println!(
+                    "{} Valid {} (sub={}, iss={}, jti={})",
+                    st.ok(),
+                    st.cyan("oauth-wag+jwt"),
+                    st.bold(&claims.sub),
+                    claims.iss,
+                    st.dim(&claims.jti)
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Cmd::Ci {
             harness,
             allow_hosts,
@@ -1242,21 +1386,76 @@ fn real_main() -> Result<ExitCode> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&diag)?);
                 } else {
-                    println!("Linux eBPF Per-Host Egress Check:");
-                    println!("  OS supported:           {}", diag.supported_os);
-                    println!("  cgroup v2 mounted:      {}", diag.cgroup_v2_mounted);
+                    let st = ui::Style::stdout();
+                    let ok_tag = st.ok();
+                    let fail_tag = st.fail();
+                    let opt_tag = st.opt();
+
+                    println!("{}\n", st.bold("Linux eBPF Per-Host Egress Check"));
                     println!(
-                        "  Writable cgroup parent: {}",
+                        "  {} {:<23} {}",
+                        if diag.supported_os { &ok_tag } else { &fail_tag },
+                        "OS supported",
+                        if diag.supported_os { "Linux" } else { std::env::consts::OS }
+                    );
+                    println!(
+                        "  {} {:<23} {}",
+                        if diag.cgroup_v2_mounted { &ok_tag } else { &fail_tag },
+                        "cgroup v2 mounted",
+                        if diag.cgroup_v2_mounted { "/sys/fs/cgroup" } else { "not mounted" }
+                    );
+                    println!(
+                        "  {} {:<23} {}",
+                        if diag.writable_cgroup_parent.is_some() { &ok_tag } else { &fail_tag },
+                        "Writable cgroup parent",
                         diag.writable_cgroup_parent.as_deref().unwrap_or("none")
                     );
-                    println!("  BPF syscall available:  {}", diag.bpf_syscall_available);
-                    println!("  BPF token (6.9+) avail: {}", diag.bpf_token_available);
-                    if let Some(err) = &diag.bpf_error {
-                        println!("  BPF probe error:        {err}");
-                    }
-                    println!("  Ready:                  {}", diag.ready);
-                    if let Some(hint) = &diag.remediation {
-                        println!("\nNext step:\n  {hint}");
+                    println!(
+                        "  {} {:<23} {}",
+                        if diag.bpf_syscall_available { &ok_tag } else { &fail_tag },
+                        "BPF syscall",
+                        if diag.bpf_syscall_available {
+                            "available"
+                        } else {
+                            diag.bpf_error.as_deref().unwrap_or("unavailable")
+                        }
+                    );
+                    println!(
+                        "  {} {:<23} {}",
+                        if diag.bpf_token_available { &ok_tag } else { &opt_tag },
+                        "BPF token (Linux 6.9+)",
+                        if diag.bpf_token_available { "available" } else { "not configured (optional)" }
+                    );
+
+                    if diag.ready {
+                        println!("\n{} {}", st.bold("Status:"), st.green("READY"));
+                    } else {
+                        println!(
+                            "\n{} {} {}",
+                            st.bold("Status:"),
+                            st.red("NOT READY"),
+                            st.dim("(eBPF unavailable; --proxy-egress still works)")
+                        );
+                        if !diag.supported_os {
+                            println!(
+                                "\n{}\n  Use {} for unprivileged per-host filtering on {}.",
+                                st.bold("Next step:"),
+                                st.cyan("--proxy-egress"),
+                                std::env::consts::OS
+                            );
+                        } else if !diag.cgroup_v2_mounted {
+                            println!(
+                                "\n{}\n  Mount cgroup v2 at /sys/fs/cgroup (unified cgroup hierarchy).",
+                                st.bold("Next step:")
+                            );
+                        } else {
+                            println!("\n{}", st.bold("Options (pick one):"));
+                            println!("  {} No privileges needed (recommended):", st.green("1."));
+                            println!("     {}", st.cyan("agent-taint wrap <harness> --proxy-egress --allow-host <host>"));
+                            println!("  {} Grant eBPF capabilities once:", st.green("2."));
+                            println!("     {}", st.cyan("sudo setcap cap_bpf,cap_net_admin,cap_dac_override+ep $(which agent-taint)"));
+                            println!("  {} Or run with sudo / Linux 6.9+ delegated bpffs ({})", st.green("3."), st.dim("AGENT_TAINT_BPFFS=/path/to/bpffs"));
+                        }
                     }
                 }
                 Ok(if diag.ready {
@@ -1302,6 +1501,7 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Mode { mode } => {
+            let st = ui::Style::stdout();
             let policy_mode = match mode {
                 RunMode::Enforce => PolicyMode::Enforce,
                 RunMode::Confirm => PolicyMode::Confirm,
@@ -1312,17 +1512,23 @@ fn real_main() -> Result<ExitCode> {
                 pol.set_mode(policy_mode);
                 Ok((true, ()))
             })?;
-            let label = match policy_mode {
-                PolicyMode::Enforce => "enforce (session taint tracking + hard blocking)",
-                PolicyMode::Confirm => {
-                    "confirm (session taint tracking + inline Ask for egress/web/MCP/credentials; hard deny for persistence/obfuscation/deny_commands)"
-                }
-                PolicyMode::Guard => {
-                    "guard (stateless per-call blocking — no session tainting)"
-                }
-                PolicyMode::Audit => "audit (logging only — no blocks)",
+            let (badge, desc) = match policy_mode {
+                PolicyMode::Enforce => (st.green("enforce"), "session taint tracking + hard blocking"),
+                PolicyMode::Confirm => (
+                    st.yellow("confirm"),
+                    "session taint tracking + inline Ask (persistence/obfuscation/deny_commands stay hard-denied)",
+                ),
+                PolicyMode::Guard => (
+                    st.cyan("guard"),
+                    "stateless per-call blocking (no session tainting)",
+                ),
+                PolicyMode::Audit => (st.yellow("audit"), "logging only — no blocks"),
             };
-            println!("Switched agent-taint to {label} in {}", policy_path.display());
+            println!(
+                "{} Mode set to {badge} — {desc}\n  {}",
+                st.ok(),
+                st.dim(&policy_path.display().to_string())
+            );
             Ok(ExitCode::SUCCESS)
         }
         Cmd::InitPolicy { out } => {

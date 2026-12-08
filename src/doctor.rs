@@ -430,24 +430,29 @@ pub fn run_doctor(policy_path: &Path, state_dir: &Path, json: bool) -> Result<bo
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
+        let st = crate::ui::Style::stdout();
         println!(
-            "agent-taint doctor (v{}, {})",
-            report.version, report.os
+            "{} {}",
+            st.bold("agent-taint doctor"),
+            st.dim(&format!("(v{}, {})", report.version, report.os))
         );
         for c in &report.checks {
             let tag = match c.status {
-                CheckStatus::Ok => " OK ",
-                CheckStatus::Warn => "WARN",
-                CheckStatus::Fail => "FAIL",
+                CheckStatus::Ok => st.ok(),
+                CheckStatus::Warn => st.warn(),
+                CheckStatus::Fail => st.fail(),
             };
-            println!("  [{tag}] {:<11} {}", c.name, c.detail);
+            println!("  {tag} {:<11} {}", c.name, c.detail);
             if let Some(hint) = &c.hint {
-                println!("                 -> {hint}");
+                println!("                 {}", st.dim(&format!("-> {hint}")));
             }
         }
         println!(
-            "\nSummary: {} ok, {} warn, {} fail",
-            report.ok_count, report.warn_count, report.fail_count
+            "\n{} {}, {}, {}",
+            st.bold("Summary:"),
+            st.green(&format!("{} ok", report.ok_count)),
+            st.yellow(&format!("{} warn", report.warn_count)),
+            st.red(&format!("{} fail", report.fail_count)),
         );
     }
     Ok(report.fail_count == 0)

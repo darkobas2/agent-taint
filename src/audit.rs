@@ -349,7 +349,7 @@ fn extract_asked_command(reason: &str) -> Option<String> {
     let rest = &reason[idx + marker.len()..];
     let end = rest.find('`')?;
     let after = &rest[end + 1..];
-    if !after.contains("requires confirmation in tainted session") {
+    if !after.contains("requires confirmation") {
         return None;
     }
     let cmd = rest[..end].trim();
@@ -788,6 +788,74 @@ pub fn print_nudge(state_dir: &Path, policy_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewKind {
+    Mcp,
+    Host,
+    GhApi,
+    AskedCmd,
+    StrictCmd,
+}
+
+fn is_review_item_configured(pol: &Policy, kind: ReviewKind, value: &str, cwd: Option<&str>) -> bool {
+    let eff = pol.effective_for_cwd(cwd);
+    match kind {
+        ReviewKind::Mcp => eff
+            .trusted_mcp_prefixes
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(value)),
+        ReviewKind::Host => eff
+            .allowed_hosts
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(value)),
+        ReviewKind::GhApi => eff
+            .allowed_gh_api_prefixes
+            .iter()
+            .any(|x| x.trim_start_matches('/').eq_ignore_ascii_case(value)),
+        ReviewKind::AskedCmd => !eff
+            .ask_commands
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(value)),
+        ReviewKind::StrictCmd => eff
+            .allow_commands
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(value)),
+    }
+}
+
+/// Determine which project(s) an unapproved audit item still needs configuration for.
+/// Prefers the actual project(s) recorded on the audit events; only falls back to `default_project`
+/// (the caller's cwd) when the audit events had no recorded project.
+/// Returns `None` if the item is already configured everywhere it was observed.
+fn unconfigured_projects_for_item(
+    pol: &Policy,
+    kind: ReviewKind,
+    value: &str,
+    observed_projects: &[String],
+    default_project: Option<&str>,
+) -> Option<Vec<String>> {
+    if !observed_projects.is_empty() {
+        let missing: Vec<String> = observed_projects
+            .iter()
+            .filter(|proj| !is_review_item_configured(pol, kind, value, Some(proj.as_str())))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            None
+        } else {
+            Some(missing)
+        }
+    } else if is_review_item_configured(pol, kind, value, default_project) {
+        None
+    } else {
+        Some(
+            default_project
+                .map(|p| vec![p.to_string()])
+                .unwrap_or_default(),
+        )
+    }
+}
+
 pub fn run_interactive_review(
     state_dir: &Path,
     policy_path: &Path,
@@ -799,19 +867,10 @@ pub fn run_interactive_review(
         return Ok(());
     }
     let pol = load_policy(policy_path)?;
-    let eff = pol.effective_for_cwd(default_project);
     let summary = summarize_review(&path, &entries);
 
-    #[derive(Clone, Copy)]
-    enum Kind {
-        Mcp,
-        Host,
-        GhApi,
-        AskedCmd,
-        StrictCmd,
-    }
     struct Candidate {
-        kind: Kind,
+        kind: ReviewKind,
         value: String,
         count: usize,
         projects: Vec<String>,
@@ -819,72 +878,82 @@ pub fn run_interactive_review(
 
     let mut candidates = Vec::new();
     for m in summary.mcp_servers {
-        if !eff
-            .trusted_mcp_prefixes
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&m.value))
-        {
+        if let Some(missing) = unconfigured_projects_for_item(
+            &pol,
+            ReviewKind::Mcp,
+            &m.value,
+            &m.projects,
+            default_project,
+        ) {
             candidates.push(Candidate {
-                kind: Kind::Mcp,
+                kind: ReviewKind::Mcp,
                 value: m.value,
                 count: m.count,
-                projects: m.projects,
+                projects: missing,
             });
         }
     }
     for h in summary.blocked_hosts {
-        if !eff
-            .allowed_hosts
-            .iter()
-            .any(|x| x.eq_ignore_ascii_case(&h.value))
-        {
+        if let Some(missing) = unconfigured_projects_for_item(
+            &pol,
+            ReviewKind::Host,
+            &h.value,
+            &h.projects,
+            default_project,
+        ) {
             candidates.push(Candidate {
-                kind: Kind::Host,
+                kind: ReviewKind::Host,
                 value: h.value,
                 count: h.count,
-                projects: h.projects,
+                projects: missing,
             });
         }
     }
     for p in summary.blocked_gh_api_prefixes {
-        if !eff
-            .allowed_gh_api_prefixes
-            .iter()
-            .any(|x| x.trim_start_matches('/').eq_ignore_ascii_case(&p.value))
-        {
+        if let Some(missing) = unconfigured_projects_for_item(
+            &pol,
+            ReviewKind::GhApi,
+            &p.value,
+            &p.projects,
+            default_project,
+        ) {
             candidates.push(Candidate {
-                kind: Kind::GhApi,
+                kind: ReviewKind::GhApi,
                 value: p.value,
                 count: p.count,
-                projects: p.projects,
+                projects: missing,
             });
         }
     }
     for c in summary.asked_commands {
-        if eff
-            .ask_commands
-            .iter()
-            .any(|x| x.eq_ignore_ascii_case(&c.value))
-        {
+        if let Some(missing) = unconfigured_projects_for_item(
+            &pol,
+            ReviewKind::AskedCmd,
+            &c.value,
+            &c.projects,
+            default_project,
+        ) {
             candidates.push(Candidate {
-                kind: Kind::AskedCmd,
+                kind: ReviewKind::AskedCmd,
                 value: c.value,
                 count: c.count,
-                projects: c.projects,
+                projects: missing,
             });
         }
     }
     for c in summary.strict_shell_commands {
-        if !eff
-            .allow_commands
-            .iter()
-            .any(|x| x.eq_ignore_ascii_case(&c.value))
-        {
+        if let Some(missing) = unconfigured_projects_for_item(
+            &pol,
+            ReviewKind::StrictCmd,
+            &c.value,
+            &c.projects,
+            default_project,
+        ) {
             candidates.push(Candidate {
-                kind: Kind::StrictCmd,
+                kind: ReviewKind::StrictCmd,
                 value: c.value,
                 count: c.count,
-                projects: c.projects,
+                projects: missing,
             });
         }
     }
@@ -897,39 +966,67 @@ pub fn run_interactive_review(
         return Ok(());
     }
 
+    let st = crate::ui::Style::stdout();
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut approved = 0usize;
 
     println!(
-        "Reviewing {} unapproved item(s) from {} (sorted by frequency):\n",
-        candidates.len(),
-        path.display()
+        "{} {} {}\n",
+        st.bold(&format!("Reviewing {} unapproved item(s)", candidates.len())),
+        st.dim("from"),
+        st.dim(&path.display().to_string())
     );
 
     for cand in &candidates {
         let kind_label = match cand.kind {
-            Kind::Mcp => "MCP server",
-            Kind::Host => "Host",
-            Kind::GhApi => "gh api prefix",
-            Kind::AskedCmd => "Asked command",
-            Kind::StrictCmd => "Strict-shell command",
+            ReviewKind::Mcp => "MCP server",
+            ReviewKind::Host => "Host",
+            ReviewKind::GhApi => "gh api prefix",
+            ReviewKind::AskedCmd => "Asked command",
+            ReviewKind::StrictCmd => "Strict-shell command",
         };
         let prompt_verb = match cand.kind {
-            Kind::AskedCmd => "Stop asking?",
+            ReviewKind::AskedCmd => "Stop asking?",
             _ => "Allow?",
         };
         let proj_tag = format_projects_tag(&cand.projects);
-        println!("  {kind_label} `{}` ({}x){proj_tag}", cand.value, cand.count);
-        let candidate_project: Option<&str> = default_project
-            .or_else(|| cand.projects.first().map(String::as_str));
-        if let Some(proj) = candidate_project {
+        println!(
+            "  {} {} {} {}",
+            st.bold(kind_label),
+            st.cyan(&format!("`{}`", cand.value)),
+            st.yellow(&format!("({}x)", cand.count)),
+            st.dim(proj_tag.trim_start())
+        );
+        if cand.projects.len() == 1 {
             print!(
-                "  {prompt_verb} [p]roject ({}) / [g]lobal / [s]kip / [q]uit [s]: ",
-                shorten_home(proj)
+                "  {prompt_verb} {} ({}) / {} / {} / {} {}: ",
+                st.green("[p]roject"),
+                shorten_home(&cand.projects[0]),
+                st.yellow("[g]lobal"),
+                st.dim("[s]kip"),
+                st.dim("[q]uit"),
+                st.dim("[s]")
+            );
+        } else if cand.projects.len() > 1 {
+            let short_list: Vec<String> = cand.projects.iter().map(|p| shorten_home(p)).collect();
+            print!(
+                "  {prompt_verb} {} ({}) / {} / {} / {} {}: ",
+                st.green("[p]rojects"),
+                short_list.join(", "),
+                st.yellow("[g]lobal"),
+                st.dim("[s]kip"),
+                st.dim("[q]uit"),
+                st.dim("[s]")
             );
         } else {
-            print!("  {prompt_verb} [g]lobal / [s]kip / [q]uit [s]: ");
+            print!(
+                "  {prompt_verb} {} / {} / {} {}: ",
+                st.yellow("[g]lobal"),
+                st.dim("[s]kip"),
+                st.dim("[q]uit"),
+                st.dim("[s]")
+            );
         }
         io::stdout().flush()?;
 
@@ -941,14 +1038,14 @@ pub fn run_interactive_review(
         if choice == "q" || choice == "quit" {
             break;
         }
-        let target_scope = match choice.as_str() {
-            "p" | "project" => match candidate_project {
-                Some(proj) => Some(proj.to_string()),
-                None => {
-                    println!("  (no project detected for cwd or audit event — skipped)\n");
+        let target_projects: Option<Vec<String>> = match choice.as_str() {
+            "p" | "project" | "projects" => {
+                if cand.projects.is_empty() {
+                    println!("  {}\n", st.dim("(no project detected for cwd or audit event — skipped)"));
                     continue;
                 }
-            },
+                Some(cand.projects.clone())
+            }
             "g" | "global" => None,
             _ => {
                 println!();
@@ -958,65 +1055,60 @@ pub fn run_interactive_review(
 
         let val = cand.value.clone();
         let kind = cand.kind;
-        let scope_clone = target_scope.clone();
-        update_policy(policy_path, |pol| match (kind, &scope_clone) {
-            (Kind::AskedCmd, Some(repo)) => {
-                let prof = pol.repo_profiles.entry(repo.clone()).or_default();
-                let prev_ask_len = prof.ask_commands.len();
-                prof.ask_commands
-                    .retain(|x| !x.eq_ignore_ascii_case(&val));
-                let mut changed = prof.ask_commands.len() != prev_ask_len;
-                if !prof
-                    .skip_ask_commands
-                    .iter()
-                    .any(|x| x.eq_ignore_ascii_case(&val))
-                {
-                    prof.skip_ask_commands.push(val);
-                    changed = true;
+        let targets_clone = target_projects.clone();
+        update_policy(policy_path, |pol| match (kind, &targets_clone) {
+            (ReviewKind::AskedCmd, Some(repos)) => {
+                let mut changed = false;
+                for repo in repos {
+                    let prof = pol.repo_profiles.entry(repo.clone()).or_default();
+                    let prev_ask_len = prof.ask_commands.len();
+                    prof.ask_commands
+                        .retain(|x| !x.eq_ignore_ascii_case(&val));
+                    if prof.ask_commands.len() != prev_ask_len {
+                        changed = true;
+                    }
+                    if !prof
+                        .skip_ask_commands
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&val))
+                    {
+                        prof.skip_ask_commands.push(val.clone());
+                        changed = true;
+                    }
                 }
                 Ok((changed, ()))
             }
-            (Kind::AskedCmd, None) => {
+            (ReviewKind::AskedCmd, None) => {
                 let prev_len = pol.ask_commands.len();
                 pol.ask_commands
                     .retain(|x| !x.eq_ignore_ascii_case(&val));
                 Ok((pol.ask_commands.len() != prev_len, ()))
             }
-            _ => {
-                let list = match (kind, &scope_clone) {
-                    (Kind::Mcp, Some(repo)) => {
-                        &mut pol
-                            .repo_profiles
-                            .entry(repo.clone())
-                            .or_default()
-                            .trusted_mcp_prefixes
+            (_, Some(repos)) => {
+                let mut changed = false;
+                for repo in repos {
+                    let prof = pol.repo_profiles.entry(repo.clone()).or_default();
+                    let list = match kind {
+                        ReviewKind::Mcp => &mut prof.trusted_mcp_prefixes,
+                        ReviewKind::Host => &mut prof.allowed_hosts,
+                        ReviewKind::GhApi => &mut prof.allowed_gh_api_prefixes,
+                        ReviewKind::StrictCmd => &mut prof.allow_commands,
+                        ReviewKind::AskedCmd => unreachable!(),
+                    };
+                    if !list.iter().any(|x| x.eq_ignore_ascii_case(&val)) {
+                        list.push(val.clone());
+                        changed = true;
                     }
-                    (Kind::Mcp, None) => &mut pol.trusted_mcp_prefixes,
-                    (Kind::Host, Some(repo)) => {
-                        &mut pol
-                            .repo_profiles
-                            .entry(repo.clone())
-                            .or_default()
-                            .allowed_hosts
-                    }
-                    (Kind::Host, None) => &mut pol.allowed_hosts,
-                    (Kind::GhApi, Some(repo)) => {
-                        &mut pol
-                            .repo_profiles
-                            .entry(repo.clone())
-                            .or_default()
-                            .allowed_gh_api_prefixes
-                    }
-                    (Kind::GhApi, None) => &mut pol.allowed_gh_api_prefixes,
-                    (Kind::StrictCmd, Some(repo)) => {
-                        &mut pol
-                            .repo_profiles
-                            .entry(repo.clone())
-                            .or_default()
-                            .allow_commands
-                    }
-                    (Kind::StrictCmd, None) => &mut pol.allow_commands,
-                    (Kind::AskedCmd, _) => unreachable!(),
+                }
+                Ok((changed, ()))
+            }
+            (_, None) => {
+                let list = match kind {
+                    ReviewKind::Mcp => &mut pol.trusted_mcp_prefixes,
+                    ReviewKind::Host => &mut pol.allowed_hosts,
+                    ReviewKind::GhApi => &mut pol.allowed_gh_api_prefixes,
+                    ReviewKind::StrictCmd => &mut pol.allow_commands,
+                    ReviewKind::AskedCmd => unreachable!(),
                 };
                 if !list.iter().any(|x| x.eq_ignore_ascii_case(&val)) {
                     list.push(val);
@@ -1028,24 +1120,41 @@ pub fn run_interactive_review(
         })?;
         approved += 1;
         let done_verb = match kind {
-            Kind::AskedCmd => "Stopped asking",
+            ReviewKind::AskedCmd => "Stopped asking",
             _ => "Allowed",
         };
-        match target_scope {
-            Some(repo) => println!("  -> {done_verb} for project `{}`\n", shorten_home(&repo)),
-            None => println!("  -> {done_verb} globally\n"),
+        match target_projects {
+            Some(repos) if repos.len() == 1 => {
+                println!(
+                    "  {} for project `{}`\n",
+                    st.green(&format!("-> {done_verb}")),
+                    shorten_home(&repos[0])
+                )
+            }
+            Some(repos) => {
+                let short_list: Vec<String> = repos.iter().map(|r| shorten_home(r)).collect();
+                println!(
+                    "  {} for projects `{}`\n",
+                    st.green(&format!("-> {done_verb}")),
+                    short_list.join(", ")
+                )
+            }
+            None => println!("  {}\n", st.green(&format!("-> {done_verb} globally"))),
         }
     }
 
     if approved > 0 {
-        print!("Applied {approved} rule(s). Clear audit.jsonl now? [y/N]: ");
+        print!(
+            "{} Clear audit.jsonl now? [y/N]: ",
+            st.bold(&format!("Applied {approved} rule(s)."))
+        );
         io::stdout().flush()?;
         let mut line = String::new();
         if reader.read_line(&mut line)? > 0
             && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
         {
             fs::remove_file(&path)?;
-            println!("Cleared {}", path.display());
+            println!("{} Cleared {}", st.ok(), st.dim(&path.display().to_string()));
         }
     }
     Ok(())
@@ -1272,5 +1381,59 @@ mod tests {
         assert!(formatted.contains("ansible-playbook (1x)"));
         assert!(formatted.contains("Strict-shell unallowed commands:"));
         assert!(formatted.contains("agent-taint allow-cmd add \"jq\""));
+    }
+
+    #[test]
+    fn interactive_review_scopes_to_observed_projects_not_caller_cwd() {
+        let mut pol = Policy::default();
+        // Observed in /home/u/datafund/swarm while caller runs `review -i` from /home/u/geozs
+        let missing = unconfigured_projects_for_item(
+            &pol,
+            ReviewKind::Host,
+            "api.gateway.ethswarm.org",
+            &["/home/u/datafund/swarm".to_string()],
+            Some("/home/u/geozs"),
+        );
+        assert_eq!(missing, Some(vec!["/home/u/datafund/swarm".to_string()]));
+
+        // Once allowed in /home/u/datafund/swarm, it must not be re-prompted from /home/u/geozs
+        pol.repo_profiles
+            .entry("/home/u/datafund/swarm".to_string())
+            .or_default()
+            .allowed_hosts
+            .push("api.gateway.ethswarm.org".to_string());
+        assert_eq!(
+            unconfigured_projects_for_item(
+                &pol,
+                ReviewKind::Host,
+                "api.gateway.ethswarm.org",
+                &["/home/u/datafund/swarm".to_string()],
+                Some("/home/u/geozs"),
+            ),
+            None
+        );
+
+        // Multi-project item keeps only projects where it is still unconfigured
+        let multi = unconfigured_projects_for_item(
+            &pol,
+            ReviewKind::Host,
+            "api.gateway.ethswarm.org",
+            &[
+                "/home/u/datafund/swarm".to_string(),
+                "/home/u/other".to_string(),
+            ],
+            Some("/home/u/geozs"),
+        );
+        assert_eq!(multi, Some(vec!["/home/u/other".to_string()]));
+
+        // Legacy audit entry without recorded cwd falls back to caller's cwd
+        let fallback = unconfigured_projects_for_item(
+            &pol,
+            ReviewKind::Host,
+            "api.example.com",
+            &[],
+            Some("/home/u/geozs"),
+        );
+        assert_eq!(fallback, Some(vec!["/home/u/geozs".to_string()]));
     }
 }

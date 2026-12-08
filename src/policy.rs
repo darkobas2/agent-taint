@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1537,7 +1537,7 @@ fn is_loopback_host(host: &str) -> bool {
 
 fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
     let expanded = with_nested_commands(cmd);
-    let var_targets = collect_var_url_targets(&expanded);
+    let var_env = ShellVarEnv::from_command(&expanded);
     for seg in split_shell_segments(&expanded) {
         let args = strip_segment_prefix(&seg);
         let Some(first) = args.first() else {
@@ -1552,7 +1552,7 @@ fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
             base.as_str(),
             "curl" | "wget" | "lynx" | "w3m" | "http" | "xh"
         ) {
-            let targets = extract_segment_egress_targets(args, &base, &var_targets);
+            let targets = extract_segment_egress_targets(args, &base, &var_env);
             if !targets.is_empty() && targets.iter().all(|t| is_loopback_host(&t.host)) {
                 continue;
             }
@@ -1718,6 +1718,15 @@ fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
                 }
             }
             ';' | '\n' => flush_seg(&mut segments, &mut current_seg, &mut current_tok),
+            '(' if current_tok.is_empty() => {
+                flush_seg(&mut segments, &mut current_seg, &mut current_tok);
+            }
+            ')' if !current_tok.contains("$(")
+                && !current_tok.contains("<(")
+                && !current_tok.contains(">(") =>
+            {
+                flush_seg(&mut segments, &mut current_seg, &mut current_tok);
+            }
             '|' | '&' => {
                 if chars.peek() == Some(&c) {
                     chars.next();
@@ -1831,7 +1840,195 @@ fn is_gh_api_org_or_admin_endpoint(ep: &str) -> bool {
     false
 }
 
-fn evaluate_gh_api_args(args: &[String], policy: &Policy) -> GhApiVerdict {
+/// Unified literal shell variable environment for a single command string.
+///
+/// Collects single-assignment literal variables (`VAR=val`, `export VAR="val"`) and literal
+/// `for <var> in <v1> <v2> ...` loop lists. Any variable that is reassigned, derived from dynamic
+/// expansion (`$`, `` ` ``), or contains shell metacharacters / path traversal (`..`) is poisoned
+/// and excluded so callers fail closed.
+#[derive(Debug, Default)]
+struct ShellVarEnv {
+    values: HashMap<String, Vec<String>>,
+}
+
+impl ShellVarEnv {
+    fn is_valid_ident(s: &str) -> bool {
+        !s.is_empty()
+            && !s.as_bytes()[0].is_ascii_digit()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
+    fn strip_outer_quotes(s: &str) -> &str {
+        if s.len() >= 2
+            && ((s.starts_with('"') && s.ends_with('"'))
+                || (s.starts_with('\'') && s.ends_with('\'')))
+        {
+            &s[1..s.len() - 1]
+        } else {
+            s
+        }
+    }
+
+    fn is_safe_literal_value(val: &str) -> bool {
+        !val.is_empty()
+            && !val.contains("..")
+            && !val.bytes().any(|b| {
+                matches!(
+                    b,
+                    b'$' | b'`'
+                        | b';'
+                        | b'|'
+                        | b'&'
+                        | b'<'
+                        | b'>'
+                        | b'*'
+                        | b'?'
+                        | b'\n'
+                        | b'\r'
+                        | b'\0'
+                )
+            })
+    }
+
+    fn from_command(cmd: &str) -> Self {
+        let mut candidates: HashMap<String, Vec<String>> = HashMap::new();
+        let mut poisoned: HashSet<String> = HashSet::new();
+
+        for seg in split_shell_segments(cmd) {
+            // Skip leading shell control keywords (`do`, `then`, `else`, ...).
+            let mut idx = 0;
+            while idx < seg.len() && SHELL_CONTROL_PREFIXES.contains(&seg[idx].as_str()) {
+                idx += 1;
+            }
+            if idx >= seg.len() {
+                continue;
+            }
+
+            // Handle `for <var> in <v1> <v2> ...`
+            if seg.len() >= idx + 4
+                && seg[idx] == "for"
+                && seg[idx + 2] == "in"
+                && Self::is_valid_ident(&seg[idx + 1])
+            {
+                let var = seg[idx + 1].clone();
+                let vals: Vec<String> = seg[idx + 3..]
+                    .iter()
+                    .map(|v| Self::strip_outer_quotes(v).to_string())
+                    .collect();
+                let all_safe = !vals.is_empty()
+                    && vals.iter().all(|v| Self::is_safe_literal_value(v));
+                if !all_safe || candidates.contains_key(&var) {
+                    poisoned.insert(var);
+                } else {
+                    candidates.insert(var, vals);
+                }
+                continue;
+            }
+
+            // Skip optional declaration keywords (`export`, `local`, `readonly`).
+            if matches!(seg[idx].as_str(), "export" | "local" | "readonly") {
+                idx += 1;
+            }
+            // Collect leading `VAR=val` assignments in this segment.
+            while idx < seg.len() {
+                let tok = &seg[idx];
+                if let Some((lhs, rhs)) = tok.split_once('=')
+                    && Self::is_valid_ident(lhs)
+                {
+                    let val = Self::strip_outer_quotes(rhs);
+                    if !Self::is_safe_literal_value(val) || candidates.contains_key(lhs) {
+                        poisoned.insert(lhs.to_string());
+                    } else {
+                        candidates.insert(lhs.to_string(), vec![val.to_string()]);
+                    }
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        candidates.retain(|k, _| !poisoned.contains(k));
+        Self { values: candidates }
+    }
+
+    fn expand_token(&self, tok: &str, max_expansions: usize) -> Vec<String> {
+        if self.values.is_empty() || !tok.contains('$') {
+            return vec![tok.to_string()];
+        }
+        let mut expanded = vec![tok.to_string()];
+        for (var, vals) in &self.values {
+            let braced = format!("${{{var}}}");
+            let bare = format!("${var}");
+            let mut next = Vec::new();
+            for cur in &expanded {
+                let has_braced = cur.contains(&braced);
+                let has_bare = contains_bare_shell_var(cur, &bare);
+                if !has_braced && !has_bare {
+                    next.push(cur.clone());
+                    continue;
+                }
+                for val in vals {
+                    let mut s = cur.replace(&braced, val);
+                    if has_bare {
+                        s = replace_bare_shell_var(&s, &bare, val);
+                    }
+                    next.push(s);
+                    if next.len() > max_expansions {
+                        return vec![tok.to_string()];
+                    }
+                }
+            }
+            expanded = next;
+        }
+        expanded
+    }
+}
+
+fn contains_bare_shell_var(s: &str, bare: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = s[start..].find(bare) {
+        let end = start + pos + bare.len();
+        let next_is_ident = bytes
+            .get(end)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !next_is_ident {
+            return true;
+        }
+        start = start + pos + 1;
+    }
+    false
+}
+
+fn replace_bare_shell_var(s: &str, bare: &str, val: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i..].starts_with(bare) {
+            let end = i + bare.len();
+            let next_is_ident = bytes
+                .get(end)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            if !next_is_ident {
+                out.push_str(val);
+                i = end;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn evaluate_gh_api_args(
+    args: &[String],
+    policy: &Policy,
+    var_env: &ShellVarEnv,
+) -> GhApiVerdict {
     let mut mutating = false;
     let mut endpoint: Option<String> = None;
     let mut i = 0;
@@ -1912,45 +2109,54 @@ fn evaluate_gh_api_args(args: &[String], policy: &Policy) -> GhApiVerdict {
 
     let Some(raw_ep) = endpoint else {
         return GhApiVerdict::Deny(
-            "outbound `gh api` command blocked in tainted session".to_string(),
+            "outbound `gh api` command (missing endpoint) blocked in tainted session".to_string(),
         );
     };
-    let ep = normalize_gh_api_endpoint(&raw_ep);
-    if ep.is_empty() || ep == "graphql" || ep.contains("..") || ep.contains('$') || ep.contains('`')
-    {
-        return GhApiVerdict::Deny(
-            "outbound `gh api` command blocked in tainted session".to_string(),
-        );
-    }
-
-    if mutating {
-        if is_gh_api_org_or_admin_endpoint(&ep) {
+    let expanded_eps = var_env.expand_token(&raw_ep, 64);
+    let mut ask_reason: Option<String> = None;
+    for raw in &expanded_eps {
+        let ep = normalize_gh_api_endpoint(raw);
+        if ep.is_empty() || ep == "graphql" || ep.contains("..") || ep.contains('$') || ep.contains('`')
+        {
             return GhApiVerdict::Deny(format!(
-                "org/repo-admin `gh api` mutation to `{ep}` blocked in tainted session"
+                "outbound `gh api` with dynamic or unsupported endpoint `{ep}` blocked in tainted session"
             ));
         }
-        if policy.ask_on_git_push {
-            return GhApiVerdict::Ask(format!(
-                "non-admin `gh api` write to `{ep}` requires confirmation in tainted session"
+
+        if mutating {
+            if is_gh_api_org_or_admin_endpoint(&ep) {
+                return GhApiVerdict::Deny(format!(
+                    "org/repo-admin `gh api` mutation to `{ep}` blocked in tainted session"
+                ));
+            }
+            if policy.ask_on_git_push {
+                if ask_reason.is_none() {
+                    ask_reason = Some(format!(
+                        "non-admin `gh api` write to `{ep}` requires confirmation in tainted session"
+                    ));
+                }
+                continue;
+            }
+            return GhApiVerdict::Deny(format!(
+                "mutating `gh api` command to `{ep}` blocked in tainted session"
             ));
         }
-        return GhApiVerdict::Deny(format!(
-            "mutating `gh api` command to `{ep}` blocked in tainted session"
-        ));
-    }
 
-    let allowed = policy.allowed_gh_api_prefixes.iter().any(|raw_pat| {
-        let pat = normalize_gh_api_endpoint(raw_pat);
-        !pat.is_empty() && ep.starts_with(&pat)
-    });
-    if allowed {
-        return GhApiVerdict::Allow;
+        let allowed = policy.allowed_gh_api_prefixes.iter().any(|raw_pat| {
+            let pat = normalize_gh_api_endpoint(raw_pat);
+            !pat.is_empty() && ep.starts_with(&pat)
+        });
+        if !allowed {
+            let suggested = suggest_gh_api_prefix(&ep);
+            return GhApiVerdict::Deny(format!(
+                "outbound `gh api` to `{ep}` blocked in tainted session (to allow read-only GETs, run `agent-taint allow-gh-api add {suggested}`)"
+            ));
+        }
     }
-
-    let suggested = suggest_gh_api_prefix(&ep);
-    GhApiVerdict::Deny(format!(
-        "outbound `gh api` to `{ep}` blocked in tainted session (to allow read-only GETs, run `agent-taint allow-gh-api add {suggested}`)"
-    ))
+    if let Some(why) = ask_reason {
+        return GhApiVerdict::Ask(why);
+    }
+    GhApiVerdict::Allow
 }
 
 /// Commands that only run another command, which is then what counts.
@@ -2779,10 +2985,13 @@ fn shell_has_denied_command(cmd: &str, policy: &Policy) -> Option<String> {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(&args[0]);
+        let var_env = ShellVarEnv::from_command(cmd);
         if bin.eq_ignore_ascii_case("gh")
             && args.get(1).is_some_and(|s| s.eq_ignore_ascii_case("api"))
         {
-            if let GhApiVerdict::Deny(why) = evaluate_gh_api_args(&args[2..], policy) {
+            if let GhApiVerdict::Deny(why) =
+                evaluate_gh_api_args(&args[2..], policy, &var_env)
+            {
                 return Some(why);
             }
             continue;
@@ -2798,9 +3007,11 @@ fn shell_has_denied_command(cmd: &str, policy: &Policy) -> Option<String> {
 }
 
 fn shell_has_gh_api_ask(cmd: &str, policy: &Policy) -> Option<String> {
+    let var_env = ShellVarEnv::from_command(cmd);
     for args in extract_gh_invocations(cmd) {
         if args.first().is_some_and(|s| s.eq_ignore_ascii_case("api"))
-            && let GhApiVerdict::Ask(why) = evaluate_gh_api_args(&args[1..], policy)
+            && let GhApiVerdict::Ask(why) =
+                evaluate_gh_api_args(&args[1..], policy, &var_env)
         {
             return Some(why);
         }
@@ -2848,6 +3059,14 @@ fn shell_reads_credentials(cmd: &str, policy: &Policy) -> Option<&'static str> {
     for seg in split_shell_segments(cmd) {
         let args = strip_segment_prefix(&seg);
         if args.is_empty() {
+            if seg.iter().any(|t| {
+                Path::new(t)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|b| b.eq_ignore_ascii_case("env"))
+            }) {
+                return Some("shell command dumps environment variables");
+            }
             continue;
         }
         for pat in SECRET_READ_COMMANDS {
@@ -2877,6 +3096,9 @@ fn shell_reads_credentials(cmd: &str, policy: &Policy) -> Option<&'static str> {
             return Some("kubectl secret export exposes credential values");
         }
         let bin_l = bin.to_ascii_lowercase();
+        if bin_l == "printenv" {
+            return Some("shell command dumps environment variables");
+        }
         if (bin_l == "set" && args.len() == 1)
             || (bin_l == "export"
                 && (args.len() == 1 || args.iter().any(|a| a == "-p")))
@@ -2901,13 +3123,6 @@ fn shell_reads_credentials(cmd: &str, policy: &Policy) -> Option<&'static str> {
     }
     let tokens = tokenize_shell(cmd);
     for tok in &tokens {
-        let base = Path::new(tok)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(tok);
-        if matches!(base, "printenv" | "env") && !lower.contains("env -u") {
-            return Some("shell command dumps environment variables");
-        }
         if matches_credential_path_impl(tok, policy, true).is_some()
             || is_relative_credential_dir(tok)
         {
@@ -3210,30 +3425,11 @@ fn extract_url_target_from_token(tok: &str) -> Option<UrlTarget> {
     None
 }
 
-/// Collect `VAR="https://host/path..."` assignments in `cmd` so subsequent `curl "$VAR/file"` calls
-/// resolve both their destination host and URL subpath accurately.
-fn collect_var_url_targets(cmd: &str) -> BTreeMap<String, UrlTarget> {
-    let mut map = BTreeMap::new();
-    for seg in split_shell_segments(cmd) {
-        for tok in seg {
-            if let Some((var, val)) = tok.split_once('=')
-                && !var.is_empty()
-                && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                && let Some(target) =
-                    extract_url_target(val.trim_matches(|c| matches!(c, '"' | '\'')))
-            {
-                map.insert(var.to_string(), target);
-            }
-        }
-    }
-    map
-}
-
 /// Extract destination target(s) from a single `ssh`/`scp`/`rsync`/`sftp` or URL-based `curl`/`wget` segment.
 fn extract_segment_egress_targets(
     args: &[String],
     tool: &str,
-    var_targets: &BTreeMap<String, UrlTarget>,
+    var_env: &ShellVarEnv,
 ) -> Vec<UrlTarget> {
     let mut targets: Vec<UrlTarget> = Vec::new();
     let push_unique = |list: &mut Vec<UrlTarget>, t: UrlTarget| {
@@ -3247,25 +3443,11 @@ fn extract_segment_egress_targets(
         .filter(|s| !s.is_empty())
         .collect();
 
-    // URL targets (curl, wget, http, xh, ssh://...) and `$VAR`/`${VAR}` referencing assigned URLs
+    // URL targets (curl, wget, http, xh, ssh://...) with unified literal shell var expansion
     for tok in &raw_tokens {
-        if let Some(t) = extract_url_target_from_token(tok) {
-            push_unique(&mut targets, t);
-        } else if let Some(rest) = tok.strip_prefix("${")
-            && let Some((var, suffix)) = rest.split_once('}')
-            && let Some(base) = var_targets.get(var)
-        {
-            let combined = combine_var_target(base, suffix);
-            push_unique(&mut targets, combined);
-        } else if let Some(rest) = tok.strip_prefix('$') {
-            let var: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            let suffix = &rest[var.len()..];
-            if let Some(base) = var_targets.get(&var) {
-                let combined = combine_var_target(base, suffix);
-                push_unique(&mut targets, combined);
+        for expanded in var_env.expand_token(tok, 64) {
+            if let Some(t) = extract_url_target_from_token(&expanded) {
+                push_unique(&mut targets, t);
             }
         }
     }
@@ -3278,9 +3460,15 @@ fn extract_segment_egress_targets(
             if t == "--" {
                 idx += 1;
                 if let Some(next) = raw_tokens.get(idx) {
-                    let host = next.rsplit('@').next().unwrap_or(next).to_ascii_lowercase();
-                    if !host.is_empty() {
-                        push_unique(&mut targets, UrlTarget { host, path: None });
+                    for expanded in var_env.expand_token(next, 64) {
+                        let host = expanded
+                            .rsplit('@')
+                            .next()
+                            .unwrap_or(&expanded)
+                            .to_ascii_lowercase();
+                        if !host.is_empty() {
+                            push_unique(&mut targets, UrlTarget { host, path: None });
+                        }
                     }
                 }
                 break;
@@ -3307,9 +3495,15 @@ fn extract_segment_egress_targets(
                 }
                 continue;
             }
-            let host = t.rsplit('@').next().unwrap_or(t).to_ascii_lowercase();
-            if !host.is_empty() {
-                push_unique(&mut targets, UrlTarget { host, path: None });
+            for expanded in var_env.expand_token(t, 64) {
+                let host = expanded
+                    .rsplit('@')
+                    .next()
+                    .unwrap_or(&expanded)
+                    .to_ascii_lowercase();
+                if !host.is_empty() {
+                    push_unique(&mut targets, UrlTarget { host, path: None });
+                }
             }
             break;
         }
@@ -3318,41 +3512,23 @@ fn extract_segment_egress_targets(
             if tok.starts_with('-') || tok.contains("://") {
                 continue;
             }
-            if let Some((left, _)) = tok.split_once(':') {
-                let host = left.rsplit('@').next().unwrap_or(left).to_ascii_lowercase();
-                if !host.is_empty()
-                    && !host.contains('/')
-                    && !host.contains('=')
-                    && !host.contains('"')
-                    && !host.contains('\'')
-                {
-                    push_unique(&mut targets, UrlTarget { host, path: None });
+            for expanded in var_env.expand_token(tok, 64) {
+                if let Some((left, _)) = expanded.split_once(':') {
+                    let host = left.rsplit('@').next().unwrap_or(left).to_ascii_lowercase();
+                    if !host.is_empty()
+                        && !host.contains('/')
+                        && !host.contains('=')
+                        && !host.contains('"')
+                        && !host.contains('\'')
+                    {
+                        push_unique(&mut targets, UrlTarget { host, path: None });
+                    }
                 }
             }
         }
     }
 
     targets
-}
-
-fn combine_var_target(base: &UrlTarget, suffix: &str) -> UrlTarget {
-    if suffix.is_empty() {
-        return base.clone();
-    }
-    let path = base.path.as_deref().and_then(|bp| {
-        let joined = if bp.is_empty() {
-            suffix.to_string()
-        } else if suffix.starts_with('/') {
-            format!("{bp}{suffix}")
-        } else {
-            format!("{bp}/{suffix}")
-        };
-        normalize_url_path(&joined)
-    });
-    UrlTarget {
-        host: base.host.clone(),
-        path,
-    }
 }
 
 fn is_inline_interpreter(base: &str) -> bool {
@@ -3458,7 +3634,7 @@ fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Optio
             None,
         ));
     }
-    let var_targets = collect_var_url_targets(cmd);
+    let var_env = ShellVarEnv::from_command(cmd);
     let mut has_inline_interp = false;
     for seg in split_shell_segments(cmd) {
         let args = strip_segment_prefix(&seg);
@@ -3495,7 +3671,7 @@ fn shell_has_network_egress(cmd: &str, policy: &Policy) -> Option<(String, Optio
             base.as_str(),
             "curl" | "wget" | "ssh" | "scp" | "sftp" | "rsync" | "xh" | "http"
         ) {
-            let targets = extract_segment_egress_targets(args, &base, &var_targets);
+            let targets = extract_segment_egress_targets(args, &base, &var_env);
             if !targets.is_empty() && targets.iter().all(|t| target_is_allowed(t, policy)) {
                 continue;
             }
@@ -3860,7 +4036,25 @@ pub fn classify_secret_access(inv: &ToolInvocation, policy: &Policy) -> Option<S
 /// Evaluate `PreToolUse` policy given current session taint state.
 pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Policy) -> Decision {
     let eff = policy.effective_for_cwd(inv.cwd.as_deref());
-    let policy = eff.as_ref();
+    let guard_mode = eff.effective_mode() == PolicyMode::Guard;
+    let untrusted_only =
+        !guard_mode && !state.tainted && cwd_is_untrusted_repo(inv.cwd.as_deref(), eff.as_ref()).is_some();
+    let mut dec = evaluate_pre_tool_inner(state, inv, eff.as_ref());
+    if let Some(ref mut reason) = dec.reason {
+        if guard_mode {
+            // Guard mode is stateless and applies even when the session is untainted; avoid
+            // misleading "in tainted session" wording that tricks users/agents into running `clear`.
+            *reason = reason.replace(" in tainted session", " by policy");
+        } else if untrusted_only {
+            *reason = reason
+                .replace(" in tainted session", " in untrusted repo")
+                .replace("from a tainted session", "from an untrusted repo");
+        }
+    }
+    dec
+}
+
+fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &Policy) -> Decision {
     let name_lower = inv.tool_name.to_ascii_lowercase();
     let mode = policy.effective_mode();
     let guard_mode = mode == PolicyMode::Guard;
@@ -3870,9 +4064,13 @@ pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Po
 
     let soft_deny = |reason: String, host: Option<String>| -> Decision {
         if confirm_mode {
+            let prompt_reason = reason
+                .replacen("agent-taint: BLOCKED ", "agent-taint (confirm): ", 1)
+                .replace("blocked in tainted session", "requires confirmation in tainted session")
+                .replace("blocked after credential access", "requires confirmation after credential access");
             Decision {
                 verdict: Verdict::Ask,
-                reason: Some(reason),
+                reason: Some(prompt_reason),
                 target_host: host,
             }
         } else {
@@ -3911,12 +4109,14 @@ pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Po
         {
             let expanded = with_nested_commands(cmd);
             if let Some(why) = shell_has_denied_command(&expanded, policy) {
+                let why = why.replace(" in tainted session", " after credential access");
                 return Decision::deny(format!(
                     "agent-taint: session already accessed credentials; {why} (clear with `agent-taint clear {}`)",
                     state.session_id
                 ));
             }
             if let Some((why, host)) = shell_has_network_egress(&expanded, policy) {
+                let why = why.replace(" in tainted session", " after credential access");
                 return soft_deny(
                     format!(
                         "agent-taint: session already accessed credentials; {why} (clear with `agent-taint clear {}`)",
@@ -3930,7 +4130,7 @@ pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Po
     }
 
     let suffix = if guard_mode {
-        " (guard mode — disallowed action blocked; session remains untainted)".to_string()
+        " (guard mode — stateless policy, applies even when untainted)".to_string()
     } else if let Some(repo) = untrusted_repo {
         format!(
             " (working inside untrusted repo `{repo}`; remove via `agent-taint untrusted-repo remove {repo}`)"
@@ -4989,6 +5189,26 @@ mod tests {
             run("gh api repos/myorg/app/pulls"),
             Verdict::Allow,
             "expected Allow for allowlisted read-only gh api GET"
+        );
+
+        // Safe literal `for` loop variable in allowlisted read-only gh api GET works
+        assert_eq!(
+            run("for n in 757 759; do gh api repos/myorg/app/pulls/$n/comments; done"),
+            Verdict::Allow,
+            "expected Allow for safe literal for-loop variable in allowlisted gh api GET"
+        );
+        // Unsafe loop value (command substitution / traversal) or reassigned var stays denied
+        assert_eq!(
+            run("for n in 757 $(whoami); do gh api repos/myorg/app/pulls/$n/comments; done"),
+            Verdict::Deny
+        );
+        assert_eq!(
+            run("for n in 757; do n=../other; gh api repos/myorg/app/pulls/$n/comments; done"),
+            Verdict::Deny
+        );
+        assert_eq!(
+            run("gh api repos/myorg/app/pulls/$UNSET/comments"),
+            Verdict::Deny
         );
     }
 
@@ -6128,4 +6348,8 @@ done"####;
         }
     }
 }
+
+#[cfg(test)]
+#[path = "policy_matrix_tests.rs"]
+mod policy_matrix_tests;
 

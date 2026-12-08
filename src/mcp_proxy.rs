@@ -14,6 +14,74 @@ use sha2::{Digest, Sha256};
 
 use crate::policy::{Policy, ToolInvocation, Verdict, classify_taint_source, evaluate_pre_tool};
 use crate::state::{TaintEvent, load_session, now_unix, save_session};
+use crate::wag::{self, JtiReplayCache, JwksDocument};
+
+/// Optional Workload Authorization Grant (WAG) configuration for `mcp-proxy`.
+#[derive(Debug, Clone, Default)]
+pub struct WagProxyConfig {
+    /// Inbound WAG verification (on `--listen`): trusted platform `iss`.
+    pub inbound_issuer: Option<String>,
+    /// Inbound WAG JWKS URL or local file path.
+    pub inbound_jwks: Option<String>,
+    /// Inbound WAG expected `aud` claim.
+    pub inbound_audience: Option<String>,
+    /// Outbound RFC 7523 `jwt-bearer` token endpoint (on `--url`).
+    pub token_endpoint: Option<String>,
+    /// Env var holding the `oauth-wag+jwt` assertion for outbound exchange.
+    pub assertion_env: Option<String>,
+    /// Command producing the `oauth-wag+jwt` assertion on stdout (e.g. `agent-taint wag mint ...`).
+    pub assertion_cmd: Option<String>,
+    /// Optional OAuth `scope` requested during outbound WAG exchange.
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct CachedWagToken {
+    access_token: String,
+    expires_at: u64,
+}
+
+fn resolve_outbound_wag_header(
+    cfg: &WagProxyConfig,
+    cache: &Arc<Mutex<Option<CachedWagToken>>>,
+) -> Result<Option<String>> {
+    let Some(ref endpoint) = cfg.token_endpoint else {
+        return Ok(None);
+    };
+    let now = now_unix();
+    if let Ok(guard) = cache.lock()
+        && let Some(ref cached) = *guard
+        && cached.expires_at > now + 15
+    {
+        return Ok(Some(format!("Authorization: Bearer {}", cached.access_token)));
+    }
+    let assertion = wag::resolve_wag_assertion(
+        cfg.assertion_env.as_deref(),
+        cfg.assertion_cmd.as_deref(),
+    )?;
+    let resp = wag::exchange_wag_for_token(endpoint, &assertion, cfg.scope.as_deref())?;
+    let ttl = resp.expires_in.unwrap_or(300).max(30);
+    let tok = resp.access_token.clone();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedWagToken {
+            access_token: resp.access_token,
+            expires_at: now + ttl,
+        });
+    }
+    Ok(Some(format!("Authorization: Bearer {tok}")))
+}
+
+fn sanitize_wag_session_id(sub: &str) -> String {
+    let mut out = String::from("wag-");
+    for ch in sub.chars().take(64) {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpPinStore {
@@ -385,8 +453,10 @@ pub fn forward_http_mcp_request(
     mcp_session_id: Option<&str>,
     body: &str,
 ) -> Result<RemoteHttpResponse> {
+    static HDR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = HDR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let hdr_file = std::env::temp_dir().join(format!(
-        "agent-taint-mcp-hdr-{}-{}.txt",
+        "agent-taint-mcp-hdr-{}-{}-{seq}.txt",
         std::process::id(),
         now_unix()
     ));
@@ -519,6 +589,7 @@ pub fn run_remote_mcp_proxy(
     session_id: &str,
     state_dir: &Path,
     policy: &Policy,
+    wag_cfg: &WagProxyConfig,
 ) -> Result<ExitCode> {
     let (loaded_store, pin_path, using_org_catalog) = load_effective_pin_store(pin_file, state_dir);
     let effective_strict = strict_pins || using_org_catalog;
@@ -530,12 +601,24 @@ pub fn run_remote_mcp_proxy(
         );
     }
     let pin_store = Arc::new(Mutex::new(loaded_store));
+    let inbound_jwks: Option<Arc<JwksDocument>> = if let Some(ref src) = wag_cfg.inbound_jwks {
+        Some(Arc::new(wag::load_jwks(src)?))
+    } else {
+        None
+    };
+    let replay_cache = Arc::new(Mutex::new(JtiReplayCache::default()));
+    let outbound_token_cache: Arc<Mutex<Option<CachedWagToken>>> = Arc::new(Mutex::new(None));
 
     if let Some(addr) = listen_addr {
         let listener = TcpListener::bind(addr)
             .with_context(|| format!("binding local HTTP MCP proxy on {addr}"))?;
         eprintln!(
-            "agent-taint mcp-proxy: listening on http://{addr} -> {url} (server={server_name})"
+            "agent-taint mcp-proxy: listening on http://{addr} -> {url} (server={server_name}{})",
+            if wag_cfg.inbound_issuer.is_some() {
+                ", wag=enabled"
+            } else {
+                ""
+            }
         );
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
@@ -549,6 +632,10 @@ pub fn run_remote_mcp_proxy(
             let sid = session_id.to_string();
             let sdir = state_dir.to_path_buf();
             let pol = policy.clone();
+            let wcfg = wag_cfg.clone();
+            let jwks = inbound_jwks.clone();
+            let rcache = Arc::clone(&replay_cache);
+            let tcache = Arc::clone(&outbound_token_cache);
             thread::spawn(move || {
                 let _ = handle_http_mcp_client(
                     stream,
@@ -562,6 +649,10 @@ pub fn run_remote_mcp_proxy(
                     &sid,
                     &sdir,
                     &pol,
+                    &wcfg,
+                    jwks.as_deref(),
+                    &rcache,
+                    &tcache,
                 );
             });
         }
@@ -587,7 +678,11 @@ pub fn run_remote_mcp_proxy(
             let _ = stdout.flush();
             continue;
         }
-        match forward_http_mcp_request(url, extra_headers, remote_session_id.as_deref(), &line) {
+        let mut req_headers = extra_headers.to_vec();
+        if let Ok(Some(auth_hdr)) = resolve_outbound_wag_header(wag_cfg, &outbound_token_cache) {
+            req_headers.push(auth_hdr);
+        }
+        match forward_http_mcp_request(url, &req_headers, remote_session_id.as_deref(), &line) {
             Ok(resp) => {
                 if let Some(sid) = resp.mcp_session_id {
                     remote_session_id = Some(sid);
@@ -639,6 +734,10 @@ fn handle_http_mcp_client(
     session_id: &str,
     state_dir: &Path,
     policy: &Policy,
+    wag_cfg: &WagProxyConfig,
+    inbound_jwks: Option<&JwksDocument>,
+    replay_cache: &Arc<Mutex<JtiReplayCache>>,
+    outbound_token_cache: &Arc<Mutex<Option<CachedWagToken>>>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
@@ -647,6 +746,7 @@ fn handle_http_mcp_client(
     }
     let mut content_len = 0usize;
     let mut client_mcp_sid: Option<String> = None;
+    let mut auth_bearer: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
@@ -658,6 +758,14 @@ fn handle_http_mcp_client(
                 content_len = v.trim().parse().unwrap_or(0);
             } else if kl == "mcp-session-id" {
                 client_mcp_sid = Some(v.trim().to_string());
+            } else if kl == "authorization" {
+                let val = v.trim();
+                if let Some(tok) = val
+                    .strip_prefix("Bearer ")
+                    .or_else(|| val.strip_prefix("bearer "))
+                {
+                    auth_bearer = Some(tok.trim().to_string());
+                }
             }
         }
     }
@@ -667,9 +775,54 @@ fn handle_http_mcp_client(
     }
     let body_str = String::from_utf8_lossy(&body_buf).to_string();
 
+    // Optional inbound WAG verification: isolates taint session per verified agent `sub`.
+    let effective_session_id = if let (Some(iss), Some(aud), Some(jwks)) = (
+        wag_cfg.inbound_issuer.as_deref(),
+        wag_cfg.inbound_audience.as_deref(),
+        inbound_jwks,
+    ) {
+        let Some(token) = auth_bearer.as_deref() else {
+            let payload = json!({
+                "error": "invalid_token",
+                "error_description": "missing Authorization: Bearer <oauth-wag+jwt>"
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(resp.as_bytes())?;
+            return Ok(());
+        };
+        let verify_res = {
+            let mut guard = replay_cache.lock().unwrap_or_else(|e| e.into_inner());
+            wag::verify_wag_jwt(token, iss, aud, jwks, now_unix(), Some(&mut guard))
+        };
+        match verify_res {
+            Ok(claims) => sanitize_wag_session_id(&claims.sub),
+            Err(e) => {
+                let payload = json!({
+                    "error": "invalid_token",
+                    "error_description": e.to_string()
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                stream.write_all(resp.as_bytes())?;
+                return Ok(());
+            }
+        }
+    } else {
+        session_id.to_string()
+    };
+
     if let Ok(val) = serde_json::from_str::<Value>(&body_str)
         && let Some(err_resp) =
-            inspect_tools_call_request(server_name, &val, policy, state_dir, session_id)
+            inspect_tools_call_request(server_name, &val, policy, state_dir, &effective_session_id)
     {
         let payload = serde_json::to_string(&err_resp)?;
         let resp = format!(
@@ -681,9 +834,14 @@ fn handle_http_mcp_client(
         return Ok(());
     }
 
+    let mut req_headers = extra_headers.to_vec();
+    if let Ok(Some(auth_hdr)) = resolve_outbound_wag_header(wag_cfg, outbound_token_cache) {
+        req_headers.push(auth_hdr);
+    }
+
     match forward_http_mcp_request(
         upstream_url,
-        extra_headers,
+        &req_headers,
         client_mcp_sid.as_deref(),
         &body_str,
     ) {
@@ -897,5 +1055,132 @@ mod tests {
         assert_eq!(blocked, vec!["secret_tool".to_string()]);
         assert!(filtered.contains("\"tools\":[]"));
         let _ = srv.join();
+    }
+
+    #[test]
+    fn remote_http_mcp_proxy_enforces_inbound_wag_and_isolates_sessions() {
+        use ed25519_dalek::SigningKey;
+
+        let sk = SigningKey::from_bytes(&[19u8; 32]);
+        let jwks = wag::jwks_from_verifying_key(&sk.verifying_key(), None);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-mcp-wag-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jwks_path = dir.join("jwks.json");
+        fs::write(&jwks_path, serde_json::to_string(&jwks).unwrap()).unwrap();
+
+        // Mock upstream MCP server
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_url = format!("http://{upstream_addr}/mcp");
+        let up_thread = thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let wag_cfg = WagProxyConfig {
+            inbound_issuer: Some("https://platform.example".into()),
+            inbound_jwks: Some(jwks_path.to_string_lossy().to_string()),
+            inbound_audience: Some("https://mcp.local".into()),
+            ..Default::default()
+        };
+        let pin_store = Arc::new(Mutex::new(McpPinStore::default()));
+        let pin_path = dir.join("pins.json");
+        let replay = Arc::new(Mutex::new(JtiReplayCache::default()));
+        let out_cache = Arc::new(Mutex::new(None));
+        let pol = Policy::default();
+
+        // Helper to run one HTTP request through handle_http_mcp_client
+        let send_req = |auth_header: Option<&str>| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let up = upstream_url.clone();
+            let ps = Arc::clone(&pin_store);
+            let pp = pin_path.clone();
+            let sd = dir.clone();
+            let p = pol.clone();
+            let wc = wag_cfg.clone();
+            let jw = jwks.clone();
+            let rc = Arc::clone(&replay);
+            let oc = Arc::clone(&out_cache);
+            let t = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let _ = handle_http_mcp_client(
+                    s,
+                    "wag-mcp",
+                    &up,
+                    &[],
+                    &ps,
+                    &pp,
+                    false,
+                    false,
+                    "default",
+                    &sd,
+                    &p,
+                    &wc,
+                    Some(&jw),
+                    &rc,
+                    &oc,
+                );
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+            let auth_line = auth_header
+                .map(|h| format!("Authorization: {h}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{auth_line}Content-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp);
+            let _ = t.join();
+            resp
+        };
+
+        // 1. Missing Bearer token -> 401 Unauthorized
+        let r_missing = send_req(None);
+        assert!(r_missing.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        // 2. Valid oauth-wag+jwt -> 200 OK
+        let now = now_unix();
+        let token = wag::mint_wag_jwt(
+            &sk,
+            None,
+            &wag::WagClaims {
+                iss: "https://platform.example".into(),
+                sub: "agent/claude-42".into(),
+                aud: wag::AudClaim::Single("https://mcp.local".into()),
+                exp: now + 120,
+                iat: now,
+                jti: "jti-inbound-1".into(),
+                scope: None,
+                nickname: None,
+            },
+        )
+        .unwrap();
+        let r_ok = send_req(Some(&format!("Bearer {token}")));
+        assert!(r_ok.starts_with("HTTP/1.1 200 OK"));
+
+        // 3. Replaying the same jti -> 401 Unauthorized
+        let r_replay = send_req(Some(&format!("Bearer {token}")));
+        assert!(r_replay.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let _ = up_thread.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

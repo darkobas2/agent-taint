@@ -1,6 +1,7 @@
 mod audit;
 mod ci;
 mod discover;
+mod doctor;
 mod ebpf;
 mod hooks;
 mod install;
@@ -225,6 +226,12 @@ enum Cmd {
     Ebpf {
         #[command(subcommand)]
         action: EbpfAction,
+    },
+    /// Run a read-only health check of hooks, policy, agent-gate, sandbox, eBPF/egress, and sessions
+    Doctor {
+        /// Output structured JSON diagnostics
+        #[arg(long)]
+        json: bool,
     },
     /// Discover local MCP servers and ~/.ssh/config hosts for easier onboarding
     Discover {
@@ -1230,6 +1237,14 @@ fn real_main() -> Result<ExitCode> {
                 })
             }
         },
+        Cmd::Doctor { json } => {
+            let ok = doctor::run_doctor(&policy_path, &state_dir, json)?;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
         Cmd::Discover {
             apply_local_mcp,
             apply_ssh,

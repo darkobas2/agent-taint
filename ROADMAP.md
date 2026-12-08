@@ -4,21 +4,16 @@ This roadmap tracks capabilities across OSS (`agent-taint`, `agent-gate`) and Co
 
 ## Next Phase — OSS (`agent-taint` & `agent-gate`)
 
-### 1. Daily UX & Diagnostics (`agent-taint doctor` + `agent-gate` Subdir Support)
-- `agent-taint doctor`: single-command health check verifying installed harness hooks, fail-closed status, `agent-gate` pin alignment, sandbox (`bwrap`/Landlock/Seatbelt), and eBPF/BPF-token readiness.
-- `agent-gate` subdirectory-aware repo matching: permit shells whose `cwd` moves into a subdirectory of an already-approved repository without blocking.
-- Continued shell-parser false-positive reduction and smoother `review -i` allowlist workflows.
-
-### 2. MCP Proxy v2 — Org Pin Sync & Remote Transports
+### 1. MCP Proxy v2 — Org Pin Sync & Remote Transports
 - Wire `agent-taint sync` to fetch and verify the Ed25519-signed `/api/v1/mcp-pins` catalog from `taintd cloud` so `agent-taint mcp-proxy --strict-pins` enforces org-approved SHA-256 schemas automatically.
 - Add Streamable HTTP / SSE MCP transport support to `agent-taint mcp-proxy` alongside stdio.
 
-### 3. Security Hardening & Supply-Chain Verification
+### 2. Security Hardening & Supply-Chain Verification
 - Expand the E2E security test suite across all 5 supported harnesses (Cursor, VS Code Copilot, Antigravity, OpenCode, Claude Code), plus parallel session-lock stress tests and macOS Seatbelt CI verification.
 - Harden hook binary and config path resolution against untrusted repository `env` overrides.
 - Signed release artifacts (GPG / Cosign attestations) and `cargo audit` in CI.
 
-### 4. Broader Harness & OS Coverage
+### 3. Broader Harness & OS Coverage
 - Native hook/plugin support for Codex CLI and Gemini CLI (beyond `agent-taint wrap`).
 - Optional Windows support (PowerShell hook adapter + AppContainer / Job Object sandboxing) for mixed-OS enterprise fleets.
 
@@ -39,6 +34,7 @@ This roadmap tracks capabilities across OSS (`agent-taint`, `agent-gate`) and Co
 - Scheduled SOC2 / ISO 27001 fleet posture and Shadow MCP digests (CSV/JSON/PDF) with automated evidence bundles.
 
 ## Completed Milestones — OSS (`agent-taint` & `agent-gate`)
+- **Diagnostics & Shell UX (`agent-taint doctor` + Literal Command-Var Resolution)**: single-command read-only health check (`--json` supported) covering binary/PATH, policy/fleet version, hooked vs. unhooked harnesses & fail-closed status, `agent-gate` pairing, `bwrap`/Landlock/Seatbelt, eBPF/`--proxy-egress`, and active/tainted sessions; plus safe resolution of unambiguous literal `VAR=value` command shorthands (eliminating false-positive prompts while hard-blocking obfuscated `$a$b` egress).
 - **Dynamic eBPF DNS Refresh & Cross-Platform Local Egress Proxy (`--proxy-egress`)**: background DNS TTL refresh for rotating CDN IPs in Linux eBPF hash maps (`AGENT_TAINT_EBPF_DNS_REFRESH_SECS`), plus a pure-Rust local HTTP/HTTPS CONNECT egress proxy supporting `*.domain` wildcards on macOS and unprivileged Linux without `CAP_BPF`.
 - **Unprivileged Linux eBPF via Kernel BPF Tokens (Linux 6.9+)**: `BPF_TOKEN_CREATE` delegation (`AGENT_TAINT_BPFFS` / `/sys/fs/bpf`) and readiness probe in `agent-taint ebpf check`.
 - **MCP Security Proxy (`agent-taint mcp-proxy`)**: transparent stdio JSON-RPC proxy with local Trust-On-First-Use (TOFU) or `--strict-pins` SHA-256 schema pinning against rug-pull description poisoning and runtime taint/policy enforcement on unhooked harnesses.

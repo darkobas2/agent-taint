@@ -396,6 +396,18 @@ cargo install agent-gate   # optional signed repo config gate</pre>
                 <td><code class="in">~/.config/opencode/plugins/agent-taint.ts</code></td>
                 <td><span class="badge b-g">YES</span> Throws on non-zero exit or spawn error</td>
               </tr>
+              <tr>
+                <td><strong>Codex CLI</strong></td>
+                <td><code class="in">agent-taint install codex</code></td>
+                <td><code class="in">~/.codex/hooks.json</code> (<code class="in">PreToolUse</code>, <code class="in">PostToolUse</code>) + enables <code class="in">codex_hooks = true</code> in <code class="in">~/.codex/config.toml</code></td>
+                <td><span class="badge b-g">YES</span> Non-zero exit or missing binary exits <code class="in">2</code> (block)</td>
+              </tr>
+              <tr>
+                <td><strong>Gemini CLI</strong></td>
+                <td><code class="in">agent-taint install gemini</code></td>
+                <td><code class="in">~/.gemini/settings.json</code> (<code class="in">BeforeTool</code>, <code class="in">AfterTool</code>)</td>
+                <td><span class="badge b-g">YES</span> Non-zero exit or missing binary exits <code class="in">2</code> (block)</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -654,7 +666,7 @@ agent-taint mode audit      # learn mode — log would-be blocks without blockin
               </tr>
               <tr>
                 <td><strong>Persistence &amp; self-protection</strong></td>
-                <td>Blocks tainted edits to <code class="in">~/.bashrc</code>, <code class="in">~/.zshrc</code>, <code class="in">~/.profile</code>, <code class="in">authorized_keys</code>, <code class="in">crontab</code>, and harness configs (<code class="in">~/.claude/</code>, <code class="in">~/.cursor/</code>, <code class="in">~/.gemini/</code>, <code class="in">~/.config/opencode/</code>). Even in clean sessions, modifying <code class="in">agent-taint</code> / <code class="in">agent-gate</code> binaries, policies, state, or hooks requires confirmation.</td>
+                <td>Blocks tainted edits to <code class="in">~/.bashrc</code>, <code class="in">~/.zshrc</code>, <code class="in">~/.profile</code>, <code class="in">authorized_keys</code>, <code class="in">crontab</code>, and harness configs (<code class="in">~/.claude/</code>, <code class="in">~/.cursor/</code>, <code class="in">~/.codex/</code>, <code class="in">~/.gemini/</code>, <code class="in">~/.config/opencode/</code>). Even in clean sessions, modifying <code class="in">agent-taint</code> / <code class="in">agent-gate</code> binaries, policies, state, or hooks requires confirmation.</td>
               </tr>
             </tbody>
           </table>
@@ -827,8 +839,9 @@ WantedBy=timers.target</pre>
         <h2>13. Full CLI Reference</h2>
         <h3><code class="in">agent-taint</code></h3>
 <pre># Install &amp; onboarding
-agent-taint install &lt;claude|cursor|vscode|agy|opencode&gt; [--strict] [--no-setup]
+agent-taint install &lt;claude|cursor|vscode|agy|opencode|codex|gemini&gt; [--strict] [--no-setup]
 agent-taint setup              # re-run guided walkthrough (mode, folders, MCPs, hosts)
+agent-taint doctor [--json]    # verify hooks, policy, binary pinning, eBPF, sandbox, and cloud sync
 agent-taint discover [--apply-local-mcp] [--apply-ssh] [--json]
 agent-taint init-policy [-o &lt;path&gt;]
 agent-taint mode &lt;enforce|confirm|guard|audit&gt;
@@ -847,12 +860,15 @@ agent-taint allow-cmd &lt;add|remove|list&gt; &lt;prefix&gt;
 agent-taint untrusted-repo &lt;add|remove|list&gt; &lt;path-or-glob&gt;
 agent-taint repo-profile &lt;set|remove|list&gt; &lt;path-or-glob&gt; [--strict-shell true|false] [--deny-network] [--allow-host ...]
 
-# OS kernel sandbox
-agent-taint sandbox [--allow-net] [--print] -- &lt;command...&gt;
+# OS kernel sandbox &amp; MCP proxy
+agent-taint sandbox [--allow-net] [--allow-host &lt;h&gt;] [--proxy-egress] [--print] -- &lt;command...&gt;
+agent-taint wrap &lt;harness&gt; [--allow-host &lt;h&gt;] [--proxy-egress] [-- &lt;args...&gt;]
+agent-taint mcp-proxy [--strict-pins] -- &lt;mcp-command...&gt;
+agent-taint mcp-proxy --url &lt;https://remote-mcp&gt; [--listen 127.0.0.1:8787] [--header "K: V"] [--strict-pins]
 
 # Fleet control plane
 agent-taint enroll --server &lt;URL&gt; --join-token &lt;atj_...&gt; [--kind developer|agent] [--machine &lt;name&gt;] [--allow-file-key]
-agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit &lt;age1...&gt;] [--apply-grants] [--dry-run]</pre>
+agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit &lt;age1...&gt;] [--apply-grants] [--sync-mcp-pins] [--dry-run]</pre>
 
         <h3><code class="in">agent-gate</code></h3>
 <pre>agent-gate scan [path]
@@ -870,7 +886,7 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
           <li><strong>Why was my session tainted?</strong> Run <code class="in">agent-taint status</code> (or <code class="in">/taint-review</code> inside Claude Code / Antigravity) to see the exact tool call that triggered taint and approve trusted local MCPs or hosts.</li>
           <li><strong>Standalone agent refuses <code class="in">allow-host</code> / <code class="in">mode</code> locally:</strong> Expected behavior for <code class="in">--kind agent</code>. Manage its policy from the <code class="in">taintd cloud</code> console so a compromised bot cannot weaken its own guard.</li>
           <li><strong>Reverse proxy / SSO in front of <code class="in">taintd cloud</code>:</strong> Keep the web UI and admin endpoints behind Google/OIDC SSO, and allow <code class="in">/api/v1/enroll</code> plus requests carrying an <code class="in">X-Taintd-Signature</code> header to reach the backend directly (always strip <code class="in">X-Auth-Request-Email</code> on bypassed routes).</li>
-          <li><strong>What if someone runs an unhooked CLI in another folder?</strong> <code class="in">agent-taint install</code> hooks are user-global for supported harnesses, so launching Claude/Cursor/VS Code/agy/OpenCode in any folder is covered. Preventing an arbitrary unhooked binary from reading sibling folders requires OS-level isolation (dedicated UID, <code class="in">agent-taint sandbox</code>, or container) — see the Roadmap below.</li>
+          <li><strong>What if someone runs an unhooked CLI in another folder?</strong> <code class="in">agent-taint install</code> hooks are user-global for all 7 supported harnesses (Claude, Cursor, VS Code, agy, OpenCode, Codex CLI, Gemini CLI), so launching them in any folder is covered. Preventing an arbitrary unhooked binary from reading sibling folders requires OS-level isolation (dedicated UID, <code class="in">agent-taint sandbox</code>, <code class="in">agent-taint wrap</code>, or container).</li>
         </ul>
       </section>
 
@@ -881,7 +897,9 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
         <ul>
           <li><strong>Linux eBPF Per-Host Egress, DNS Refresh &amp; BPF Tokens (<code class="in">--allow-host</code> / <code class="in">--allow-policy-hosts</code>)</strong>: pure-Rust Linux cgroup v2 <code class="in">BPF_PROG_TYPE_CGROUP_SOCK_ADDR</code> (<code class="in">connect4</code>/<code class="in">connect6</code>/<code class="in">sendmsg4</code>/<code class="in">sendmsg6</code>) kernel socket allowlists on both <code class="in">agent-taint sandbox</code> and <code class="in">agent-taint wrap</code>, with background DNS TTL refresh for rotating CDN IPs and Linux 6.9+ <code class="in">BPF_TOKEN_CREATE</code> delegation. Run <code class="in">agent-taint ebpf check</code> to verify readiness.</li>
           <li><strong>Cross-Platform Local Egress Proxy (<code class="in">--proxy-egress</code>)</strong>: pure-Rust local HTTP/HTTPS CONNECT proxy supporting <code class="in">*.domain</code> wildcards on macOS and unprivileged Linux without <code class="in">CAP_BPF</code>.</li>
-          <li><strong>MCP Security Proxy (<code class="in">agent-taint mcp-proxy</code>)</strong>: transparent stdio JSON-RPC wrapper with SHA-256 schema pinning (TOFU or <code class="in">--strict-pins</code>) against rug-pull description poisoning plus runtime taint enforcement on unhooked harnesses.</li>
+          <li><strong>MCP Security Proxy v2 (<code class="in">agent-taint mcp-proxy</code>)</strong>: transparent stdio JSON-RPC wrapper AND remote Streamable HTTP / SSE reverse proxy (<code class="in">--url</code>, <code class="in">--listen</code>, <code class="in">--header</code>) with SHA-256 schema pinning (TOFU, <code class="in">--strict-pins</code>, or Ed25519 org-synced pin catalog via <code class="in">sync --sync-mcp-pins</code>) against rug-pull description poisoning plus runtime taint enforcement.</li>
+          <li><strong>Native Hooks for 7 Harnesses</strong>: first-class fail-closed hooks for Claude Code, Cursor, VS Code / Copilot, Antigravity, OpenCode, Codex CLI (<code class="in">~/.codex/hooks.json</code>), and Gemini CLI (<code class="in">~/.gemini/settings.json</code>).</li>
+          <li><strong>Diagnostics &amp; Supply-Chain Hardening</strong>: <code class="in">agent-taint doctor [--json]</code> health check, OS passwd DB home resolution + untrusted XDG override rejection, canonical binary path pinning in installed hooks, and keyless Cosign (<code class="in">SHA256SUMS.bundle</code>) + GitHub SLSA build provenance attestations on releases.</li>
           <li><strong>CI / Autonomous Bot Guard (<code class="in">agent-taint ci</code>)</strong>: GitHub Actions &amp; GitLab CI wrapper with automatic untrusted-PR lockdown, workspace jail, egress allowlists, and <code class="in">--generate-github-action</code> workflow generator.</li>
           <li><strong>Workspace-Jailed Harness Wrapper (<code class="in">agent-taint wrap &lt;harness&gt;</code>)</strong>: launches any coding harness (<code class="in">claude</code>, <code class="in">codex</code>, <code class="in">opencode</code>, <code class="in">agy</code>, <code class="in">aider</code>, etc.) inside <code class="in">bwrap</code> / Landlock / Seatbelt with only the active repo and target harness config mounted RW — sibling repos and credential dirs stay hidden, even for unhooked harnesses.</li>
           <li><strong>Taint-Triggered Auto-Sandboxing (<code class="in">agent-taint install claude --auto-sandbox</code>)</strong>: automatically rewrites allowed Claude Code <code class="in">Bash</code> commands in tainted/sensitive sessions via <code class="in">PreToolUse</code> <code class="in">updatedInput</code> to execute inside <code class="in">agent-taint sandbox</code>.</li>
@@ -892,7 +910,9 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
         <ul>
           <li><strong>Fleet-Scale Tuning (10–50+ Endpoints)</strong>: atomic <code class="in">POST /api/v1/machines/bulk</code> with multi-select &amp; sticky Bulk Action Bar; instant search, profile/tag/health facets, sorting, collapsible grouping, and slide-over endpoint drawer; multi-scope Learn (<code class="in">?machines=</code>, <code class="in">?profile=</code>, <code class="in">?tag=</code>, <code class="in">?since=</code>) with baseline subtraction and <code class="in">*.domain</code> wildcard collapse.</li>
           <li><strong>OIDC SSO, RBAC &amp; SIEM Streaming</strong>: OIDC group-to-role RBAC (<code class="in">admin</code>, <code class="in">operator</code>, <code class="in">viewer</code>) and live audit streaming in OTLP JSON, Splunk HEC, Datadog Logs, and JSONL.</li>
-          <li><strong>Org-Wide Signed MCP Pin Catalog (<code class="in">/api/v1/mcp-pins</code>)</strong>: centrally approved, Ed25519-signed MCP tool schema hashes pushed across the fleet.</li>
+          <li><strong>Policy Impact Preview &amp; Tag-Staged Canary Rollouts</strong>: simulate policy diffs against recent fleet audit events before publishing, stage canary versions to tagged machine cohorts (<code class="in">canary_tags</code>), promote to full fleet or abort, and execute monotonic anti-rollback rollbacks to any prior policy version.</li>
+          <li><strong>Interactive ChatOps Break-Glass Approvals</strong>: one-click Approve / Deny cards in Slack (HMAC-SHA256 verified), Mattermost, and Microsoft Teams (Adaptive Cards) that mint single-use Ed25519 <code class="in">allow_once</code> / <code class="in">clear_taint</code> grants with full approver attribution.</li>
+          <li><strong>Org-Wide Signed MCP Pin Catalog (<code class="in">/api/v1/mcp-pins</code>)</strong>: centrally approved, Ed25519-signed MCP tool schema hashes synced via <code class="in">agent-taint sync --sync-mcp-pins</code> and enforced directly by <code class="in">mcp-proxy</code>.</li>
           <li><strong>Fleet Unhooked-Harness &amp; Heartbeat Drift Alerts</strong>: webhook alerts (<code class="in">ALERT_WEBHOOK_URL</code> + <code class="in">DRIFT_HEARTBEAT_MINUTES</code>) when <code class="in">discover</code> detects an unhooked harness or an enrolled endpoint stops syncing.</li>
         </ul>
       </section>

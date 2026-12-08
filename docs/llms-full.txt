@@ -28,6 +28,8 @@ Four enforcement modes (`agent-taint mode <enforce|confirm|guard|audit>`):
 - VS Code / Copilot: `agent-taint install vscode` -> `~/.copilot/hooks/agent-taint.json`.
 - Antigravity: `agent-taint install agy` -> `~/.gemini/config/plugins/agent-taint/`.
 - OpenCode: `agent-taint install opencode` -> `~/.config/opencode/plugins/agent-taint.ts`.
+- Codex CLI: `agent-taint install codex` -> `~/.codex/hooks.json` (`PreToolUse`, `PostToolUse`) + enables `codex_hooks = true` in `~/.codex/config.toml`.
+- Gemini CLI: `agent-taint install gemini` -> `~/.gemini/settings.json` (`BeforeTool`, `AfterTool`).
 
 ## 3. Repo Approval vs. PR / Issue Reads
 
@@ -59,15 +61,16 @@ Top-level fields:
 - `policy:v2` & `grant:v2` Ed25519 server signatures with monotonic anti-rollback versioning.
 - `--kind developer`: layered local allowlists under a non-weakenable fleet floor, or workspace-scoped lockdown via `managed_paths` + `managed_remotes` + `lock_local_policy` (personal folders stay 100% private with zero cloud telemetry).
 - `--kind agent`: strict cloud-only lockdown; local `policy.json` is ignored and local mutating CLIs are refused.
-- Learn -> Confirm -> Enforce: multi-scope policy synthesis (`?machines=`, `?profile=`, `?tag=`, `?since=`) with baseline subtraction, `*.domain` wildcard collapse, and bulk promotion.
-- Fleet-Scale Operations: atomic `POST /api/v1/machines/bulk` (profiles, tags, kind), OIDC/RBAC (`admin`/`operator`/`viewer`), SIEM streaming (OTLP/Splunk/Datadog/JSONL), signed org MCP pin catalog (`/api/v1/mcp-pins`), and unhooked-harness / heartbeat drift alerts.
-- Remote Control Queue: metadata-only break-glass requests (`allow_once` / `clear_taint`) with Slack/Mattermost/Discord webhooks.
+- Learn -> Canary -> Enforce: multi-scope policy synthesis (`?machines=`, `?profile=`, `?tag=`, `?since=`) with baseline subtraction, `*.domain` wildcard collapse, Policy Impact Preview, tag-staged canary rollouts (`canary_tags` + promote/abort), and monotonic anti-rollback rollback.
+- Fleet-Scale Operations: atomic `POST /api/v1/machines/bulk` (profiles, tags, kind), OIDC/RBAC (`admin`/`operator`/`viewer`), SIEM streaming (OTLP/Splunk/Datadog/JSONL), signed org MCP pin catalog (`/api/v1/mcp-pins` synced via `sync --sync-mcp-pins`), and unhooked-harness / heartbeat drift alerts.
+- Interactive ChatOps Break-Glass Queue: metadata-only requests (`allow_once` / `clear_taint`) with one-click Slack (HMAC-SHA256 verified), Mattermost, and Microsoft Teams Adaptive Card approve/deny flows.
 - Audit sync: deduplicated via `~/.cache/agent-taint/audit_sync.offset` byte cursor; supports client-side E2EE (`--encrypt-audit age1...`).
 
 ## 6. CLI Quick Reference
 
 ```bash
-agent-taint install <claude|cursor|vscode|agy|opencode> [--strict] [--no-setup]
+agent-taint install <claude|cursor|vscode|agy|opencode|codex|gemini> [--strict] [--no-setup]
+agent-taint doctor [--json]
 agent-taint mode <enforce|confirm|guard|audit>
 agent-taint status [session-id] | taint <session-id> | clear [session-id | --here | --older-than <dur> | --all]
 agent-taint discover [--apply-local-mcp] [--apply-ssh] [--json]
@@ -78,8 +81,9 @@ agent-taint repo-profile <set|remove|list> <path-or-glob> [--strict-shell true|f
 agent-taint sandbox [--allow-net] [--allow-host <h>] [--proxy-egress] [--print] -- <command...>
 agent-taint wrap <harness> [--allow-host <h>] [--proxy-egress] [-- <args...>]
 agent-taint mcp-proxy [--strict-pins] -- <mcp-command...>
+agent-taint mcp-proxy --url <https://remote-mcp> [--listen 127.0.0.1:8787] [--header "K: V"] [--strict-pins]
 agent-taint ci [--harness <h>] [--generate-github-action] -- <command...>
 agent-taint enroll --server <URL> --join-token <atj_...> [--kind developer|agent] [--machine <name>]
-agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit <age1...>] [--apply-grants] [--dry-run]
+agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit <age1...>] [--apply-grants] [--sync-mcp-pins] [--dry-run]
 agent-gate scan . | approve . | check . | install claude | refresh-guards [--allow-hash <blake3>]
 ```

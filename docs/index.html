@@ -6,7 +6,7 @@ agent-taint (runtime taint & egress guard) + agent-gate (signed repo config gate
 
 QUICK INSTALL (Linux & macOS):
   curl -fsSL https://taintd.dev/install.sh | bash
-  agent-taint install claude      # or: cursor | vscode | agy | opencode
+  agent-taint install claude      # or: cursor | vscode | agy | opencode | codex | gemini
 
 START NON-BLOCKING (audit/learn mode):
   agent-taint mode audit
@@ -34,7 +34,7 @@ Contact: hello@taintd.dev
   <link rel="canonical" href="https://taintd.dev/">
   <link rel="alternate" type="text/plain" title="LLMs.txt" href="https://taintd.dev/llms.txt">
   <meta name="theme-color" content="#080a0e">
-  <meta name="description" content="Information-flow taint tracking, egress control, OS kernel sandboxing, signed repo config gates, and an Ed25519 fleet control plane for Claude Code, Cursor, VS Code Copilot, Antigravity, and OpenCode.">
+  <meta name="description" content="Information-flow taint tracking, egress control, OS kernel sandboxing, signed repo config gates, and an Ed25519 fleet control plane for Claude Code, Cursor, VS Code Copilot, Antigravity, OpenCode, Codex CLI, and Gemini CLI.">
   <meta name="robots" content="index, follow">
   <meta property="og:site_name" content="taintd.dev">
   <meta property="og:title" content="taintd — Runtime security for AI coding agents">
@@ -59,7 +59,7 @@ Contact: hello@taintd.dev
     "operatingSystem": "Linux, macOS",
     "license": "https://opensource.org/licenses/MIT",
     "description": "Deterministic runtime information-flow taint tracking, egress control, OS kernel sandboxing, and signed repo config gates for AI coding agents.",
-    "softwareVersion": "0.3.13",
+    "softwareVersion": "0.3.14",
     "codeRepository": "https://github.com/darkobas2/agent-taint",
     "offers": {
       "@type": "Offer",
@@ -1570,6 +1570,8 @@ Contact: hello@taintd.dev
                 <button class="tab" role="tab" aria-selected="false" data-step="agent-taint install vscode">vscode</button>
                 <button class="tab" role="tab" aria-selected="false" data-step="agent-taint install agy">agy</button>
                 <button class="tab" role="tab" aria-selected="false" data-step="agent-taint install opencode">opencode</button>
+                <button class="tab" role="tab" aria-selected="false" data-step="agent-taint install codex">codex</button>
+                <button class="tab" role="tab" aria-selected="false" data-step="agent-taint install gemini">gemini</button>
               </div>
               <button class="copy-btn" id="copy-btn" type="button">copy</button>
             </div>
@@ -1653,7 +1655,7 @@ Contact: hello@taintd.dev
         <div class="fact-label">Daemons, proxies, or LLMs</div>
       </div>
       <div class="fact">
-        <div class="fact-val">5</div>
+        <div class="fact-val">7</div>
         <div class="fact-label">Supported coding harnesses</div>
       </div>
       <div class="fact">
@@ -1676,7 +1678,7 @@ Contact: hello@taintd.dev
               <span class="tool-role">OSS · Runtime Guard</span>
             </div>
             <p>
-              Tracks session taint and secret access deterministically. Blocks credential reads, vault CLIs, persistence edits, and untrusted egress once untrusted content enters context. Supports wildcard <code class="in">repo_profiles</code> and <code class="in">allowed_hosts</code>, plus Linux <code class="in">bwrap</code> / macOS Seatbelt sandboxing.
+              Tracks session taint and secret access deterministically. Blocks credential reads, vault CLIs, persistence edits, and untrusted egress once untrusted content enters context. Supports wildcard <code class="in">repo_profiles</code>, remote &amp; stdio <code class="in">mcp-proxy</code> schema pinning, <code class="in">doctor</code> diagnostics, and Linux <code class="in">bwrap</code> / macOS Seatbelt sandboxing.
             </p>
             <a class="tool-link" href="https://github.com/darkobas2/agent-taint">github.com/darkobas2/agent-taint →</a>
           </div>
@@ -1698,7 +1700,7 @@ Contact: hello@taintd.dev
               <span class="tool-role">Fleet · Self-Hosted</span>
             </div>
             <p>
-              Manages developer workstations and headless standalone bots from one SSO-gated console. Zero-token Ed25519 device enrollment via macOS Keychain or Linux <code class="in">systemd-creds</code>, Learn → Confirm policy synthesis, Shadow MCP inventory, remote single-use grants, and E2EE SOC2 audit export.
+              Manages developer workstations and headless standalone bots from one SSO-gated console. Zero-token Ed25519 device enrollment via macOS Keychain or Linux <code class="in">systemd-creds</code>, Learn → Confirm policy synthesis, tag-staged canary rollouts &amp; monotonic rollback, interactive Slack/Mattermost/Teams break-glass approvals, Shadow MCP inventory, and E2EE SOC2 audit export.
             </p>
             <a class="tool-link" href="#teams">See fleet capabilities →</a>
           </div>
@@ -1724,7 +1726,7 @@ Contact: hello@taintd.dev
               <span class="chip">WebFetch</span>
               <span class="chip">MCP</span>
               <span class="chip">gh pr diff</span>
-              <span class="chip">Claude · Cursor · VS Code · agy · OpenCode</span>
+              <span class="chip">Claude · Cursor · VS Code · agy · OpenCode · Codex · Gemini</span>
             </div>
           </div>
 
@@ -2044,11 +2046,11 @@ Contact: hello@taintd.dev
               <span class="tier-tag oss">Free forever · MIT / Apache-2.0</span>
             </div>
             <ul class="fleet-list">
-              <li><span class="idx">✓</span><span><strong>Breaks the lethal trifecta in <code class="in">&lt;5ms</code></strong>: deterministic taint &amp; reverse-trifecta guard across 5 harnesses — zero daemons or LLMs</span></li>
+              <li><span class="idx">✓</span><span><strong>Breaks the lethal trifecta in <code class="in">&lt;5ms</code></strong>: deterministic taint &amp; reverse-trifecta guard across 7 harnesses — zero daemons or LLMs</span></li>
               <li><span class="idx">✓</span><span><strong>Stops secret theft &amp; self-tampering</strong>: blocks keyfiles, vault CLIs, <code class="in">/proc/*/environ</code>, and persistence writes — even in clean sessions</span></li>
               <li><span class="idx">✓</span><span><strong>Default-deny strict mode &amp; repo lockdown</strong>: isolate prod/infra repos with zero-egress rules and allowlist-only shell execution</span></li>
               <li><span class="idx">✓</span><span><strong>Kernel-enforced OS sandbox</strong>: Linux <code class="in">bwrap</code> / macOS Seatbelt strip network &amp; secrets so renamed or compiled binaries can't escape</span></li>
-              <li><span class="idx">✓</span><span><strong>Cryptographic repo supply-chain gate</strong>: <code class="in">agent-gate</code> GPG/SSH signed configs, static skill risk profiling, and automatic binary pinning</span></li>
+              <li><span class="idx">✓</span><span><strong>MCP Proxy &amp; Supply-Chain Hardening</strong>: stdio + remote Streamable HTTP/SSE <code class="in">mcp-proxy</code> with SHA-256 schema pinning, <code class="in">agent-taint doctor</code>, <code class="in">agent-gate</code> GPG/SSH repo gates, and Cosign/SLSA release attestations</span></li>
             </ul>
           </div>
 
@@ -2060,8 +2062,8 @@ Contact: hello@taintd.dev
             <ul class="fleet-list">
               <li><span class="idx">01</span><span><strong>Zero-token device auth</strong>: one-time join tokens mint Ed25519 keys in Keychain / <code class="in">systemd-creds</code> with nonce replay defense &amp; instant revocation</span></li>
               <li><span class="idx">02</span><span><strong>Workspace-scoped control</strong>: layered floor or <code class="in">lock_local_policy</code> on <code class="in">managed_paths</code> / <code class="in">managed_remotes</code> — personal folders stay free &amp; private; <code class="in">--kind agent</code> locks headless bots</span></li>
-              <li><span class="idx">03</span><span><strong>Learn → Confirm → Enforce</strong>: Shadow MCP discovery + additive policy synthesis with Ed25519 anti-rollback signatures</span></li>
-              <li><span class="idx">04</span><span><strong>Remote break-glass grants</strong>: single-use scoped <code class="in">allow_once</code> / <code class="in">clear_taint</code> approvals with Slack / Mattermost / Discord alerts</span></li>
+              <li><span class="idx">03</span><span><strong>Learn → Canary → Enforce</strong>: Shadow MCP discovery, Policy Impact Preview, tag-staged canary rollouts, and monotonic rollback with Ed25519 anti-rollback signatures</span></li>
+              <li><span class="idx">04</span><span><strong>Interactive ChatOps break-glass</strong>: one-click Slack, Mattermost &amp; Teams <code class="in">allow_once</code> / <code class="in">clear_taint</code> approvals (HMAC-verified) with single-use Ed25519 grants</span></li>
               <li><span class="idx">05</span><span><strong>Zero-trust E2EE compliance</strong>: client-side <code class="in">age</code> / GPG audit logs, Google/OIDC SSO, and formula-safe SOC2 CSV export</span></li>
             </ul>
             <div class="cta-row" style="margin-top: 16px;">

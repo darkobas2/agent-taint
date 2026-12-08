@@ -4,7 +4,7 @@
 [![CI](https://github.com/darkobas2/agent-taint/actions/workflows/ci.yml/badge.svg)](https://github.com/darkobas2/agent-taint/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](Cargo.toml)
 
-Runtime session taint-tracking guard for AI coding agents (**Claude Code**, **Cursor**, **VS Code / Copilot**, **Antigravity**, **OpenCode**).
+Runtime session taint-tracking guard for AI coding agents (**Claude Code**, **Cursor**, **VS Code / Copilot**, **Antigravity**, **OpenCode**, **Codex CLI**, **Gemini CLI**).
 
 Instead of trying to regex-detect prompt injection text, `agent-taint` tracks **information flow** per session: once untrusted external content enters the context, it tightens what later tool calls are allowed — breaking the *untrusted input + credentials + network egress* lethal trifecta.
 
@@ -28,7 +28,7 @@ bash examples/demo.sh
 2. **`PreToolUse` (`pre`)** enforces restrictions once a session is tainted:
    - **Credential reads → `DENY`**: blocks reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.env*`, `*.key`, `*.pem`, `env`/`printenv`, and secret env vars.
    - **Network egress & obfuscated exec → `DENY`**: blocks `curl`, `wget`, `nc`/`socat`, `ssh`/`scp`/`rsync`, `cargo/npm publish`, `/dev/tcp/`, `base64 -d | sh`, `eval $(...)`, inline `python`/`node` HTTP/socket calls, and side-effecting MCP/web tools.
-   - **Persistence / agent config writes → `DENY`**: blocks edits to `~/.bashrc`, `~/.zshrc`, `~/.claude/`, `~/.gemini/`, `~/.config/opencode/`, `authorized_keys`, `crontab`.
+   - **Persistence / agent config writes → `DENY`**: blocks edits to `~/.bashrc`, `~/.zshrc`, `~/.claude/`, `~/.codex/`, `~/.gemini/`, `~/.config/opencode/`, `authorized_keys`, `crontab`.
    - **Subagent laundering guard → `ASK`**: requires confirmation before spawning subagents (`Agent`, `invoke_subagent`, `Task`, `swarm`, `run_workflow`) from a tainted session.
    - **`git push` / `gh pr|issue` → `ASK`** (`ask_on_git_push: true` by default): prompts for confirmation in Antigravity (`force_ask`) or blocks until cleared in Claude Code / OpenCode.
    - **Strict mode (`--strict`)**: downgrades *all* shell execution in a tainted session to `force_ask` (Antigravity) or `deny` (Claude Code / OpenCode).
@@ -54,6 +54,9 @@ agent-taint install cursor            # merges into ~/.cursor/hooks.json (failCl
 agent-taint install vscode            # installs ~/.copilot/hooks/agent-taint.json (VS Code / Copilot)
 agent-taint install agy               # installs native plugin to ~/.gemini/config/plugins/agent-taint/
 agent-taint install opencode          # installs plugin to ~/.config/opencode/plugins/agent-taint.ts
+agent-taint install codex             # installs ~/.codex/hooks.json + enables codex_hooks in config.toml
+agent-taint install gemini            # merges BeforeTool + AfterTool hooks into ~/.gemini/settings.json
+agent-taint doctor                    # verify hooks, policy, binary pinning, sandbox & sync health
 
 # Or enable taint-triggered kernel auto-sandboxing for Claude Code Bash calls:
 agent-taint install claude --auto-sandbox
@@ -145,8 +148,12 @@ agent-taint allow-cmd list
 agent-taint sandbox -- cargo test
 agent-taint sandbox --print -- bash -c 'cat ~/.ssh/id_rsa'
 
-# Pull & verify an Ed25519-signed fleet policy (and optionally ship discover + audit snapshots)
-agent-taint sync --server https://taint.example.com --pubkey <base64-ed25519-pubkey> --push-discover --push-audit
+# Transparent MCP security proxy (stdio OR remote Streamable HTTP/SSE) with SHA-256 schema pinning
+agent-taint mcp-proxy [--strict-pins] -- <mcp-server-cmd...>
+agent-taint mcp-proxy --url https://mcp.example.com/mcp --listen 127.0.0.1:8787 --strict-pins
+
+# Pull & verify an Ed25519-signed fleet policy + org MCP pin catalog (and optionally ship discover + audit snapshots)
+agent-taint sync --server https://taint.example.com --pubkey <base64-ed25519-pubkey> --push-discover --push-audit --sync-mcp-pins
 
 # Explicitly lift taint after manual review
 agent-taint clear <session-id>
@@ -162,11 +169,12 @@ Pairs cleanly with [`agent-gate`](https://github.com/darkobas2/agent-gate) (whic
 
 ## Teams & Enterprise
 
-The single-developer CLI is open source (MIT / Apache-2.0). If your engineering or security team is rolling out Claude Code, Cursor, VS Code / Copilot, Antigravity, or OpenCode and needs:
+The single-developer CLI is open source (MIT / Apache-2.0). If your engineering or security team is rolling out Claude Code, Cursor, VS Code / Copilot, Antigravity, OpenCode, Codex CLI, or Gemini CLI and needs:
 
-- **Fleet-wide signed policies** deployed via MDM (Jamf / Kandji / Intune)
-- **Shadow MCP discovery** across developer machines
-- **Centralized audit log streaming** (Datadog, Splunk, Elastic, S3) for SOC2 / ISO 27001
+- **Fleet-wide signed policies** with Policy Impact Preview, tag-staged canary rollouts, and monotonic rollback
+- **Interactive ChatOps break-glass approvals** in Slack, Mattermost, and Microsoft Teams
+- **Shadow MCP discovery & signed org MCP pin catalog** across developer machines
+- **Centralized audit log streaming** (OTLP, Datadog, Splunk, Elastic, S3) for SOC2 / ISO 27001
 - **Custom repo profiles, sandbox hardening, or 30-day hardening pilot support**
 
 See [taintd.dev](https://taintd.dev) or email [hello@taintd.dev](mailto:hello@taintd.dev) to get in touch.

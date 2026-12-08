@@ -18,8 +18,7 @@ This roadmap tracks capabilities across OSS (`agent-taint`, `agent-gate`) and Co
 
 ## Next Phase — Commercial Fleet Cloud (`taintd cloud`)
 
-### 1. Policy Impact Preview & Staged Rollouts
-- Dry-run replay of draft policies against recent fleet audit events to show "would-deny" blast radius before publishing.
+### 1. Staged Rollouts & Rollback
 - Canary / tag-staged rollouts (e.g., `tag:canary` → `tag:prod`) with one-click rollback.
 
 ### 2. Interactive ChatOps Break-Glass Approvals
@@ -47,6 +46,7 @@ This roadmap tracks capabilities across OSS (`agent-taint`, `agent-gate`) and Co
 - **`agent-gate`**: GPG/SSH signed repo configs, static skill risk profiling, and automatic `agent-taint` binary/hook pinning.
 
 ## Completed Milestones — Commercial Fleet Cloud (`taintd cloud`)
+- **Policy Impact Preview (`POST /api/v1/policy/preview`)**: dry-run replay of draft policies/overlays against recent fleet audit events for bound endpoints, surfacing audit→enforce / `strict_shell` transitions, newly blocked vs. newly allowed targets & event counts, and merged effective policy preview in the dashboard before signing.
 - **Fleet-Scale Tuning (10–50+ Endpoints, Zero Clutter)**: atomic `POST /api/v1/machines/bulk` (profiles, tags, kind) with multi-select + sticky Bulk Action Bar; instant search, profile/tag/health facets, sorting, collapsible grouping, and slide-over endpoint detail drawer; triage-first Overview & collapsible templates; multi-scope Learn (`?machines=`, `?profile=`, `?tag=`, `?since=`) with baseline subtraction, `*.domain` wildcard collapse, `top_rules` chips, and bulk promotion; plus `--scale 50` fleet seed script and expanded API/RBAC/MCP-pin tests.
 - **Enterprise SSO (OIDC), RBAC & SIEM Streaming**: `TAINTD_TIER=enterprise` / license gate, OIDC group-to-role RBAC (`admin`, `operator`, `viewer`), and live audit streaming in OTLP JSON, Splunk HEC, Datadog Logs, and JSONL (`SIEM_WEBHOOK_URL` + `SIEM_FORMAT`).
 - **Org-Wide Signed MCP Pin Catalog (`/api/v1/mcp-pins`)**: centrally managed, Ed25519-signed MCP tool schema allowlists so endpoints verify against org-approved hashes rather than local TOFU.

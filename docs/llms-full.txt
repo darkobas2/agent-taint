@@ -43,7 +43,7 @@ Top-level fields:
 - `taint_all_mcp` (bool, default true): treat all `mcp__*`/`mcp_*` tools as taint sources unless listed in `trusted_mcp_prefixes`.
 - `strict_shell` (bool, default false): default-deny shell in tainted sessions.
 - `ask_on_git_push` (bool, default true): downgrade `git push`/`gh pr|issue` to `Ask`.
-- `allowed_hosts` (string[], default `["localhost","127.0.0.1","::1"]`): exact host or `*.domain.tld` subdomain wildcard (requires >=2 DNS labels after `*.`; `*` and `*.com` rejected).
+- `allowed_hosts` (string[], default `["localhost","127.0.0.1","::1"]`): exact host, `*.domain.tld` subdomain wildcard (requires >=2 DNS labels after `*.`; `*` and `*.com` rejected), or `host/org/repo/` subpath scoping for multi-tenant hosts (applies to shell egress and `WebFetch`).
 - `trusted_mcp_prefixes` (string[]): trusted local MCP prefixes.
 - `allowed_gh_api_prefixes` (string[]): read-only `gh api` GET endpoint prefixes.
 - `untrusted_repos` (string[]): paths or `~/` / `*` / `**` globs where sessions start tainted.
@@ -59,7 +59,8 @@ Top-level fields:
 - `policy:v2` & `grant:v2` Ed25519 server signatures with monotonic anti-rollback versioning.
 - `--kind developer`: layered local allowlists under a non-weakenable fleet floor, or workspace-scoped lockdown via `managed_paths` + `managed_remotes` + `lock_local_policy` (personal folders stay 100% private with zero cloud telemetry).
 - `--kind agent`: strict cloud-only lockdown; local `policy.json` is ignored and local mutating CLIs are refused.
-- Learn -> Confirm -> Enforce: auto-synthesizes additive policy drafts from observed hosts and Shadow MCPs.
+- Learn -> Confirm -> Enforce: multi-scope policy synthesis (`?machines=`, `?profile=`, `?tag=`, `?since=`) with baseline subtraction, `*.domain` wildcard collapse, and bulk promotion.
+- Fleet-Scale Operations: atomic `POST /api/v1/machines/bulk` (profiles, tags, kind), OIDC/RBAC (`admin`/`operator`/`viewer`), SIEM streaming (OTLP/Splunk/Datadog/JSONL), signed org MCP pin catalog (`/api/v1/mcp-pins`), and unhooked-harness / heartbeat drift alerts.
 - Remote Control Queue: metadata-only break-glass requests (`allow_once` / `clear_taint`) with Slack/Mattermost/Discord webhooks.
 - Audit sync: deduplicated via `~/.cache/agent-taint/audit_sync.offset` byte cursor; supports client-side E2EE (`--encrypt-audit age1...`).
 
@@ -68,13 +69,16 @@ Top-level fields:
 ```bash
 agent-taint install <claude|cursor|vscode|agy|opencode> [--strict] [--no-setup]
 agent-taint mode <enforce|confirm|guard|audit>
-agent-taint status [session-id] | taint <session-id> | clear [session-id | --all]
+agent-taint status [session-id] | taint <session-id> | clear [session-id | --here | --older-than <dur> | --all]
 agent-taint discover [--apply-local-mcp] [--apply-ssh] [--json]
 agent-taint review [-i] [--clear] [--json] [--nudge]
-agent-taint allow-host <add|remove|list> <host-or-*.domain> [--global]
+agent-taint allow-host <add|remove|list> <host|*.domain|host/path/> [--global]
 agent-taint trusted-mcp <add|remove|list> <prefix> [--global]
 agent-taint repo-profile <set|remove|list> <path-or-glob> [--strict-shell true|false] [--deny-network] [--allow-host ...]
-agent-taint sandbox [--allow-net] [--print] -- <command...>
+agent-taint sandbox [--allow-net] [--allow-host <h>] [--proxy-egress] [--print] -- <command...>
+agent-taint wrap <harness> [--allow-host <h>] [--proxy-egress] [-- <args...>]
+agent-taint mcp-proxy [--strict-pins] -- <mcp-command...>
+agent-taint ci [--harness <h>] [--generate-github-action] -- <command...>
 agent-taint enroll --server <URL> --join-token <atj_...> [--kind developer|agent] [--machine <name>]
 agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit <age1...>] [--apply-grants] [--dry-run]
 agent-gate scan . | approve . | check . | install claude | refresh-guards [--allow-hash <blake3>]

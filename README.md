@@ -116,9 +116,10 @@ agent-taint taint <session-id> --reason "pasted external issue"
 agent-taint trusted-mcp add plur
 agent-taint trusted-mcp list
 
-# Allow specific destination hosts for ssh/scp/rsync/curl/wget even when tainted
+# Allow specific destination hosts, *.domain wildcards, or host/org/repo/ subpaths for ssh/scp/rsync/curl/wget & WebFetch even when tainted
 # (localhost, 127.0.0.1, ::1 are allowed by default; credential reads stay blocked)
 agent-taint allow-host add my-dev-box
+agent-taint allow-host add raw.githubusercontent.com/myorg/myrepo/
 agent-taint allow-host list
 
 # Allow read-only `gh api` GETs for specific endpoint prefixes when tainted
@@ -149,6 +150,8 @@ agent-taint sync --server https://taint.example.com --pubkey <base64-ed25519-pub
 
 # Explicitly lift taint after manual review
 agent-taint clear <session-id>
+agent-taint clear --here
+agent-taint clear --older-than 24h
 agent-taint clear --all
 
 # Customize policy (~/.config/agent-taint/policy.json)

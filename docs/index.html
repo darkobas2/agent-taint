@@ -1700,7 +1700,7 @@ Contact: hello@taintd.dev
               <span class="tool-role">Fleet · Self-Hosted</span>
             </div>
             <p>
-              Manages developer workstations and headless standalone bots from one SSO-gated console. Zero-token Ed25519 device enrollment via macOS Keychain or Linux <code class="in">systemd-creds</code>, Learn → Confirm policy synthesis, tag-staged canary rollouts &amp; monotonic rollback, interactive Slack/Mattermost/Teams break-glass approvals, Shadow MCP inventory, and E2EE SOC2 audit export.
+              Manages developer workstations and headless standalone bots from one SSO-gated console or native <code class="in">/mcp</code> server. Zero-token Ed25519 &amp; WAG (<code class="in">oauth-wag+jwt</code>) enrollment, skill &amp; <code class="in">agent-gate</code> drift history (<code class="in">gate-pins:v1</code>), Learn → Canary → Enforce rollouts, interactive Slack/Mattermost/Teams break-glass approvals, Shadow MCP inventory, and E2EE SOC2 audit export.
             </p>
             <a class="tool-link" href="#teams">See fleet capabilities →</a>
           </div>
@@ -1773,27 +1773,27 @@ Contact: hello@taintd.dev
 
           <div class="bento-card">
             <div class="bento-top">
-              <span class="bento-title">Signed Repo Supply Chain</span>
+              <span class="bento-title">Signed Repo &amp; Skill Drift Gate</span>
               <span class="bento-tag">GATE</span>
             </div>
-            <p>Pins repo hooks, <code class="in">.mcp.json</code>, and <code class="in">SKILL.md</code> with GPG/SSH signatures, static skill risk profiling, and binary hashing.</p>
+            <p>Pins repo hooks, <code class="in">.mcp.json</code>, and <code class="in">SKILL.md</code> with GPG/SSH or org-signed <code class="in">gate-pins:v1</code> catalogs, plus fleet skill change history.</p>
             <div class="chips">
               <span class="chip">BLAKE3</span>
               <span class="chip">gpgv / YubiKey</span>
-              <span class="chip">skill scan</span>
+              <span class="chip">gate-pins:v1</span>
             </div>
           </div>
 
           <div class="bento-card">
             <div class="bento-top">
-              <span class="bento-title">Zero-Token Fleet &amp; Bot Lockdown</span>
+              <span class="bento-title">Zero-Token Fleet, WAG &amp; Cloud MCP</span>
               <span class="bento-tag blue">CLOUD</span>
             </div>
-            <p>One-time join tokens mint Ed25519 keys in OS secret storage. Standalone bots lock strictly to signed cloud policy.</p>
+            <p>Ed25519 OS-keychain &amp; RFC 7523 WAG (<code class="in">oauth-wag+jwt</code>) workload identity, plus a taint-guarded <code class="in">cloud-mcp</code> operator bridge.</p>
             <div class="chips">
-              <span class="chip">systemd-creds</span>
-              <span class="chip">macOS Keychain</span>
-              <span class="chip">--kind agent</span>
+              <span class="chip">systemd-creds · Keychain</span>
+              <span class="chip">oauth-wag+jwt</span>
+              <span class="chip">cloud-mcp</span>
               <span class="chip">E2EE age/GPG</span>
             </div>
           </div>
@@ -2050,7 +2050,7 @@ Contact: hello@taintd.dev
               <li><span class="idx">✓</span><span><strong>Stops secret theft &amp; self-tampering</strong>: blocks keyfiles, vault CLIs, <code class="in">/proc/*/environ</code>, and persistence writes — even in clean sessions</span></li>
               <li><span class="idx">✓</span><span><strong>Default-deny strict mode &amp; repo lockdown</strong>: isolate prod/infra repos with zero-egress rules and allowlist-only shell execution</span></li>
               <li><span class="idx">✓</span><span><strong>Kernel-enforced OS sandbox</strong>: Linux <code class="in">bwrap</code> / macOS Seatbelt strip network &amp; secrets so renamed or compiled binaries can't escape</span></li>
-              <li><span class="idx">✓</span><span><strong>MCP Proxy &amp; Supply-Chain Hardening</strong>: stdio + remote Streamable HTTP/SSE <code class="in">mcp-proxy</code> with SHA-256 schema pinning, <code class="in">agent-taint doctor</code>, <code class="in">agent-gate</code> GPG/SSH repo gates, and Cosign/SLSA release attestations</span></li>
+              <li><span class="idx">✓</span><span><strong>MCP Proxy, WAG &amp; Supply-Chain Hardening</strong>: stdio + remote Streamable HTTP/SSE <code class="in">mcp-proxy</code> with SHA-256 schema pinning &amp; <code class="in">oauth-wag+jwt</code> Workload Authorization Grants, <code class="in">cloud-mcp</code> operator bridge, <code class="in">agent-gate</code> GPG/SSH/org-pin repo gates, and Cosign/SLSA attestations</span></li>
             </ul>
           </div>
 
@@ -2060,11 +2060,11 @@ Contact: hello@taintd.dev
               <span class="tier-tag">Teams &amp; Pilots</span>
             </div>
             <ul class="fleet-list">
-              <li><span class="idx">01</span><span><strong>Zero-token device auth</strong>: one-time join tokens mint Ed25519 keys in Keychain / <code class="in">systemd-creds</code> with nonce replay defense &amp; instant revocation</span></li>
+              <li><span class="idx">01</span><span><strong>Zero-token Ed25519 &amp; WAG identity</strong>: one-time join tokens (Keychain / <code class="in">systemd-creds</code>) plus RFC 7523 <code class="in">oauth-wag+jwt</code> issuer (<code class="in">/.well-known/jwks.json</code>) &amp; OIDC relying-party enrollment</span></li>
               <li><span class="idx">02</span><span><strong>Workspace-scoped control</strong>: layered floor or <code class="in">lock_local_policy</code> on <code class="in">managed_paths</code> / <code class="in">managed_remotes</code> — personal folders stay free &amp; private; <code class="in">--kind agent</code> locks headless bots</span></li>
-              <li><span class="idx">03</span><span><strong>Learn → Canary → Enforce</strong>: Shadow MCP discovery, Policy Impact Preview, tag-staged canary rollouts, and monotonic rollback with Ed25519 anti-rollback signatures</span></li>
-              <li><span class="idx">04</span><span><strong>Interactive ChatOps break-glass</strong>: one-click Slack, Mattermost &amp; Teams <code class="in">allow_once</code> / <code class="in">clear_taint</code> approvals (HMAC-verified) with single-use Ed25519 grants</span></li>
-              <li><span class="idx">05</span><span><strong>Zero-trust E2EE compliance</strong>: client-side <code class="in">age</code> / GPG audit logs, Google/OIDC SSO, and formula-safe SOC2 CSV export</span></li>
+              <li><span class="idx">03</span><span><strong>Skills &amp; Config Drift + Signed <code class="in">gate-pins:v1</code></strong>: tracks <code class="in">SKILL.md</code> / <code class="in">CLAUDE.md</code> additions, modifications &amp; removals across endpoints, attributes active skills in audit logs, and distributes Ed25519-signed <code class="in">agent-gate</code> pins</span></li>
+              <li><span class="idx">04</span><span><strong>Learn → Canary → Enforce &amp; Cloud MCP</strong>: Shadow MCP discovery, Policy Impact Preview, tag-staged canary rollouts, and a 22-tool RBAC-enforced <code class="in">POST /mcp</code> endpoint (hard-blocked locally when an operator's session is tainted)</span></li>
+              <li><span class="idx">05</span><span><strong>ChatOps break-glass &amp; E2EE compliance</strong>: one-click Slack, Mattermost &amp; Teams <code class="in">allow_once</code> / <code class="in">clear_taint</code> grants, OIDC/RBAC, SIEM streaming, and client-side <code class="in">age</code>/GPG audit logs</span></li>
             </ul>
             <div class="cta-row" style="margin-top: 16px;">
               <a class="btn btn-primary" href="mailto:hello@taintd.dev?subject=taintd.dev%20pilot&amp;body=Team%20size%3A%0AHarnesses%20used%3A%0AGoals%3A">Request a pilot</a>

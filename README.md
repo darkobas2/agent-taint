@@ -148,11 +148,15 @@ agent-taint allow-cmd list
 agent-taint sandbox -- cargo test
 agent-taint sandbox --print -- bash -c 'cat ~/.ssh/id_rsa'
 
-# Transparent MCP security proxy (stdio OR remote Streamable HTTP/SSE) with SHA-256 schema pinning
+# Transparent MCP security proxy (stdio OR remote Streamable HTTP/SSE) with SHA-256 schema pinning & RFC 7523 WAG
 agent-taint mcp-proxy [--strict-pins] -- <mcp-server-cmd...>
 agent-taint mcp-proxy --url https://mcp.example.com/mcp --listen 127.0.0.1:8787 --strict-pins
 
-# Pull & verify an Ed25519-signed fleet policy + org MCP pin catalog (and optionally ship discover + audit snapshots)
+# Workload Authorization Grants (`oauth-wag+jwt` / RFC 7523): mint or verify EdDSA workload assertions
+agent-taint wag mint --audience https://mcp.example.com --ttl 120
+agent-taint wag verify <jwt> --issuer https://taint.example.com --audience https://mcp.example.com --jwks https://taint.example.com/.well-known/jwks.json
+
+# Pull & verify an Ed25519-signed fleet policy + org MCP & agent-gate (`gate-pins:v1`) pin catalogs (and ship discover/skill/audit snapshots)
 agent-taint sync --server https://taint.example.com --pubkey <base64-ed25519-pubkey> --push-discover --push-audit --sync-mcp-pins
 
 # Manage your `agent-taint-cloud` control plane via MCP (stdio bridge to `/mcp`; mutating tools are hard-blocked when tainted)
@@ -176,6 +180,9 @@ Pairs cleanly with [`agent-gate`](https://github.com/darkobas2/agent-gate) (whic
 The single-developer CLI is open source (MIT / Apache-2.0). If your engineering or security team is rolling out Claude Code, Cursor, VS Code / Copilot, Antigravity, OpenCode, Codex CLI, or Gemini CLI and needs:
 
 - **Fleet-wide signed policies** with Policy Impact Preview, tag-staged canary rollouts, and monotonic rollback
+- **Skills & `agent-gate` config drift tracking** with Ed25519-signed `gate-pins:v1` catalogs and active-skill audit attribution
+- **Workload Authorization Grants (`oauth-wag+jwt` / RFC 7523)** issuer (`/.well-known/jwks.json`) & OIDC relying-party enrollment
+- **Taint-guarded Cloud Management MCP** (`POST /mcp` + `agent-taint cloud-mcp`) with 22 operator/admin tools and 3-tier RBAC
 - **Interactive ChatOps break-glass approvals** in Slack, Mattermost, and Microsoft Teams
 - **Shadow MCP discovery & signed org MCP pin catalog** across developer machines
 - **Centralized audit log streaming** (OTLP, Datadog, Splunk, Elastic, S3) for SOC2 / ISO 27001

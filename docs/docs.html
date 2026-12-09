@@ -326,9 +326,9 @@
       </div>
       <div class="toc-group">
         <div class="toc-title">Fleet Control Plane</div>
-        <a href="#enroll">9. Zero-Token Enrollment</a>
+        <a href="#enroll">9. Zero-Token &amp; WAG Enrollment</a>
         <a href="#agents">10. Developers vs. Agents</a>
-        <a href="#learn">11. Learn → Enforce &amp; Grants</a>
+        <a href="#learn">11. Learn, Skills Drift &amp; Cloud MCP</a>
       </div>
       <div class="toc-group">
         <div class="toc-title">Reference &amp; Ops</div>
@@ -705,14 +705,16 @@ agent-taint sandbox --print -- python3 script.py</pre>
         </p>
 <pre>agent-gate scan .             # inspect agent configs + static skill capability risk (INFO/MED/HIGH)
 agent-gate approve .          # BLAKE3 hash + GPG/SSH sign + auto-pin agent-taint binary &amp; hooks
+agent-gate approve . --push   # also push approved repo config hashes to taintd cloud (/api/v1/gate-pins)
+agent-gate push .             # push existing local approvals for this repo to taintd cloud
 agent-gate install claude     # wire PreToolUse / SessionStart verification into Claude Code
-agent-gate check .            # verify repo signature &amp; pinned guard hashes (agent-free via gpgv)
+agent-gate check .            # verify local GPG/SSH signature OR Ed25519 org-signed gate-pins:v1 catalog
 
 # After upgrading agent-taint to a new version, re-pin the new binary hash:
 agent-gate refresh-guards
 agent-gate refresh-guards --allow-hash &lt;64-char-blake3&gt;   # pre-approve an upgrade hash</pre>
         <div class="callout note">
-          <strong>Agent-free signature verification:</strong> <code class="in">agent-gate</code> verifies GPG approvals with <code class="in">gpgv</code> against a dedicated exported keyring (never touching <code class="in">gpg-agent</code> or your private key during hook checks) and supports SSH signing with hardware YubiKey / FIDO2 keys.
+          <strong>Agent-free local &amp; fleet verification:</strong> <code class="in">agent-gate</code> verifies GPG approvals with <code class="in">gpgv</code> against a dedicated exported keyring, supports SSH signing with hardware YubiKey / FIDO2 keys, and automatically verifies Ed25519-signed <code class="in">gate-pins:v1</code> catalogs synced by <code class="in">agent-taint sync</code> against the pinned <code class="in">server_pubkey_b64</code> in <code class="in">~/.config/agent-taint/cloud.json</code>.
         </div>
       </section>
 
@@ -744,11 +746,12 @@ agent-taint enroll \
 # 2. Zero-flag sync (reads cloud.json + OS secret store automatically)
 agent-taint sync --push-discover --push-audit --apply-grants</pre>
 
-        <h3>Protocol security (<code class="in">device:v2</code> / <code class="in">policy:v2</code> / <code class="in">grant:v2</code>)</h3>
+        <h3>Protocol security (<code class="in">device:v2</code> / <code class="in">policy:v2</code> / <code class="in">grant:v2</code> / <code class="in">oauth-wag+jwt</code>)</h3>
         <ul>
           <li>Every sync request is signed with the endpoint's Ed25519 device key over <code class="in">method + path + query + body SHA-256 + timestamp + random nonce</code> (replay window + nonce cache enforced server-side).</li>
-          <li>Every downloaded policy and remote grant is signed by the control plane's Ed25519 key with monotonic version binding (anti-rollback).</li>
-          <li>Lost or compromised endpoints can be revoked in one click from the Fleet UI (<code class="in">POST /api/v1/machines/{machine}/revoke</code>), immediately invalidating their device key.</li>
+          <li>Every downloaded policy, remote grant, <code class="in">mcp-pins:v1</code> catalog, and <code class="in">gate-pins:v1</code> catalog is domain-separated and signed by the control plane's Ed25519 key with monotonic version binding (anti-rollback).</li>
+          <li><strong>Workload Authorization Grants (WAG / RFC 7523)</strong>: enrolled machines can mint short-lived <code class="in">oauth-wag+jwt</code> assertions (<code class="in">agent-taint wag mint --audience https://mcp.example.com</code>, verifiable against <code class="in">/.well-known/jwks.json</code>) for downstream <code class="in">mcp-proxy</code> gateways, and external OIDC/Claude WAG workloads can exchange assertions directly at <code class="in">POST /oauth/token</code> or <code class="in">POST /api/v1/enroll/wag</code>.</li>
+          <li>Lost or compromised endpoints can be revoked in one click from the Fleet UI (<code class="in">POST /api/v1/machines/{machine}/revoke</code>), immediately invalidating both device signatures and WAG re-enrollment.</li>
         </ul>
 
         <h3>Linux systemd user timer (recommended)</h3>
@@ -805,11 +808,13 @@ WantedBy=timers.target</pre>
         </ul>
       </section>
       <section id="learn">
-        <h2>11. Learn → Confirm → Enforce, Remote Grants &amp; E2EE Audit</h2>
+        <h2>11. Learn → Enforce, Skills Drift, Cloud MCP &amp; E2EE Audit</h2>
         <ul>
           <li><strong>Starter Policy Templates</strong>: one-click profiles for <em>Audit/Learn</em>, <em>Developer Balanced/Strict</em>, <em>Standalone Agent Audit/Enforce</em>, and <em>CI Lockdown</em>.</li>
-          <li><strong>Learn → Confirm → Enforce</strong>: while endpoints run in <code class="in">audit_only</code>, the control plane aggregates observed hosts and <strong>Shadow MCPs</strong> into a checkbox draft. Operators review, check off legitimate items, and publish a new Ed25519-signed enforce profile in one click.</li>
-          <li><strong>Remote Control Queue</strong>: blocked headless agents submit metadata-only approval requests (endpoint, tool, target host — never prompt text or file contents). Operators approve in the SSO UI (with Slack / Mattermost / Discord webhook notifications), issuing a short-lived Ed25519-signed single-use <code class="in">allow_once</code> or <code class="in">clear_taint</code> grant.</li>
+          <li><strong>Learn → Confirm → Enforce</strong>: while endpoints run in <code class="in">audit_only</code>, the control plane aggregates observed hosts and <strong>Shadow MCPs</strong> into a checkbox draft. Operators review, preview historical impact, and publish a new Ed25519-signed enforce profile or tag-staged canary rollout.</li>
+          <li><strong>Skills &amp; Config Drift History (<code class="in">/api/v1/skills</code> + <code class="in">gate-pins:v1</code>)</strong>: <code class="in">sync --push-discover</code> reports SHA-256/BLAKE3 fingerprints of global skills and repo agent files (<code class="in">SKILL.md</code>, <code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">.cursorrules</code>, <code class="in">.mcp.json</code>), tracks <code class="in">added</code>/<code class="in">modified</code>/<code class="in">removed</code> change history, attributes <code class="in">active_skill</code> on audit events, and distributes Ed25519-signed <code class="in">gate-pins:v1</code> approvals to <code class="in">agent-gate</code>.</li>
+          <li><strong>Cloud Management MCP (<code class="in">POST /mcp</code> &amp; <code class="in">agent-taint cloud-mcp</code>)</strong>: manage fleet posture, audit queries, break-glass grants, skill/MCP pins, canary rollouts, join tokens, and WAG issuers directly from your AI harness over 3-tier RBAC (<code class="in">Viewer</code> / <code class="in">Operator</code> / <code class="in">Admin</code>). Mutating <code class="in">taintd_*</code> MCP tools are <strong>hard-denied by local <code class="in">agent-taint</code> hooks whenever the calling session is tainted or has accessed credentials</strong> (even if <code class="in">taintd</code> is in <code class="in">trusted_mcp_prefixes</code> or in <code class="in">confirm</code> mode).</li>
+          <li><strong>Remote Control Queue</strong>: blocked headless agents submit metadata-only approval requests (endpoint, tool, target host — never prompt text or file contents). Operators approve in the SSO UI, ChatOps cards, or Cloud MCP, issuing a short-lived Ed25519-signed single-use <code class="in">allow_once</code> or <code class="in">clear_taint</code> grant.</li>
           <li><strong>Deduplicated E2EE Audit</strong>: <code class="in">agent-taint sync --push-audit</code> tracks a byte watermark in <code class="in">~/.cache/agent-taint/audit_sync.offset</code> (with truncation reset) so events are never duplicated. Pass <code class="in">--encrypt-audit age1…</code> to encrypt audit blobs client-side before upload; the server stores ciphertext only and supports formula-safe SOC2 CSV export.</li>
         </ul>
       </section>
@@ -828,7 +833,9 @@ WantedBy=timers.target</pre>
               <tr><td><code class="in">~/.cache/agent-taint/sessions/*.json</code></td><td>Per-session taint &amp; <code class="in">secrets_accessed</code> state files.</td></tr>
               <tr><td><code class="in">~/.cache/agent-taint/audit.jsonl</code></td><td>Local append-only audit log of taint events and blocks.</td></tr>
               <tr><td><code class="in">~/.cache/agent-taint/audit_sync.offset</code></td><td>Byte cursor used by <code class="in">sync --push-audit</code> to prevent duplicate uploads.</td></tr>
-              <tr><td><code class="in">~/.config/agent-gate/approvals.json</code> (+ <code class="in">.asc</code>/<code class="in">.sig</code>)</td><td>Signed repo config hashes &amp; pinned <code class="in">agent-taint</code> binary/hook hashes.</td></tr>
+              <tr><td><code class="in">~/.cache/agent-taint/org-mcp-pins.json</code></td><td>Ed25519-verified org MCP tool schema pins (<code class="in">mcp-pins:v1</code>) synced via <code class="in">sync --sync-mcp-pins</code>.</td></tr>
+              <tr><td><code class="in">~/.cache/agent-taint/org-gate-pins.json</code></td><td>Ed25519-verified org skill &amp; repo config pins (<code class="in">gate-pins:v1</code>) synced via <code class="in">agent-taint sync</code> and verified offline by <code class="in">agent-gate</code>.</td></tr>
+              <tr><td><code class="in">~/.config/agent-gate/approved.json</code> (+ <code class="in">.asc</code>/<code class="in">.sig</code>)</td><td>Signed repo config hashes &amp; pinned <code class="in">agent-taint</code> binary/hook hashes.</td></tr>
             </tbody>
           </table>
         </div>
@@ -860,21 +867,25 @@ agent-taint allow-cmd &lt;add|remove|list&gt; &lt;prefix&gt;
 agent-taint untrusted-repo &lt;add|remove|list&gt; &lt;path-or-glob&gt;
 agent-taint repo-profile &lt;set|remove|list&gt; &lt;path-or-glob&gt; [--strict-shell true|false] [--deny-network] [--allow-host ...]
 
-# OS kernel sandbox &amp; MCP proxy
+# OS kernel sandbox, MCP proxy &amp; Workload Authorization Grants (WAG)
 agent-taint sandbox [--allow-net] [--allow-host &lt;h&gt;] [--proxy-egress] [--print] -- &lt;command...&gt;
 agent-taint wrap &lt;harness&gt; [--allow-host &lt;h&gt;] [--proxy-egress] [-- &lt;args...&gt;]
 agent-taint mcp-proxy [--strict-pins] -- &lt;mcp-command...&gt;
-agent-taint mcp-proxy --url &lt;https://remote-mcp&gt; [--listen 127.0.0.1:8787] [--header "K: V"] [--strict-pins]
+agent-taint mcp-proxy --url &lt;https://remote-mcp&gt; [--listen 127.0.0.1:8787] [--wag-issuer &lt;iss&gt; --wag-jwks &lt;url&gt; --wag-audience &lt;aud&gt;] [--wag-token-endpoint &lt;url&gt; --wag-assertion-cmd "..."] [--strict-pins]
+agent-taint wag mint --audience &lt;https://mcp.example.com&gt; [--scope "..."] [--ttl 120]
+agent-taint wag verify &lt;jwt&gt; --issuer &lt;iss&gt; --audience &lt;aud&gt; --jwks &lt;url-or-file&gt;
 
-# Fleet control plane
+# Fleet control plane &amp; Cloud Management MCP
 agent-taint enroll --server &lt;URL&gt; --join-token &lt;atj_...&gt; [--kind developer|agent] [--machine &lt;name&gt;] [--allow-file-key]
-agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit &lt;age1...&gt;] [--apply-grants] [--sync-mcp-pins] [--dry-run]</pre>
+agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit &lt;age1...&gt;] [--apply-grants] [--sync-mcp-pins] [--dry-run]
+agent-taint cloud-mcp [--server &lt;URL&gt;] [--token-env TAINTD_ADMIN_TOKEN] [--read-only] [--print-config]</pre>
 
         <h3><code class="in">agent-gate</code></h3>
-<pre>agent-gate scan [path]
-agent-gate approve [path] [--sign gpg|ssh|none] [--force]
+<pre>agent-gate scan [path] [--ci]
+agent-gate approve [path] [--sign gpg|ssh|unsigned] [--push] [--force]
+agent-gate push [path] [--server &lt;URL&gt;]
 agent-gate check [path]
-agent-gate install &lt;claude|cursor|vscode|agy&gt;
+agent-gate install &lt;claude|cursor|vscode|agy|opencode&gt;
 agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
       </section>
 
@@ -905,14 +916,17 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
           <li><strong>Taint-Triggered Auto-Sandboxing (<code class="in">agent-taint install claude --auto-sandbox</code>)</strong>: automatically rewrites allowed Claude Code <code class="in">Bash</code> commands in tainted/sensitive sessions via <code class="in">PreToolUse</code> <code class="in">updatedInput</code> to execute inside <code class="in">agent-taint sandbox</code>.</li>
           <li><strong>System-wide Managed Settings (<code class="in">agent-taint install claude --system</code>)</strong>: generates root-owned managed configs (<code class="in">/etc/claude-code/managed-settings.json</code> on Linux, <code class="in">/Library/Application Support/ClaudeCode/managed-settings.json</code> on macOS with <code class="in">allowManagedHooksOnly: true</code>, plus MDM templates for Cursor &amp; VS Code via <code class="in">--output</code>).</li>
           <li><strong>Tightened Sandbox &amp; Native Linux Landlock LSM</strong>: isolates <code class="in">$HOME</code> behind a <code class="in">tmpfs</code> with selective read-only toolchain binds, masks repo-local <code class="in">.env*</code> files, and falls back to native Linux Landlock LSM (ABI v1–v4, filesystem + TCP blocking) when <code class="in">bwrap</code> is unavailable.</li>
+          <li><strong>Workload Authorization Grants (WAG, <code class="in">oauth-wag+jwt</code> / RFC 7523)</strong>: short-lived EdDSA workload JWT minting (<code class="in">agent-taint wag mint</code>), offline/JWKS verification (<code class="in">wag verify</code>), and inbound/outbound WAG authentication in <code class="in">mcp-proxy</code> with <code class="in">jti</code> replay defense and per-<code class="in">(iss, sub)</code> taint session isolation.</li>
+          <li><strong>Taint-Guarded Cloud Management MCP (<code class="in">agent-taint cloud-mcp</code>)</strong>: local stdio-to-HTTPS JSON-RPC 2.0 bridge to <code class="in">taintd cloud</code> (<code class="in">POST /mcp</code>) with <code class="in">0600</code> temp-file header isolation, <code class="in">--read-only</code> mode, and hard <code class="in">PreToolUse</code> taint self-protection blocking mutating control-plane calls in tainted or secret-tainted sessions.</li>
         </ul>
         <h3>Shipped — Commercial Fleet Cloud (<code class="in">taintd cloud</code> Enterprise)</h3>
         <ul>
           <li><strong>Fleet-Scale Tuning (10–50+ Endpoints)</strong>: atomic <code class="in">POST /api/v1/machines/bulk</code> with multi-select &amp; sticky Bulk Action Bar; instant search, profile/tag/health facets, sorting, collapsible grouping, and slide-over endpoint drawer; multi-scope Learn (<code class="in">?machines=</code>, <code class="in">?profile=</code>, <code class="in">?tag=</code>, <code class="in">?since=</code>) with baseline subtraction and <code class="in">*.domain</code> wildcard collapse.</li>
-          <li><strong>OIDC SSO, RBAC &amp; SIEM Streaming</strong>: OIDC group-to-role RBAC (<code class="in">admin</code>, <code class="in">operator</code>, <code class="in">viewer</code>) and live audit streaming in OTLP JSON, Splunk HEC, Datadog Logs, and JSONL.</li>
+          <li><strong>OIDC SSO, 3-Tier RBAC &amp; SIEM Streaming</strong>: OIDC group-to-role RBAC (<code class="in">admin</code>, <code class="in">operator</code>, <code class="in">viewer</code>) with proxy-secret spoofing defense and live audit streaming in OTLP JSON, Splunk HEC, Datadog Logs, and JSONL.</li>
           <li><strong>Policy Impact Preview &amp; Tag-Staged Canary Rollouts</strong>: simulate policy diffs against recent fleet audit events before publishing, stage canary versions to tagged machine cohorts (<code class="in">canary_tags</code>), promote to full fleet or abort, and execute monotonic anti-rollback rollbacks to any prior policy version.</li>
           <li><strong>Interactive ChatOps Break-Glass Approvals</strong>: one-click Approve / Deny cards in Slack (HMAC-SHA256 verified), Mattermost, and Microsoft Teams (Adaptive Cards) that mint single-use Ed25519 <code class="in">allow_once</code> / <code class="in">clear_taint</code> grants with full approver attribution.</li>
-          <li><strong>Org-Wide Signed MCP Pin Catalog (<code class="in">/api/v1/mcp-pins</code>)</strong>: centrally approved, Ed25519-signed MCP tool schema hashes synced via <code class="in">agent-taint sync --sync-mcp-pins</code> and enforced directly by <code class="in">mcp-proxy</code>.</li>
+          <li><strong>Org-Wide Signed MCP &amp; <code class="in">agent-gate</code> Pin Catalogs (<code class="in">/api/v1/mcp-pins</code>, <code class="in">/api/v1/gate-pins</code>) + Skills Drift History (<code class="in">/api/v1/skills</code>)</strong>: centrally approved, domain-separated Ed25519-signed MCP tool schema hashes (<code class="in">mcp-pins:v1</code>) and skill/repo config hashes (<code class="in">gate-pins:v1</code>), plus fleet-wide <code class="in">added</code>/<code class="in">modified</code>/<code class="in">removed</code> skill change tracking and audit <code class="in">skill</code> attribution.</li>
+          <li><strong>WAG Issuer / Relying Party &amp; Native Streamable HTTP <code class="in">/mcp</code> Server</strong>: RFC 7523 <code class="in">/.well-known/jwks.json</code> + <code class="in">/oauth/token</code> + <code class="in">/api/v1/enroll/wag</code> workload federation, and a native 22-tool Streamable HTTP MCP server (<code class="in">POST /mcp</code>) enforcing per-tool <code class="in">Viewer</code>/<code class="in">Operator</code>/<code class="in">Admin</code> RBAC.</li>
           <li><strong>Fleet Unhooked-Harness &amp; Heartbeat Drift Alerts</strong>: webhook alerts (<code class="in">ALERT_WEBHOOK_URL</code> + <code class="in">DRIFT_HEARTBEAT_MINUTES</code>) when <code class="in">discover</code> detects an unhooked harness or an enrolled endpoint stops syncing.</li>
         </ul>
       </section>

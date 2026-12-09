@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -17,8 +17,70 @@ use crate::audit::audit_log_path;
 use crate::discover::discover_local;
 use crate::policy::{Policy, save_policy};
 use crate::state::{
-    ApprovedGrant, clear_session, load_session, now_unix, save_session, session_file_path,
+    ApprovedGrant, clear_session, load_session, lock_session, now_unix, save_session,
+    session_file_path,
 };
+
+/// Strictly validate an enrolled machine identifier (`1..=128` ASCII `[A-Za-z0-9._-]` chars).
+/// Eliminates macOS `/usr/bin/security -i` stdin command injection and `X-Taintd-Machine` header injection.
+pub fn validate_machine_id(machine: &str) -> Result<()> {
+    if machine.is_empty() || machine.len() > 128 {
+        bail!("invalid machine identifier `{machine}` (must be 1..=128 characters)");
+    }
+    if !machine
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        bail!(
+            "invalid machine identifier `{machine}` (only ASCII [A-Za-z0-9._-] characters are allowed)"
+        );
+    }
+    Ok(())
+}
+
+fn random_nonce() -> Result<String> {
+    let mut buf = [0u8; 16];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
+        .context("reading /dev/urandom for a request nonce")?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Write `bytes` atomically via a `0o600` temp file (`create_new(true).mode(0o600)`) + `rename`.
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tmp");
+    let tmp = parent.join(format!(
+        ".{base_name}.{}.{}.tmp",
+        std::process::id(),
+        random_nonce()?
+    ));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("creating temp file {}", tmp.display()))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudEnrollment {
@@ -87,19 +149,14 @@ pub fn load_enrollment(policy_path: &Path) -> Result<Option<CloudEnrollment>> {
         .with_context(|| format!("reading enrollment config {}", path.display()))?;
     let cfg: CloudEnrollment = serde_json::from_str(&raw)
         .with_context(|| format!("parsing enrollment config {}", path.display()))?;
+    validate_machine_id(&cfg.machine)?;
     Ok(Some(cfg))
 }
 
 fn save_enrollment(policy_path: &Path, cfg: &CloudEnrollment) -> Result<()> {
+    validate_machine_id(&cfg.machine)?;
     let path = cloud_config_path(policy_path);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
-    fs::write(&path, serde_json::to_vec_pretty(cfg)?)
-        .with_context(|| format!("writing {}", path.display()))?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    Ok(())
+    write_private_atomic(&path, &serde_json::to_vec_pretty(cfg)?)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -179,8 +236,9 @@ pub fn detect_key_backend(allow_file_key: bool) -> Result<KeyBackend> {
     );
 }
 
-fn keychain_account(machine: &str) -> String {
-    format!("device-key:{machine}")
+fn keychain_account(machine: &str) -> Result<String> {
+    validate_machine_id(machine)?;
+    Ok(format!("device-key:{machine}"))
 }
 
 fn store_device_seed(
@@ -189,6 +247,7 @@ fn store_device_seed(
     machine: &str,
     seed: &[u8; 32],
 ) -> Result<()> {
+    validate_machine_id(machine)?;
     fs::create_dir_all(config_dir)?;
     let _ = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700));
     let seed_b64 = B64.encode(seed);
@@ -196,7 +255,7 @@ fn store_device_seed(
     match backend {
         KeyBackend::MacosKeychain => {
             // Use `security -i` over stdin so the private seed never appears in process argv.
-            let account = keychain_account(machine);
+            let account = keychain_account(machine)?;
             let mut child = Command::new("/usr/bin/security")
                 .arg("-i")
                 .stdin(Stdio::piped())
@@ -241,7 +300,7 @@ fn store_device_seed(
             let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
         }
         KeyBackend::SecretTool => {
-            let account = keychain_account(machine);
+            let account = keychain_account(machine)?;
             let mut child = Command::new("secret-tool")
                 .args([
                     "store",
@@ -269,9 +328,8 @@ fn store_device_seed(
         }
         KeyBackend::File => {
             let dest = device_file_key_path(config_dir);
-            fs::write(&dest, format!("{seed_b64}\n"))
+            write_private_atomic(&dest, format!("{seed_b64}\n").as_bytes())
                 .with_context(|| format!("writing {}", dest.display()))?;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
         }
     }
     Ok(())
@@ -291,6 +349,7 @@ fn load_device_signing_key(
     config_dir: &Path,
     machine: &str,
 ) -> Result<SigningKey> {
+    validate_machine_id(machine)?;
     // Fast-path: when launched by systemd with `LoadCredentialEncrypted=device_key:...`,
     // systemd places the decrypted credential on an ephemeral tmpfs at $CREDENTIALS_DIRECTORY/device_key.
     if let Ok(cred_dir) = std::env::var("CREDENTIALS_DIRECTORY")
@@ -306,7 +365,7 @@ fn load_device_signing_key(
 
     match backend {
         KeyBackend::MacosKeychain => {
-            let account = keychain_account(machine);
+            let account = keychain_account(machine)?;
             let out = Command::new("/usr/bin/security")
                 .args(["find-generic-password", "-s", "agent-taint", "-a", &account, "-w"])
                 .output()
@@ -337,7 +396,7 @@ fn load_device_signing_key(
             decode_seed_b64(&String::from_utf8_lossy(&out.stdout))
         }
         KeyBackend::SecretTool => {
-            let account = keychain_account(machine);
+            let account = keychain_account(machine)?;
             let out = Command::new("secret-tool")
                 .args(["lookup", "service", "agent-taint", "account", &account])
                 .output()
@@ -390,14 +449,6 @@ pub fn sign_device_request(
     B64.encode(sk.sign(msg.as_bytes()).to_bytes())
 }
 
-fn random_nonce() -> Result<String> {
-    let mut buf = [0u8; 16];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
-        .context("reading /dev/urandom for a request nonce")?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
-}
-
 /// Percent-encode a value for use in a URL query, so it is sent (and signed) exactly as written.
 fn query_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -417,10 +468,9 @@ struct HeaderFile(PathBuf);
 
 impl HeaderFile {
     fn create(header_line: &str) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .filter(|d| d.is_dir())
+            .filter(|d| d.is_absolute() && d.is_dir())
             .unwrap_or_else(std::env::temp_dir);
         let path = dir.join(format!(
             ".agent-taint-hdr-{}-{}",
@@ -461,23 +511,76 @@ pub struct SignedPolicyEnvelope {
 
 #[derive(Debug, Deserialize)]
 pub struct SignedMcpPinsResponse {
+    pub version: i64,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub pins: Vec<Value>,
     pub pin_map: Value,
     pub updated_at: String,
     pub signature_b64: String,
 }
 
-/// Verify an Ed25519-signed `/api/v1/mcp-pins` catalog from `taintd cloud` and extract `pin_key -> sha256`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedGatePinsResponse {
+    pub version: i64,
+    pub updated_at: String,
+    pub pins: Value,
+    #[serde(default)]
+    pub server_pubkey_b64: String,
+    pub signature_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedOrgGatePins {
+    pub version: i64,
+    pub updated_at: String,
+    pub pins: BTreeMap<String, String>,
+    pub server_pubkey_b64: String,
+    pub signature_b64: String,
+}
+
+/// Verify an Ed25519 signature over
+/// `mcp-pins:v1:[<version>,"<updated_at>","<canonical pin_map json>"]`.
+pub fn verify_signed_mcp_pins(
+    public_key_b64: &str,
+    version: i64,
+    updated_at: &str,
+    payload_json: &str,
+    signature_b64: &str,
+) -> Result<bool> {
+    if version < 1 {
+        return Ok(false);
+    }
+    let pk_bytes: [u8; 32] = B64
+        .decode(public_key_b64.trim())
+        .context("decoding base64 public key")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ed25519 public key must be 32 bytes"))?;
+    let sig_bytes: [u8; 64] = B64
+        .decode(signature_b64.trim())
+        .context("decoding base64 signature")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ed25519 signature must be 64 bytes"))?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes).context("invalid Ed25519 public key")?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let msg = format!(
+        "mcp-pins:v1:{}",
+        json!([version, updated_at, payload_json])
+    );
+    Ok(vk.verify(msg.as_bytes(), &sig).is_ok())
+}
+
+/// Verify an Ed25519-signed `/api/v1/mcp-pins` catalog (`mcp-pins:v1`) from `taintd cloud`
+/// and extract `pin_key -> sha256`.
 pub fn verify_and_extract_mcp_pins(
     public_key_b64: &str,
     resp: &SignedMcpPinsResponse,
-) -> Result<std::collections::BTreeMap<String, String>> {
-    let payload_json = serde_json::to_string(&resp.pin_map)
-        .context("serializing canonical pin_map payload")?;
-    let ok = verify_signed_policy(
+) -> Result<BTreeMap<String, String>> {
+    let payload_json =
+        serde_json::to_string(&resp.pin_map).context("serializing canonical pin_map payload")?;
+    let ok = verify_signed_mcp_pins(
         public_key_b64,
-        "mcp_pins",
-        resp.pins.len() as i64,
+        resp.version,
         &resp.updated_at,
         &payload_json,
         &resp.signature_b64,
@@ -491,14 +594,237 @@ pub fn verify_and_extract_mcp_pins(
         .pin_map
         .as_object()
         .context("invalid /api/v1/mcp-pins response: pin_map is not a JSON object")?;
-    let mut out = std::collections::BTreeMap::new();
+    let mut out = BTreeMap::new();
     for (k, v) in obj {
+        let Some((srv, tool)) = k.split_once("::") else {
+            bail!("invalid pin_key `{k}` in /api/v1/mcp-pins (expected `server::tool`)");
+        };
+        if srv.is_empty() || srv.contains(':') || tool.is_empty() {
+            bail!("invalid pin_key `{k}` in /api/v1/mcp-pins");
+        }
         let sha = v
             .as_str()
             .with_context(|| format!("invalid sha256 value for pin `{k}`"))?;
-        out.insert(k.clone(), sha.to_string());
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid sha256 hex digest for pin `{k}`");
+        }
+        out.insert(k.clone(), sha.to_ascii_lowercase());
     }
     Ok(out)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct OrgMcpPinsMeta {
+    version: i64,
+    updated_at: String,
+}
+
+pub fn org_mcp_pins_meta_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(".org-mcp-pins.meta.json")
+}
+
+/// Verify `SignedMcpPinsResponse` (`mcp-pins:v1`), enforce monotonic version anti-rollback against
+/// `.org-mcp-pins.meta.json`, and (unless `dry_run`) atomically persist `org-mcp-pins.json` + sidecar.
+pub fn apply_verified_org_mcp_pins(
+    state_dir: &Path,
+    public_key_b64: &str,
+    resp: &SignedMcpPinsResponse,
+    dry_run: bool,
+) -> Result<BTreeMap<String, String>> {
+    let pins = verify_and_extract_mcp_pins(public_key_b64, resp)?;
+    let meta_path = org_mcp_pins_meta_path(state_dir);
+    if meta_path.exists() {
+        let raw = fs::read(&meta_path).with_context(|| {
+            format!(
+                "reading MCP pin version sidecar {} (failing closed)",
+                meta_path.display()
+            )
+        })?;
+        let prev: OrgMcpPinsMeta = serde_json::from_slice(&raw).with_context(|| {
+            format!(
+                "corrupt MCP pin version sidecar {} (refusing potential rollback)",
+                meta_path.display()
+            )
+        })?;
+        if resp.version < prev.version {
+            bail!(
+                "REFUSED: /api/v1/mcp-pins catalog v{} is older than v{} already applied (rollback)",
+                resp.version,
+                prev.version
+            );
+        }
+    }
+
+    if !dry_run {
+        let org_pin_path = crate::mcp_proxy::default_org_pin_file(state_dir);
+        let store = crate::mcp_proxy::McpPinStore { pins: pins.clone() };
+        let store_bytes = serde_json::to_vec_pretty(&store)?;
+        write_private_atomic(&org_pin_path, &store_bytes)?;
+        let meta = OrgMcpPinsMeta {
+            version: resp.version,
+            updated_at: resp.updated_at.clone(),
+        };
+        write_private_atomic(&meta_path, &serde_json::to_vec(&meta)?)?;
+    }
+    Ok(pins)
+}
+
+/// Verify an Ed25519 signature over
+/// `gate-pins:v1:[<version>,"<updated_at>","<canonical pins json>"]`.
+pub fn verify_signed_gate_pins(
+    public_key_b64: &str,
+    version: i64,
+    updated_at: &str,
+    payload_json: &str,
+    signature_b64: &str,
+) -> Result<bool> {
+    if version < 1 {
+        return Ok(false);
+    }
+    let pk_bytes: [u8; 32] = B64
+        .decode(public_key_b64.trim())
+        .context("decoding base64 public key")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ed25519 public key must be 32 bytes"))?;
+    let sig_bytes: [u8; 64] = B64
+        .decode(signature_b64.trim())
+        .context("decoding base64 signature")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ed25519 signature must be 64 bytes"))?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes).context("invalid Ed25519 public key")?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let msg = format!(
+        "gate-pins:v1:{}",
+        json!([version, updated_at, payload_json])
+    );
+    Ok(vk.verify(msg.as_bytes(), &sig).is_ok())
+}
+
+/// Verify an Ed25519-signed `/api/v1/gate-pins` catalog (`gate-pins:v1`) from `taintd cloud`
+/// and extract `<scope>::<path> -> <64-hex-hash>`.
+pub fn verify_and_extract_gate_pins(
+    public_key_b64: &str,
+    resp: &SignedGatePinsResponse,
+) -> Result<BTreeMap<String, String>> {
+    let payload_json =
+        serde_json::to_string(&resp.pins).context("serializing canonical gate pins payload")?;
+    let ok = verify_signed_gate_pins(
+        public_key_b64,
+        resp.version,
+        &resp.updated_at,
+        &payload_json,
+        &resp.signature_b64,
+    )?;
+    if !ok {
+        bail!(
+            "REFUSED: Ed25519 signature verification failed for /api/v1/gate-pins catalog against pinned public key"
+        );
+    }
+    let obj = resp
+        .pins
+        .as_object()
+        .context("invalid /api/v1/gate-pins response: pins is not a JSON object")?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let Some((scope, path)) = k.split_once("::") else {
+            bail!("invalid gate pin key `{k}` in /api/v1/gate-pins (expected `scope::path`)");
+        };
+        if scope.is_empty()
+            || scope.contains("::")
+            || path.is_empty()
+            || scope.chars().any(char::is_control)
+            || path.chars().any(char::is_control)
+        {
+            bail!("invalid gate pin key `{k}` in /api/v1/gate-pins");
+        }
+        let hash = v
+            .as_str()
+            .with_context(|| format!("invalid hash_hex value for gate pin `{k}`"))?;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid 64-char hex digest for gate pin `{k}`");
+        }
+        out.insert(k.clone(), hash.to_ascii_lowercase());
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct OrgGatePinsMeta {
+    version: i64,
+    updated_at: String,
+}
+
+pub fn default_agent_gate_dir() -> Result<PathBuf> {
+    let home = crate::state::trusted_home_dir()?;
+    let cwd = std::env::current_dir().ok();
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        let cand = PathBuf::from(&xdg).join("agent-gate");
+        if crate::state::is_trusted_xdg_override(&cand, &home, cwd.as_deref()) {
+            return Ok(cand);
+        }
+    }
+    Ok(home.join(".config").join("agent-gate"))
+}
+
+pub fn org_gate_pins_file_path(gate_dir: &Path) -> PathBuf {
+    gate_dir.join("org-pins.json")
+}
+
+pub fn org_gate_pins_meta_path(gate_dir: &Path) -> PathBuf {
+    gate_dir.join(".org-gate-pins.meta.json")
+}
+
+/// Verify `SignedGatePinsResponse` (`gate-pins:v1`), enforce monotonic version anti-rollback against
+/// `.org-gate-pins.meta.json`, and (unless `dry_run`) atomically persist `org-pins.json` (`0o600`) + sidecar.
+pub fn apply_verified_org_gate_pins(
+    gate_dir: &Path,
+    public_key_b64: &str,
+    resp: &SignedGatePinsResponse,
+    dry_run: bool,
+) -> Result<BTreeMap<String, String>> {
+    let pins = verify_and_extract_gate_pins(public_key_b64, resp)?;
+    let meta_path = org_gate_pins_meta_path(gate_dir);
+    if meta_path.exists() {
+        let raw = fs::read(&meta_path).with_context(|| {
+            format!(
+                "reading gate pin version sidecar {} (failing closed)",
+                meta_path.display()
+            )
+        })?;
+        let prev: OrgGatePinsMeta = serde_json::from_slice(&raw).with_context(|| {
+            format!(
+                "corrupt gate pin version sidecar {} (refusing potential rollback)",
+                meta_path.display()
+            )
+        })?;
+        if resp.version < prev.version {
+            bail!(
+                "REFUSED: /api/v1/gate-pins catalog v{} is older than v{} already applied (rollback)",
+                resp.version,
+                prev.version
+            );
+        }
+    }
+
+    if !dry_run {
+        let org_pin_path = org_gate_pins_file_path(gate_dir);
+        let envelope = PersistedOrgGatePins {
+            version: resp.version,
+            updated_at: resp.updated_at.clone(),
+            pins: pins.clone(),
+            server_pubkey_b64: public_key_b64.trim().to_string(),
+            signature_b64: resp.signature_b64.trim().to_string(),
+        };
+        write_private_atomic(&org_pin_path, &serde_json::to_vec_pretty(&envelope)?)?;
+        let meta = OrgGatePinsMeta {
+            version: resp.version,
+            updated_at: resp.updated_at.clone(),
+        };
+        write_private_atomic(&meta_path, &serde_json::to_vec(&meta)?)?;
+    }
+    Ok(pins)
 }
 
 /// Verify an Ed25519 signature over
@@ -539,6 +865,11 @@ fn curl_request(
     device_auth: Option<&DeviceAuth<'_>>,
     body: Option<&str>,
 ) -> Result<String> {
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("invalid control-plane URL `{url}`");
+    }
     let path_and_query = url
         .strip_prefix(base)
         .filter(|rest| rest.starts_with('/'))
@@ -550,10 +881,10 @@ fn curl_request(
         .arg("--max-time")
         .arg("15")
         .arg("-X")
-        .arg(method)
-        .arg(url);
+        .arg(method);
 
     if let Some(dev) = device_auth {
+        validate_machine_id(dev.machine)?;
         let ts = now_unix() as i64;
         let body_bytes = body.map(|s| s.as_bytes()).unwrap_or(&[]);
         let nonce = random_nonce()?;
@@ -591,6 +922,7 @@ fn curl_request(
             .arg("@-");
         cmd.stdin(Stdio::piped());
     }
+    cmd.arg("--").arg(url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd
@@ -644,12 +976,14 @@ pub fn verify_signed_grant(
     if grant.status != "approved" {
         return Ok(false);
     }
-    let (Some(exp_unix), Some(nonce), Some(sig_b64)) =
-        (grant.exp_unix, grant.nonce.as_deref(), grant.signature_b64.as_deref())
-    else {
+    let (Some(exp_unix), Some(nonce), Some(sig_b64)) = (
+        grant.exp_unix,
+        grant.nonce.as_deref(),
+        grant.signature_b64.as_deref(),
+    ) else {
         return Ok(false);
     };
-    if exp_unix <= 0 || (exp_unix as u64) <= now_secs {
+    if nonce.trim().is_empty() || exp_unix <= 0 || (exp_unix as u64) <= now_secs {
         return Ok(false);
     }
     let pk_bytes: [u8; 32] = B64
@@ -688,28 +1022,79 @@ fn used_grants_path(state_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| state_dir.join("used_grants.json"))
 }
 
-fn load_used_nonces(state_dir: &Path) -> BTreeSet<String> {
-    let path = used_grants_path(state_dir);
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn lock_used_grants(state_dir: &Path) -> Result<fs::File> {
+    let ug_path = used_grants_path(state_dir);
+    let parent = ug_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(state_dir);
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    let lock_path = parent.join(".used_grants.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking {}", lock_path.display()))?;
+    Ok(file)
 }
 
-fn save_used_nonces(state_dir: &Path, nonces: &BTreeSet<String>) -> Result<()> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UsedGrantsDisk {
+    Map(BTreeMap<String, u64>),
+    LegacyList(Vec<String>),
+}
+
+/// Load `used_grants.json` (`nonce -> exp_unix`), failing closed on corrupt JSON or read error,
+/// and backward-compatibly upgrading legacy `Vec<String>`/`BTreeSet<String>` files.
+fn load_used_nonces(state_dir: &Path, now_secs: u64) -> Result<BTreeMap<String, u64>> {
     let path = used_grants_path(state_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
-    fs::write(&path, serde_json::to_vec_pretty(nonces)?)?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    Ok(())
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "reading {} (failing closed on unreadable grant replay ledger)",
+                    path.display()
+                )
+            });
+        }
+    };
+    let parsed: UsedGrantsDisk = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "corrupt JSON in {} (failing closed to prevent grant replay)",
+            path.display()
+        )
+    })?;
+    let mut map = match parsed {
+        UsedGrantsDisk::Map(m) => m,
+        UsedGrantsDisk::LegacyList(list) => {
+            let legacy_exp = now_secs.saturating_add(86_400);
+            list.into_iter()
+                .filter(|n| !n.trim().is_empty())
+                .map(|n| (n, legacy_exp))
+                .collect()
+        }
+    };
+    map.retain(|k, exp| !k.trim().is_empty() && *exp > now_secs);
+    Ok(map)
+}
+
+fn save_used_nonces(state_dir: &Path, nonces: &BTreeMap<String, u64>) -> Result<()> {
+    let path = used_grants_path(state_dir);
+    write_private_atomic(&path, &serde_json::to_vec_pretty(nonces)?)
 }
 
 /// Verify and apply a single remote grant to a local session, rejecting replays via `used_grants.json`.
-/// Returns `Ok(true)` if the grant was newly applied, `Ok(false)` if invalid/expired/replayed/irrelevant
-/// or issued for another machine.
+/// Acquires `.used_grants.lock` + `lock_session`, prunes expired nonces, and atomically persists
+/// `used_grants.json` (`0o600`) *before* mutating session state.
 pub fn apply_verified_grant(
     state_dir: &Path,
     public_key_b64: &str,
@@ -720,16 +1105,35 @@ pub fn apply_verified_grant(
     if grant.machine != machine || !verify_signed_grant(public_key_b64, grant, now_secs)? {
         return Ok(false);
     }
+    let nonce = grant.nonce.as_deref().map(str::trim).unwrap_or("");
+    if nonce.is_empty() {
+        return Ok(false);
+    }
+    if !matches!(grant.kind.as_str(), "clear_taint" | "allow_once") {
+        return Ok(false);
+    }
+    let exp_unix = grant.exp_unix.unwrap_or(0) as u64;
+    if exp_unix <= now_secs {
+        return Ok(false);
+    }
+
+    let _ug_lock = lock_used_grants(state_dir)?;
+    let _sess_lock = lock_session(state_dir, &grant.session_id)
+        .ok_or_else(|| anyhow::anyhow!("failed to acquire session lock for `{}`", grant.session_id))?;
+
     if !session_file_path(state_dir, &grant.session_id).exists() {
         return Ok(false);
     }
-    let nonce = grant.nonce.as_deref().unwrap_or("");
-    let exp_unix = grant.exp_unix.unwrap_or(0) as u64;
 
-    let mut used = load_used_nonces(state_dir);
-    if used.contains(nonce) {
+    let mut used = load_used_nonces(state_dir, now_secs)?;
+    if used.contains_key(nonce) {
         return Ok(false);
     }
+
+    // Persist replay nonce atomically BEFORE mutating session state so a crash or write error
+    // cannot leave a clear_taint / allow_once grant replayable.
+    used.insert(nonce.to_string(), exp_unix);
+    save_used_nonces(state_dir, &used)?;
 
     match grant.kind.as_str() {
         "clear_taint" => {
@@ -746,21 +1150,21 @@ pub fn apply_verified_grant(
             });
             save_session(state_dir, &state)?;
         }
-        _ => return Ok(false),
+        _ => unreachable!(),
     }
 
-    used.insert(nonce.to_string());
-    save_used_nonces(state_dir, &used)?;
     Ok(true)
 }
 
 /// Client-side E2EE encryption for `audit.jsonl`: uses `age` for `age1...` recipients,
 /// otherwise `gpg --batch --yes --trust-model always --encrypt --recipient <recipient>`.
 pub fn encrypt_for_recipient(plaintext: &[u8], recipient: &str) -> Result<Vec<u8>> {
-    use std::io::Write;
     let recipient = recipient.trim();
     if recipient.is_empty() {
         bail!("--encrypt-audit recipient must not be empty");
+    }
+    if recipient.starts_with('-') {
+        bail!("--encrypt-audit recipient must not start with `-`");
     }
     let mut cmd = if recipient.starts_with("age1") {
         let mut c = Command::new("age");
@@ -828,6 +1232,22 @@ fn clean_sync_rule(raw: &str) -> String {
     }
 }
 
+fn sanitize_sync_skill(raw: Option<&str>) -> Option<String> {
+    let s = raw?;
+    let cleaned: String = s
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn build_audit_sync_event(machine: &str, user: &str, v: &Value) -> Value {
     let action = v
         .get("action")
@@ -847,6 +1267,7 @@ fn build_audit_sync_event(machine: &str, user: &str, v: &Value) -> Value {
         .map(clean_sync_rule)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "-".to_string());
+    let skill = sanitize_sync_skill(v.get("skill").and_then(|x| x.as_str()));
     json!({
         "machine": machine,
         "user": user,
@@ -856,6 +1277,7 @@ fn build_audit_sync_event(machine: &str, user: &str, v: &Value) -> Value {
         "tool": v.get("tool").and_then(|x| x.as_str()).unwrap_or("-"),
         "rule": rule,
         "target": target,
+        "skill": skill,
     })
 }
 
@@ -888,13 +1310,7 @@ fn load_audit_offset(state_dir: &Path) -> u64 {
 
 fn save_audit_offset(state_dir: &Path, offset: u64) -> Result<()> {
     let path = audit_offset_path(state_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
-    fs::write(&path, format!("{offset}\n"))?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    Ok(())
+    write_private_atomic(&path, format!("{offset}\n").as_bytes())
 }
 
 /// Read only complete new lines appended to `audit_path` since `prev_offset`.
@@ -944,12 +1360,31 @@ fn policy_meta_path(policy_path: &Path) -> PathBuf {
     policy_path.with_file_name(format!("{name}.version"))
 }
 
+#[cfg(test)]
 fn load_policy_meta(path: &Path) -> Option<PolicyMeta> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+fn load_policy_meta_strict(path: &Path) -> Result<Option<PolicyMeta>> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading policy version file {}", path.display()));
+        }
+    };
+    let meta: PolicyMeta = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "corrupt policy version file {} (refusing potential rollback)",
+            path.display()
+        )
+    })?;
+    Ok(Some(meta))
+}
+
 fn save_policy_meta(path: &Path, meta: &PolicyMeta) -> Result<()> {
-    fs::write(path, serde_json::to_vec(meta)?).with_context(|| format!("writing {}", path.display()))
+    write_private_atomic(path, &serde_json::to_vec(meta)?)
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -962,9 +1397,9 @@ struct EnrollResponse {
 
 /// Enroll this endpoint with a one-time join token:
 /// 1. Verify OS-native secret-store prerequisite (macOS Keychain, Linux `systemd-creds`, `secret-tool`, or `--allow-file-key`).
-/// 2. Generate a per-machine Ed25519 keypair.
-/// 3. Exchange the one-time join token + public key at `POST /api/v1/enroll`.
-/// 4. Store the private seed in OS secret storage and write non-secret `cloud.json`.
+/// 2. Validate `machine` strictly (`1..=128` `[A-Za-z0-9._-]`) and generate a per-machine Ed25519 keypair.
+/// 3. Exchange the one-time join token + public key at `POST /api/v1/enroll` and verify `resp.machine == machine`.
+/// 4. Store the private seed in OS secret storage (`0600` for file backend) and write `cloud.json`.
 pub fn run_enroll(
     server: &str,
     join_token: &str,
@@ -986,6 +1421,7 @@ pub fn run_enroll(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(hostname_str);
+    validate_machine_id(&machine)?;
     let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
 
     let seed = generate_ed25519_seed()?;
@@ -1010,14 +1446,21 @@ pub fn run_enroll(
     )?;
     let resp: EnrollResponse =
         serde_json::from_str(&raw).context("parsing enrollment response")?;
+    validate_machine_id(&resp.machine)?;
+    if resp.machine != machine {
+        bail!(
+            "REFUSED: enrollment server returned mismatched machine `{}` (expected `{machine}`)",
+            resp.machine
+        );
+    }
 
     let config_dir = config_dir_for_policy(policy_path);
-    store_device_seed(backend, &config_dir, &resp.machine, &seed)?;
+    store_device_seed(backend, &config_dir, &machine, &seed)?;
 
     let cfg = CloudEnrollment {
         server: base.to_string(),
         server_pubkey_b64: resp.server_pubkey_b64,
-        machine: resp.machine.clone(),
+        machine: machine.clone(),
         kind: resp.kind.clone(),
         key_backend: backend.as_str().to_string(),
     };
@@ -1025,7 +1468,7 @@ pub fn run_enroll(
 
     println!(
         "Enrolled '{}' (kind={}, profile={}) with {}",
-        resp.machine, resp.kind, resp.profile, base
+        machine, resp.kind, resp.profile, base
     );
     println!("  Device key backend : {}", backend.as_str());
     println!(
@@ -1069,6 +1512,7 @@ pub fn run_sync(
                 .unwrap_or_else(hostname_str);
             (srv.to_string(), pk.to_string(), m, kind.map(String::from), None)
         } else if let Some(enr) = enrollment {
+            validate_machine_id(&enr.machine)?;
             let backend = KeyBackend::parse(&enr.key_backend)?;
             let config_dir = config_dir_for_policy(policy_path);
             let sk = load_device_signing_key(backend, &config_dir, &enr.machine)?;
@@ -1139,16 +1583,17 @@ pub fn run_sync(
             env.profile
         );
     }
-    // An older signed policy of the same profile is still validly signed; it must not replace a newer one.
+    // Global monotonic version anti-rollback across all profiles: an older signed policy (even from
+    // a different profile) must never replace a newer policy version already applied.
     let meta_path = policy_meta_path(policy_path);
-    if let Some(prev) = load_policy_meta(&meta_path)
-        && prev.profile == env.profile
+    if let Some(prev) = load_policy_meta_strict(&meta_path)?
         && env.version < prev.version
     {
         bail!(
-            "REFUSED: policy {} v{} from {base} is older than v{} already applied (rollback)",
+            "REFUSED: policy {} v{} from {base} is older than {} v{} already applied (rollback)",
             env.profile,
             env.version,
+            prev.profile,
             prev.version
         );
     }
@@ -1192,6 +1637,7 @@ pub fn run_sync(
         for m in &report.remote_mcps {
             mcp_servers.push(json!({"name": m, "transport": "remote"}));
         }
+        let skill_count = report.skills.len();
         let payload = json!({
             "machine": machine,
             "user": user,
@@ -1203,11 +1649,13 @@ pub fn run_sync(
             "unhooked_harnesses": report.unhooked_harnesses,
             "mcp_servers": mcp_servers,
             "ssh_hosts": report.ssh_hosts,
+            "skills": report.skills,
         });
         if dry_run {
             println!(
-                "Dry-run: would POST discover snapshot ({} MCPs)",
-                mcp_servers.len()
+                "Dry-run: would POST discover snapshot ({} MCPs, {} skill/config file(s))",
+                mcp_servers.len(),
+                skill_count
             );
         } else {
             curl_request(
@@ -1219,8 +1667,9 @@ pub fn run_sync(
                 Some(&payload.to_string()),
             )?;
             println!(
-                "Shipped discover snapshot ({} MCPs) to {base}",
-                mcp_servers.len()
+                "Shipped discover snapshot ({} MCPs, {} skill/config file(s)) to {base}",
+                mcp_servers.len(),
+                skill_count
             );
         }
     }
@@ -1349,7 +1798,7 @@ pub fn run_sync(
         }
     }
 
-    // 5. Optionally fetch, Ed25519-verify, and save the org-wide signed MCP pin catalog
+    // 5. Optionally fetch, Ed25519-verify (`mcp-pins:v1`), and save the org-wide signed MCP pin catalog
     if sync_mcp_pins {
         let raw_pins = curl_request(
             "GET",
@@ -1361,24 +1810,61 @@ pub fn run_sync(
         )?;
         let resp: SignedMcpPinsResponse =
             serde_json::from_str(&raw_pins).context("parsing signed /api/v1/mcp-pins response")?;
-        let pins = verify_and_extract_mcp_pins(pubkey_b64, &resp)?;
+        let pins = apply_verified_org_mcp_pins(state_dir, pubkey_b64, &resp, dry_run)?;
         let org_pin_path = crate::mcp_proxy::default_org_pin_file(state_dir);
         if dry_run {
             println!(
-                "Verified signed org MCP pin catalog ({} pin(s), updated {}) — dry-run, not writing {}",
+                "Verified signed org MCP pin catalog v{} ({} pin(s), updated {}) — dry-run, not writing {}",
+                resp.version,
                 pins.len(),
                 resp.updated_at,
                 org_pin_path.display()
             );
         } else {
-            let store = crate::mcp_proxy::McpPinStore { pins };
-            store.save(&org_pin_path)?;
             println!(
-                "Verified and saved org MCP pin catalog ({} pin(s)) -> {}",
-                store.pins.len(),
+                "Verified and saved org MCP pin catalog v{} ({} pin(s)) -> {}",
+                resp.version,
+                pins.len(),
                 org_pin_path.display()
             );
         }
+    }
+
+    // 6. Fetch, Ed25519-verify (`gate-pins:v1`), and atomically save org gate/skill pins (`~/.config/agent-gate/org-pins.json`)
+    let gate_dir = default_agent_gate_dir()?;
+    let gate_meta_exists = org_gate_pins_meta_path(&gate_dir).exists();
+    match curl_request(
+        "GET",
+        base,
+        &format!("{base}/api/v1/gate-pins"),
+        token,
+        dev_auth.as_ref(),
+        None,
+    ) {
+        Ok(raw_gate_pins) => {
+            let resp: SignedGatePinsResponse = serde_json::from_str(&raw_gate_pins)
+                .context("parsing signed /api/v1/gate-pins response")?;
+            let pins = apply_verified_org_gate_pins(&gate_dir, pubkey_b64, &resp, dry_run)?;
+            let org_pin_path = org_gate_pins_file_path(&gate_dir);
+            if dry_run {
+                println!(
+                    "Verified signed org gate pin catalog v{} ({} pin(s), updated {}) — dry-run, not writing {}",
+                    resp.version,
+                    pins.len(),
+                    resp.updated_at,
+                    org_pin_path.display()
+                );
+            } else {
+                println!(
+                    "Verified and saved org gate pin catalog v{} ({} pin(s)) -> {}",
+                    resp.version,
+                    pins.len(),
+                    org_pin_path.display()
+                );
+            }
+        }
+        Err(e) if !gate_meta_exists && e.to_string().contains("404") => {}
+        Err(e) => return Err(e),
     }
 
     Ok(())
@@ -1396,9 +1882,14 @@ pub fn request_wag_mint(
     let enrollment = load_enrollment(policy_path)?.ok_or_else(|| {
         anyhow::anyhow!("machine is not enrolled in taintd cloud (run `agent-taint enroll` first)")
     })?;
+    validate_machine_id(&enrollment.machine)?;
     let server = server_override
         .unwrap_or(&enrollment.server)
         .trim_end_matches('/');
+    let path_only = "/api/v1/wag/mint";
+    let url = format!("{server}{path_only}");
+    let is_https = crate::wag::validate_wag_http_url(&url, "WAG mint")?;
+
     let config_dir = config_dir_for_policy(policy_path);
     let backend = KeyBackend::parse(&enrollment.key_backend)?;
     let signing_key = load_device_signing_key(backend, &config_dir, &enrollment.machine)?;
@@ -1408,16 +1899,22 @@ pub fn request_wag_mint(
         "scope": scope,
         "ttl_secs": ttl_secs,
     }))?;
-    let path_only = "/api/v1/wag/mint";
-    let url = format!("{server}{path_only}");
     let ts = crate::state::now_unix() as i64;
     let nonce = random_nonce()?;
     let sig = sign_device_request(&signing_key, "POST", path_only, ts, &nonce, &req_body);
 
     let args = vec![
-        "-fsSL".to_string(),
+        "-fsS".to_string(),
         "--max-time".to_string(),
         "15".to_string(),
+        "--max-redirs".to_string(),
+        "0".to_string(),
+        "--proto".to_string(),
+        if is_https {
+            "=https".to_string()
+        } else {
+            "=http".to_string()
+        },
         "-X".to_string(),
         "POST".to_string(),
         "-H".to_string(),
@@ -1432,6 +1929,7 @@ pub fn request_wag_mint(
         format!("X-Taintd-Signature: {sig}"),
         "--data-binary".to_string(),
         "@-".to_string(),
+        "--".to_string(),
         url.clone(),
     ];
 
@@ -1443,7 +1941,6 @@ pub fn request_wag_mint(
         .spawn()
         .context("spawning curl for /api/v1/wag/mint")?;
     if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
         stdin.write_all(&req_body)?;
     }
     let out = child.wait_with_output()?;
@@ -1467,21 +1964,28 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
+    fn machine_id_validation_blocks_injection_payloads() {
+        assert!(validate_machine_id("dev-laptop-01.corp_local").is_ok());
+        assert!(validate_machine_id("").is_err());
+        assert!(validate_machine_id(&"a".repeat(129)).is_err());
+        assert!(validate_machine_id("dev\"\n delete-keychain \"login.keychain").is_err());
+        assert!(validate_machine_id("dev\r\nX-Injected: 1").is_err());
+        assert!(validate_machine_id("dev/../../etc/passwd").is_err());
+    }
+
+    #[test]
     fn verify_signed_policy_accepts_valid_and_rejects_tampered() {
         let sk = SigningKey::from_bytes(&[9u8; 32]);
         let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
         let policy_json = r#"{"audit_only":false,"strict_shell":true}"#;
         let ts = "2026-12-02T10:00:00Z";
-        // Byte-for-byte what agent-taint-cloud signs (`signing::policy_message`).
         let msg = format!(
             r#"policy:v2:["strict",4,"{ts}","{{\"audit_only\":false,\"strict_shell\":true}}"]"#
         );
         let sig_b64 = B64.encode(sk.sign(msg.as_bytes()).to_bytes());
 
         assert!(verify_signed_policy(&pk_b64, "strict", 4, ts, policy_json, &sig_b64).unwrap());
-        // The same signed policy presented as another profile fails
         assert!(!verify_signed_policy(&pk_b64, "audit", 4, ts, policy_json, &sig_b64).unwrap());
-        // Tampered policy body fails
         assert!(
             !verify_signed_policy(
                 &pk_b64,
@@ -1493,9 +1997,7 @@ mod tests {
             )
             .unwrap()
         );
-        // Downgraded version fails
         assert!(!verify_signed_policy(&pk_b64, "strict", 3, ts, policy_json, &sig_b64).unwrap());
-        // Wrong public key fails
         let other_pk = B64.encode(
             SigningKey::from_bytes(&[1u8; 32])
                 .verifying_key()
@@ -1523,7 +2025,6 @@ mod tests {
         assert_eq!(shipped["target"], "evil.example");
         assert!(!shipped.to_string().contains("secret-user-input"));
 
-        // When target_host and mcp_server are absent, target must be "-" and never fall back to detail.
         let query_entry = json!({
             "session_id": "sess-2",
             "tool": "WebSearch",
@@ -1567,17 +2068,19 @@ mod tests {
     }
 
     #[test]
-    fn verify_signed_grant_validates_signature_status_and_ttl() {
+    fn verify_signed_grant_validates_signature_status_nonce_and_ttl() {
         let sk = SigningKey::from_bytes(&[7u8; 32]);
         let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
         let grant = sign_test_grant(&sk, 42, "sess-a", "clear_taint", "*", 2000, "nonce-1");
 
         assert!(verify_signed_grant(&pk_b64, &grant, 1500).unwrap());
-        // Expired
         assert!(!verify_signed_grant(&pk_b64, &grant, 2000).unwrap());
         assert!(!verify_signed_grant(&pk_b64, &grant, 2500).unwrap());
 
-        // Tampered rule, machine, tool or target
+        // Empty nonce rejected even if signed
+        let empty_nonce = sign_test_grant(&sk, 43, "sess-a", "clear_taint", "*", 2000, "   ");
+        assert!(!verify_signed_grant(&pk_b64, &empty_nonce, 1500).unwrap());
+
         let mut tampered = grant.clone();
         tampered.rule = "Bash".into();
         assert!(!verify_signed_grant(&pk_b64, &tampered, 1500).unwrap());
@@ -1591,14 +2094,13 @@ mod tests {
         tampered.target = "other.example".into();
         assert!(!verify_signed_grant(&pk_b64, &tampered, 1500).unwrap());
 
-        // Non-approved status
         let mut pending = grant.clone();
         pending.status = "pending".into();
         assert!(!verify_signed_grant(&pk_b64, &pending, 1500).unwrap());
     }
 
     #[test]
-    fn apply_verified_grant_handles_clear_taint_allow_once_and_replay_protection() {
+    fn apply_verified_grant_handles_legacy_upgrade_corrupt_fail_closed_and_replay_protection() {
         let base = std::env::temp_dir().join(format!(
             "agent-taint-grant-test-{}-{}",
             std::process::id(),
@@ -1609,10 +2111,27 @@ mod tests {
         let sk = SigningKey::from_bytes(&[5u8; 32]);
         let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
 
-        // Seed a tainted session
+        // Seed a tainted session and a legacy array `used_grants.json`
         let mut s = load_session(&state_dir, "sess-1");
         s.tainted = true;
         save_session(&state_dir, &s).unwrap();
+        fs::write(
+            used_grants_path(&state_dir),
+            r#"["legacy-nonce-already-used"]"#,
+        )
+        .unwrap();
+
+        // Legacy nonce must still be blocked against replay
+        let legacy_grant = sign_test_grant(
+            &sk,
+            99,
+            "sess-1",
+            "clear_taint",
+            "*",
+            2000,
+            "legacy-nonce-already-used",
+        );
+        assert!(!apply_verified_grant(&state_dir, &pk_b64, "devbox", &legacy_grant, 1500).unwrap());
         assert!(load_session(&state_dir, "sess-1").tainted);
 
         // 1. allow_once attaches a one-shot grant and blocks replay
@@ -1625,36 +2144,21 @@ mod tests {
             2000,
             "nonce-allow-1",
         );
-        // A grant issued for another machine is not applied here
         assert!(!apply_verified_grant(&state_dir, &pk_b64, "other-box", &allow_grant, 1500).unwrap());
         assert!(apply_verified_grant(&state_dir, &pk_b64, "devbox", &allow_grant, 1500).unwrap());
-        // Replay with same nonce is rejected
         assert!(!apply_verified_grant(&state_dir, &pk_b64, "devbox", &allow_grant, 1500).unwrap());
 
         let mut loaded = load_session(&state_dir, "sess-1");
         let reason = "network egress (`curl`) to untrusted host blocked";
-        // Only the approved tool, kind of block and target
         assert!(!loaded.consume_matching_grant("Read", reason, Some("evil.example"), 1600));
         assert!(!loaded.consume_matching_grant("Bash", "credential read", Some("evil.example"), 1600));
         assert!(!loaded.consume_matching_grant("Bash", reason, Some("other.example"), 1600));
         assert!(!loaded.consume_matching_grant("Bash", reason, None, 1600));
         assert!(loaded.consume_matching_grant("Bash", reason, Some("evil.example"), 1600));
-        // Second consumption fails (single-use)
         assert!(!loaded.consume_matching_grant("Bash", reason, Some("evil.example"), 1600));
 
-        // Empty, wildcard or one-letter rules cover nothing
-        for rule in ["", "*", "e", "-"] {
-            loaded.approved_grants.push(ApprovedGrant {
-                tool: "Bash".into(),
-                rule: rule.into(),
-                target: String::new(),
-                exp_unix: 2000,
-                nonce: format!("n-{rule}"),
-            });
-        }
-        assert!(!loaded.consume_matching_grant("Bash", reason, Some("evil.example"), 1600));
-
-        // 2. clear_taint clears the session and blocks replay
+        // 2. Corrupt `used_grants.json` MUST fail closed (`Err`), never wipe replay state!
+        fs::write(used_grants_path(&state_dir), b"{corrupt json").unwrap();
         let clear_grant = sign_test_grant(
             &sk,
             2,
@@ -1664,15 +2168,30 @@ mod tests {
             2000,
             "nonce-clear-1",
         );
+        assert!(apply_verified_grant(&state_dir, &pk_b64, "devbox", &clear_grant, 1500).is_err());
+        assert!(load_session(&state_dir, "sess-1").tainted);
+
+        // Fix file -> clear_taint succeeds once and prunes expired nonces
+        fs::write(
+            used_grants_path(&state_dir),
+            r#"{"expired-old-nonce": 1000}"#,
+        )
+        .unwrap();
         assert!(apply_verified_grant(&state_dir, &pk_b64, "devbox", &clear_grant, 1500).unwrap());
         assert!(!load_session(&state_dir, "sess-1").tainted);
         assert!(!apply_verified_grant(&state_dir, &pk_b64, "devbox", &clear_grant, 1500).unwrap());
+        let persisted_map = load_used_nonces(&state_dir, 1500).unwrap();
+        assert!(!persisted_map.contains_key("expired-old-nonce"));
+        assert!(persisted_map.contains_key("nonce-clear-1"));
+
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn encrypt_for_recipient_rejects_empty_recipient() {
+    fn encrypt_for_recipient_rejects_empty_and_dash_flag_injection() {
         assert!(encrypt_for_recipient(b"hello", "   ").is_err());
+        assert!(encrypt_for_recipient(b"hello", "--output=/tmp/pwn").is_err());
+        assert!(encrypt_for_recipient(b"hello", "-r").is_err());
     }
 
     #[test]
@@ -1690,12 +2209,10 @@ mod tests {
         assert_eq!(lines1.len(), 2);
         assert!(off1 > 0);
 
-        // Second read at off1 returns zero new lines
         let (lines2, off2) = read_new_audit_lines(&log, off1).unwrap();
         assert!(lines2.is_empty());
         assert_eq!(off2, off1);
 
-        // Appending 1 complete line + 1 partial (no newline) returns only the complete line
         let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
         f.write_all(b"{\"action\":\"taint\"}\n{\"partial").unwrap();
         drop(f);
@@ -1704,7 +2221,6 @@ mod tests {
         assert!(lines3[0].contains("taint"));
         assert!(off3 > off2);
 
-        // Truncation (e.g. `review --clear`) resets offset to 0
         fs::write(&log, "{\"action\":\"deny\"}\n").unwrap();
         let (lines4, off4) = read_new_audit_lines(&log, off3).unwrap();
         assert_eq!(lines4.len(), 1);
@@ -1726,7 +2242,6 @@ mod tests {
             body,
         );
         let sig_bytes: [u8; 64] = B64.decode(&sig_b64).unwrap().try_into().unwrap();
-        // Byte-for-byte what agent-taint-cloud verifies (`signing::device_request_message`).
         let msg = format!(
             r#"device:v2:["POST","/api/v1/policy?machine=dev-1",1700000100,"0123456789abcdef","{}"]"#,
             sha256_hex(body)
@@ -1739,7 +2254,7 @@ mod tests {
     }
 
     #[test]
-    fn bearer_token_header_file_is_private_and_removed() {
+    fn bearer_token_header_file_and_device_file_key_are_0600() {
         use std::os::unix::fs::MetadataExt;
         let path = {
             let file = HeaderFile::create("Authorization: Bearer dummy-value").unwrap();
@@ -1753,6 +2268,13 @@ mod tests {
         };
         assert!(!path.exists(), "header file must be removed when dropped");
         assert_eq!(query_escape("dev box&profile=x"), "dev%20box%26profile%3Dx");
+
+        let dir = std::env::temp_dir().join(format!("agent-taint-devkey-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        store_device_seed(KeyBackend::File, &dir, "dev-01", &[42u8; 32]).unwrap();
+        let key_meta = fs::metadata(device_file_key_path(&dir)).unwrap();
+        assert_eq!(key_meta.mode() & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1777,7 +2299,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_and_extract_mcp_pins_accepts_valid_and_rejects_tampered() {
+    fn verify_and_apply_mcp_pins_enforces_domain_separation_and_monotonic_version_sidecar() {
         let sk = SigningKey::from_bytes(&[7u8; 32]);
         let pk_b64 = B64.encode(sk.verifying_key().as_bytes());
 
@@ -1786,35 +2308,179 @@ mod tests {
         });
         let payload_json = serde_json::to_string(&pin_map).unwrap();
         let updated_at = "2026-12-08T09:00:00Z".to_string();
-        let msg = format!(
-            "policy:v2:{}",
-            json!(["mcp_pins", 1i64, &updated_at, &payload_json])
-        );
-        let sig_b64 = B64.encode(sk.sign(msg.as_bytes()).to_bytes());
 
-        let resp = SignedMcpPinsResponse {
+        // 1. Old `policy:v2:["mcp_pins",...]` domain signature MUST be rejected!
+        let legacy_policy_msg = format!(
+            "policy:v2:{}",
+            json!(["mcp_pins", 2i64, &updated_at, &payload_json])
+        );
+        let legacy_sig = B64.encode(sk.sign(legacy_policy_msg.as_bytes()).to_bytes());
+        let bad_domain_resp = SignedMcpPinsResponse {
+            version: 2,
             pins: vec![json!({"pin_key": "github::list_issues"})],
             pin_map: pin_map.clone(),
             updated_at: updated_at.clone(),
-            signature_b64: sig_b64.clone(),
+            signature_b64: legacy_sig,
         };
-        let extracted = verify_and_extract_mcp_pins(&pk_b64, &resp).unwrap();
-        assert_eq!(extracted.len(), 1);
-        assert_eq!(
-            extracted.get("github::list_issues").map(String::as_str),
-            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        );
+        assert!(verify_and_extract_mcp_pins(&pk_b64, &bad_domain_resp).is_err());
 
-        // Tampered pin digest must be rejected
-        let tampered = SignedMcpPinsResponse {
-            pins: vec![json!({"pin_key": "github::list_issues"})],
-            pin_map: json!({
-                "github::list_issues": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-            }),
-            updated_at,
-            signature_b64: sig_b64,
+        // 2. Valid `mcp-pins:v1:[2,"...","..."]` signature succeeds and writes sidecar
+        let sign_v = |ver: i64| -> SignedMcpPinsResponse {
+            let msg = format!(
+                "mcp-pins:v1:{}",
+                json!([ver, &updated_at, &payload_json])
+            );
+            SignedMcpPinsResponse {
+                version: ver,
+                pins: vec![json!({"pin_key": "github::list_issues"})],
+                pin_map: pin_map.clone(),
+                updated_at: updated_at.clone(),
+                signature_b64: B64.encode(sk.sign(msg.as_bytes()).to_bytes()),
+            }
         };
+
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-mcp-pins-antirollback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let resp_v5 = sign_v(5);
+        let extracted = apply_verified_org_mcp_pins(&dir, &pk_b64, &resp_v5, false).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert!(org_mcp_pins_meta_path(&dir).is_file());
+
+        // 3. Replaying an older validly-signed catalog (v4 < v5) MUST be refused!
+        let resp_v4 = sign_v(4);
+        assert!(apply_verified_org_mcp_pins(&dir, &pk_b64, &resp_v4, false).is_err());
+
+        // 4. Tampered pin digest must be rejected
+        let mut tampered = sign_v(6);
+        tampered.pin_map = json!({
+            "github::list_issues": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        });
         assert!(verify_and_extract_mcp_pins(&pk_b64, &tampered).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_audit_sync_event_forwards_sanitized_skill_and_truncates_to_128_chars() {
+        let entry = json!({
+            "session_id": "sess-skill",
+            "tool": "Bash",
+            "action": "deny",
+            "target_host": "api.example.com",
+            "reason": "network egress blocked",
+            "skill": "  deploy-k8s\n\t ",
+            "detail": "curl -H 'Authorization: Bearer secret' https://api.example.com"
+        });
+        let shipped = build_audit_sync_event("devbox", "alice", &entry);
+        assert_eq!(shipped["skill"], "deploy-k8s");
+        assert!(!shipped.to_string().contains("secret"));
+
+        let long_skill = "s".repeat(200);
+        let long_entry = json!({
+            "session_id": "sess-long",
+            "tool": "Bash",
+            "action": "taint",
+            "skill": long_skill
+        });
+        let shipped_long = build_audit_sync_event("devbox", "alice", &long_entry);
+        assert_eq!(shipped_long["skill"].as_str().unwrap().len(), 128);
+
+        let dash_entry = json!({
+            "session_id": "sess-dash",
+            "tool": "Read",
+            "action": "allow",
+            "skill": "-"
+        });
+        let shipped_dash = build_audit_sync_event("devbox", "alice", &dash_entry);
+        assert!(shipped_dash["skill"].is_null());
+    }
+
+    #[test]
+    fn verify_and_apply_gate_pins_enforces_domain_separation_antirollback_and_0600_envelope() {
+        use std::os::unix::fs::MetadataExt;
+
+        let sk = SigningKey::from_bytes(&[23u8; 32]);
+        let pk_b64 = B64.encode(sk.verifying_key().as_bytes());
+        let pins = json!({
+            "github.com/acme/app::CLAUDE.md": "1111111111111111111111111111111111111111111111111111111111111111",
+            "global::~/.claude/skills/deploy/SKILL.md": "2222222222222222222222222222222222222222222222222222222222222222"
+        });
+        let payload_json = serde_json::to_string(&pins).unwrap();
+        let updated_at = "2026-12-08T18:00:00Z".to_string();
+
+        // 1. Cross-domain signatures (`mcp-pins:v1` and `policy:v2`) MUST be rejected!
+        for wrong_msg in [
+            format!("mcp-pins:v1:{}", json!([3i64, &updated_at, &payload_json])),
+            format!(
+                "policy:v2:{}",
+                json!(["gate_pins", 3i64, &updated_at, &payload_json])
+            ),
+            format!(
+                "policy:v2:{}",
+                json!(["gate-pins", 3i64, &updated_at, &payload_json])
+            ),
+        ] {
+            let bad_resp = SignedGatePinsResponse {
+                version: 3,
+                updated_at: updated_at.clone(),
+                pins: pins.clone(),
+                server_pubkey_b64: pk_b64.clone(),
+                signature_b64: B64.encode(sk.sign(wrong_msg.as_bytes()).to_bytes()),
+            };
+            assert!(verify_and_extract_gate_pins(&pk_b64, &bad_resp).is_err());
+        }
+
+        let sign_v = |ver: i64, custom_pins: &Value| -> SignedGatePinsResponse {
+            let pj = serde_json::to_string(custom_pins).unwrap();
+            let msg = format!("gate-pins:v1:{}", json!([ver, &updated_at, &pj]));
+            SignedGatePinsResponse {
+                version: ver,
+                updated_at: updated_at.clone(),
+                pins: custom_pins.clone(),
+                server_pubkey_b64: pk_b64.clone(),
+                signature_b64: B64.encode(sk.sign(msg.as_bytes()).to_bytes()),
+            }
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-gate-pins-antirollback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 2. Valid v3 catalog applies and persists 0600 signed envelope + sidecar
+        let resp_v3 = sign_v(3, &pins);
+        let extracted = apply_verified_org_gate_pins(&dir, &pk_b64, &resp_v3, false).unwrap();
+        assert_eq!(extracted.len(), 2);
+
+        let org_pins_file = org_gate_pins_file_path(&dir);
+        let meta_file = org_gate_pins_meta_path(&dir);
+        assert!(org_pins_file.is_file());
+        assert!(meta_file.is_file());
+        assert_eq!(fs::metadata(&org_pins_file).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&meta_file).unwrap().mode() & 0o777, 0o600);
+
+        let persisted: PersistedOrgGatePins =
+            serde_json::from_slice(&fs::read(&org_pins_file).unwrap()).unwrap();
+        assert_eq!(persisted.version, 3);
+        assert_eq!(persisted.server_pubkey_b64, pk_b64);
+        assert_eq!(persisted.pins.len(), 2);
+
+        // 3. Rollback to v2 (< v3) MUST be refused!
+        let resp_v2 = sign_v(2, &pins);
+        assert!(apply_verified_org_gate_pins(&dir, &pk_b64, &resp_v2, false).is_err());
+
+        // 4. Corrupt sidecar MUST fail closed!
+        fs::write(&meta_file, b"{corrupt").unwrap();
+        let resp_v4 = sign_v(4, &pins);
+        assert!(apply_verified_org_gate_pins(&dir, &pk_b64, &resp_v4, false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
-

@@ -1,13 +1,14 @@
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde_json::{Value, json};
 
 use crate::discover::discover_local;
-use crate::policy::{RepoProfile, is_cloud_managed_agent, load_policy, save_policy};
+use crate::policy::{PolicyMode, RepoProfile, is_cloud_managed_agent, load_policy, update_policy};
 
 const CLAUDE_CMD_REVIEW: &str = include_str!("../plugins/claude-code/commands/taint-review.md");
 const CLAUDE_CMD_SETUP: &str = include_str!("../plugins/claude-code/commands/taint-setup.md");
@@ -91,6 +92,139 @@ fn claude_pre_command(bin: &str, strict_flag: &str) -> String {
     format!(
         "{bin} hook claude pre{strict_flag}; s=$?; [ $s -eq 0 ] || {{ [ $s -eq 2 ] || echo \"agent-taint: guard failed (exit $s), blocking; is agent-taint on PATH?\" >&2; exit 2; }}"
     )
+}
+
+fn codex_pre_command(bin: &str, strict_flag: &str) -> String {
+    format!(
+        "{bin} hook codex pre{strict_flag}; s=$?; [ $s -eq 0 ] || {{ [ $s -eq 2 ] || echo \"agent-taint: guard failed (exit $s), blocking\" >&2; exit 2; }}"
+    )
+}
+
+fn gemini_pre_command(bin: &str, strict_flag: &str) -> String {
+    format!(
+        "{bin} hook gemini pre{strict_flag}; s=$?; [ $s -eq 0 ] || {{ [ $s -eq 2 ] || {{ printf '%s\\n' '{{\"decision\":\"deny\",\"reason\":\"agent-taint guard failed\"}}'; echo \"agent-taint: guard failed (exit $s), blocking\" >&2; }}; exit 2; }}"
+    )
+}
+
+fn vscode_pre_command(bin: &str, strict_flag: &str) -> String {
+    format!(
+        "{bin} hook vscode pre{strict_flag}; s=$?; [ $s -eq 0 ] || {{ [ $s -eq 2 ] || echo \"agent-taint: guard failed (exit $s), blocking\" >&2; exit 2; }}"
+    )
+}
+
+fn agy_pre_command(bin: &str, strict_flag: &str) -> String {
+    format!(
+        "{bin} hook agy pre{strict_flag}; s=$?; [ $s -eq 0 ] || printf '%s\\n' '{{\"decision\":\"deny\",\"reason\":\"agent-taint guard failed\"}}'"
+    )
+}
+
+static INSTALL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Parse an existing JSON config file, returning `default_fn()` when the file is absent or empty,
+/// and failing with context instead of silently clobbering malformed JSON / JSONC files.
+fn read_existing_json_or_default(
+    path: &Path,
+    default_fn: impl FnOnce() -> Value,
+) -> Result<Value> {
+    if !path.exists() {
+        return Ok(default_fn());
+    }
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("reading existing {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(default_fn());
+    }
+    serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "parsing existing {} (refusing to overwrite malformed JSON or JSONC comments)",
+            path.display()
+        )
+    })
+}
+
+/// Atomically write `content` to `path` via a unique sibling temp file + `fs::rename`, preserving
+/// existing permissions when updating a file in place.
+fn write_config_atomic(
+    path: &Path,
+    content: impl AsRef<[u8]>,
+    world_readable_default: bool,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let seq = INSTALL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let default_mode = if world_readable_default { 0o644 } else { 0o600 };
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(default_mode)
+            .open(&tmp)
+            .with_context(|| format!("opening {}", tmp.display()))?;
+        f.write_all(content.as_ref())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        f.sync_all().ok();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, content.as_ref())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+    }
+
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp, perms);
+    }
+    fs::rename(&tmp, path)
+        .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+fn ensure_cursor_event(
+    hooks: &mut serde_json::Map<String, Value>,
+    event: &str,
+    cmd: &str,
+    fail_closed: bool,
+) -> Result<bool> {
+    let arr = hooks
+        .entry(event)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .with_context(|| format!("hooks.{event} must be a JSON array"))?;
+    for item in arr.iter_mut() {
+        if item
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(is_agent_taint_hook_cmd)
+        {
+            let mut changed = false;
+            if item.get("command").and_then(Value::as_str) != Some(cmd) {
+                item["command"] = json!(cmd);
+                changed = true;
+            }
+            if fail_closed && item.get("failClosed").and_then(Value::as_bool) != Some(true) {
+                item["failClosed"] = json!(true);
+                changed = true;
+            }
+            return Ok(changed);
+        }
+    }
+    let mut obj = json!({ "command": cmd });
+    if fail_closed {
+        obj["failClosed"] = json!(true);
+    }
+    arr.push(obj);
+    Ok(true)
 }
 
 fn is_agent_taint_hook_cmd(cmd: &str) -> bool {
@@ -231,12 +365,7 @@ pub fn install_system_managed(
 
     let content: Vec<u8> = match harness {
         Harness::Claude => {
-            let mut doc: Value = if target.exists() {
-                let raw = fs::read_to_string(&target)?;
-                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-            } else {
-                json!({})
-            };
+            let mut doc = read_existing_json_or_default(&target, || json!({}))?;
             let bin = resolve_hook_binary_shell(true);
             let strict_flag = if strict { " --strict" } else { "" };
             let pre_cmd = claude_pre_command(&bin, strict_flag);
@@ -257,23 +386,29 @@ pub fn install_system_managed(
             serde_json::to_vec_pretty(&doc)?
         }
         Harness::Cursor => {
+            let mut doc = read_existing_json_or_default(&target, || json!({ "version": 1 }))?;
+            let root = doc
+                .as_object_mut()
+                .context("Cursor managed hooks.json must be a JSON object")?;
+            root.entry("version").or_insert_with(|| json!(1));
+            let hooks = root
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .context("hooks must be a JSON object")?;
             let bin = resolve_hook_binary_shell(true);
             let strict_flag = if strict { " --strict" } else { "" };
             let pre_cmd = format!("{bin} hook cursor pre{strict_flag}");
             let post_cmd = format!("{bin} hook cursor post");
-            let doc = json!({
-                "version": 1,
-                "hooks": {
-                    "preToolUse": [{ "command": pre_cmd, "failClosed": true }],
-                    "postToolUse": [{ "command": post_cmd }]
-                }
-            });
+            ensure_cursor_event(hooks, "preToolUse", &pre_cmd, true)?;
+            ensure_cursor_event(hooks, "postToolUse", &post_cmd, false)?;
             serde_json::to_vec_pretty(&doc)?
         }
         Harness::Vscode => {
+            let _ = read_existing_json_or_default(&target, || json!({ "version": 1 }))?;
             let bin = resolve_hook_binary_shell(true);
             let strict_flag = if strict { " --strict" } else { "" };
-            let pre_cmd = format!("{bin} hook vscode pre{strict_flag}");
+            let pre_cmd = vscode_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook vscode post");
             let doc = json!({
                 "version": 1,
@@ -291,15 +426,7 @@ pub fn install_system_managed(
         }
     };
 
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "creating {} (run with sudo for system paths, or pass --output <path>)",
-                parent.display()
-            )
-        })?;
-    }
-    fs::write(&target, content).with_context(|| {
+    write_config_atomic(&target, content, true).with_context(|| {
         format!(
             "writing {} (run with sudo for system paths, or pass --output <path>)",
             target.display()
@@ -326,10 +453,15 @@ pub fn install_harness(
     no_setup: bool,
 ) -> Result<()> {
     if auto_sandbox {
-        let mut pol = load_policy(policy_path)?;
-        if !pol.auto_sandbox_on_taint {
-            pol.auto_sandbox_on_taint = true;
-            save_policy(policy_path, &pol)?;
+        let updated = update_policy(policy_path, |pol| {
+            if !pol.auto_sandbox_on_taint {
+                pol.auto_sandbox_on_taint = true;
+                Ok((true, true))
+            } else {
+                Ok((false, false))
+            }
+        })?;
+        if updated {
             println!(
                 "Enabled taint-triggered auto-sandboxing (`auto_sandbox_on_taint: true`) in {}",
                 policy_path.display()
@@ -345,12 +477,7 @@ pub fn install_harness(
             if let Some(parent) = settings_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut doc: Value = if settings_path.exists() {
-                let raw = fs::read_to_string(&settings_path)?;
-                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-            } else {
-                json!({})
-            };
+            let mut doc = read_existing_json_or_default(&settings_path, || json!({}))?;
 
             let bin = resolve_hook_binary_shell(false);
             let pre_cmd = claude_pre_command(&bin, strict_flag);
@@ -370,7 +497,7 @@ pub fn install_harness(
             let added_post = ensure_claude_event(hooks, "PostToolUse", &post_cmd)?;
 
             if added_start || added_pre || added_post {
-                fs::write(&settings_path, serde_json::to_vec_pretty(&doc)?)?;
+                write_config_atomic(&settings_path, serde_json::to_vec_pretty(&doc)?, false)?;
                 println!(
                     "Installed Claude Code SessionStart + PreToolUse + PostToolUse hooks in {}",
                     settings_path.display()
@@ -384,8 +511,8 @@ pub fn install_harness(
 
             let cmds_dir = home.join(".claude").join("commands");
             fs::create_dir_all(&cmds_dir)?;
-            fs::write(cmds_dir.join("taint-review.md"), CLAUDE_CMD_REVIEW)?;
-            fs::write(cmds_dir.join("taint-setup.md"), CLAUDE_CMD_SETUP)?;
+            write_config_atomic(&cmds_dir.join("taint-review.md"), CLAUDE_CMD_REVIEW, false)?;
+            write_config_atomic(&cmds_dir.join("taint-setup.md"), CLAUDE_CMD_SETUP, false)?;
             println!(
                 "Installed /taint-review and /taint-setup slash commands in {}",
                 cmds_dir.display()
@@ -398,9 +525,11 @@ pub fn install_harness(
                 .join("plugins")
                 .join("agent-taint");
             fs::create_dir_all(&dir)?;
+            let _ = read_existing_json_or_default(&dir.join("plugin.json"), || json!({}))?;
+            let _ = read_existing_json_or_default(&dir.join("hooks.json"), || json!({}))?;
 
             let bin = resolve_hook_binary_shell(false);
-            let pre_cmd = format!("{bin} hook agy pre{strict_flag}");
+            let pre_cmd = agy_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook agy post");
             let start_cmd = format!("{bin} review --nudge");
 
@@ -444,20 +573,22 @@ pub fn install_harness(
                 }
             });
 
-            fs::write(
-                dir.join("plugin.json"),
+            write_config_atomic(
+                &dir.join("plugin.json"),
                 serde_json::to_vec_pretty(&plugin_json)?,
+                false,
             )?;
-            fs::write(
-                dir.join("hooks.json"),
+            write_config_atomic(
+                &dir.join("hooks.json"),
                 serde_json::to_vec_pretty(&hooks_json)?,
+                false,
             )?;
             let review_skill_dir = dir.join("skills").join("taint-review");
             let setup_skill_dir = dir.join("skills").join("taint-setup");
             fs::create_dir_all(&review_skill_dir)?;
             fs::create_dir_all(&setup_skill_dir)?;
-            fs::write(review_skill_dir.join("SKILL.md"), AGY_SKILL_REVIEW)?;
-            fs::write(setup_skill_dir.join("SKILL.md"), AGY_SKILL_SETUP)?;
+            write_config_atomic(&review_skill_dir.join("SKILL.md"), AGY_SKILL_REVIEW, false)?;
+            write_config_atomic(&setup_skill_dir.join("SKILL.md"), AGY_SKILL_SETUP, false)?;
             println!(
                 "Installed Antigravity native plugin (hooks + taint-review/taint-setup skills) in {}",
                 dir.display()
@@ -471,17 +602,28 @@ pub fn install_harness(
             let ts = format!(
                 r#"import {{ spawnSync }} from "node:child_process";
 import {{ existsSync }} from "node:fs";
+import {{ userInfo }} from "node:os";
 import {{ join }} from "node:path";
 
 const PINNED_BIN = {pinned_bin_json};
 
-function execAgentTaint(args: string[], cwd: string, input: string) {{
+function trustedHomeDir(): string | undefined {{
+  try {{
+    const h = userInfo().homedir;
+    return typeof h === "string" && h.length > 0 ? h : undefined;
+  }} catch {{
+    return undefined;
+  }}
+}}
+
+function execAgentTaint(args: string[], cwd: string | undefined, input: string) {{
   if (PINNED_BIN.startsWith("/") && existsSync(PINNED_BIN)) {{
     return spawnSync(PINNED_BIN, args, {{ cwd, input, encoding: "utf8" }});
   }}
   let res = spawnSync("agent-taint", args, {{ cwd, input, encoding: "utf8" }});
-  if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT" && process.env.HOME) {{
-    const fallback = join(process.env.HOME, ".cargo", "bin", "agent-taint");
+  const home = trustedHomeDir();
+  if (res.error && (res.error as NodeJS.ErrnoException).code === "ENOENT" && home) {{
+    const fallback = join(home, ".cargo", "bin", "agent-taint");
     if (existsSync(fallback)) {{
       res = spawnSync(fallback, args, {{ cwd, input, encoding: "utf8" }});
     }}
@@ -511,7 +653,8 @@ export default {{
       if (phase === "pre" && {strict}) {{
         args.push("--strict");
       }}
-      const res = execAgentTaint(args, directory, JSON.stringify({{ ...payload, directory }}));
+      const spawnCwd = existsSync(directory) ? directory : undefined;
+      const res = execAgentTaint(args, spawnCwd, JSON.stringify({{ ...payload, directory }}));
       if (res.error) {{
         if (phase === "pre") {{
           throw new Error(`agent-taint failed to run: ${{res.error.message}}`);
@@ -524,26 +667,26 @@ export default {{
       }}
     }};
 
-    ctx.tool.hook("execute.before", (event: any) => {{
+    ctx.tool.hook("execute.before", (event: any, output?: any) => {{
       runHook("pre", {{
-        sessionID: event?.sessionID,
-        tool: event?.tool,
-        args: event?.input,
+        sessionID: event?.sessionID ?? event?.sessionId,
+        tool: event?.tool ?? event?.toolName,
+        args: event?.input ?? output?.args ?? event?.args ?? null,
       }});
     }});
 
-    ctx.tool.hook("execute.after", (event: any) => {{
+    ctx.tool.hook("execute.after", (event: any, output?: any) => {{
       runHook("post", {{
-        sessionID: event?.sessionID,
-        tool: event?.tool,
-        args: event?.input,
+        sessionID: event?.sessionID ?? event?.sessionId,
+        tool: event?.tool ?? event?.toolName,
+        args: event?.input ?? output?.args ?? event?.args ?? null,
       }});
     }});
   }},
 }};
 "#
             );
-            fs::write(&plugin_path, ts)?;
+            write_config_atomic(&plugin_path, ts, false)?;
             println!(
                 "Installed OpenCode plugin (tool.execute.before + tool.execute.after) in {}",
                 plugin_path.display()
@@ -554,12 +697,7 @@ export default {{
             if let Some(parent) = hooks_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut doc: Value = if hooks_path.exists() {
-                let raw = fs::read_to_string(&hooks_path)?;
-                serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "version": 1 }))
-            } else {
-                json!({ "version": 1 })
-            };
+            let mut doc = read_existing_json_or_default(&hooks_path, || json!({ "version": 1 }))?;
             let root = doc
                 .as_object_mut()
                 .context("~/.cursor/hooks.json must be a JSON object")?;
@@ -574,47 +712,10 @@ export default {{
             let pre_cmd = format!("{bin} hook cursor pre{strict_flag}");
             let post_cmd = format!("{bin} hook cursor post");
 
-            let upsert = |hooks: &mut serde_json::Map<String, Value>,
-                          event: &str,
-                          cmd: &str,
-                          fail_closed: bool|
-             -> Result<bool> {
-                let arr = hooks
-                    .entry(event)
-                    .or_insert_with(|| json!([]))
-                    .as_array_mut()
-                    .with_context(|| format!("hooks.{event} must be a JSON array"))?;
-                for item in arr.iter_mut() {
-                    if item
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_agent_taint_hook_cmd)
-                    {
-                        let mut changed = false;
-                        if item.get("command").and_then(Value::as_str) != Some(cmd) {
-                            item["command"] = json!(cmd);
-                            changed = true;
-                        }
-                        if fail_closed && item.get("failClosed").and_then(Value::as_bool) != Some(true)
-                        {
-                            item["failClosed"] = json!(true);
-                            changed = true;
-                        }
-                        return Ok(changed);
-                    }
-                }
-                let mut obj = json!({ "command": cmd });
-                if fail_closed {
-                    obj["failClosed"] = json!(true);
-                }
-                arr.push(obj);
-                Ok(true)
-            };
-
-            let added_pre = upsert(hooks, "preToolUse", &pre_cmd, true)?;
-            let added_post = upsert(hooks, "postToolUse", &post_cmd, false)?;
+            let added_pre = ensure_cursor_event(hooks, "preToolUse", &pre_cmd, true)?;
+            let added_post = ensure_cursor_event(hooks, "postToolUse", &post_cmd, false)?;
             if added_pre || added_post {
-                fs::write(&hooks_path, serde_json::to_vec_pretty(&doc)?)?;
+                write_config_atomic(&hooks_path, serde_json::to_vec_pretty(&doc)?, false)?;
                 println!(
                     "Installed Cursor preToolUse (failClosed) + postToolUse hooks in {}",
                     hooks_path.display()
@@ -630,8 +731,9 @@ export default {{
             let dir = home.join(".copilot").join("hooks");
             fs::create_dir_all(&dir)?;
             let hooks_path = dir.join("agent-taint.json");
+            let _ = read_existing_json_or_default(&hooks_path, || json!({ "version": 1 }))?;
             let bin = resolve_hook_binary_shell(false);
-            let pre_cmd = format!("{bin} hook vscode pre{strict_flag}");
+            let pre_cmd = vscode_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook vscode post");
             let doc = json!({
                 "version": 1,
@@ -652,7 +754,7 @@ export default {{
                     ]
                 }
             });
-            fs::write(&hooks_path, serde_json::to_vec_pretty(&doc)?)?;
+            write_config_atomic(&hooks_path, serde_json::to_vec_pretty(&doc)?, false)?;
             println!(
                 "Installed VS Code / Copilot preToolUse + postToolUse hooks in {}",
                 hooks_path.display()
@@ -663,16 +765,9 @@ export default {{
             if let Some(parent) = hooks_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut doc: Value = if hooks_path.exists() {
-                let raw = fs::read_to_string(&hooks_path)?;
-                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-            } else {
-                json!({})
-            };
+            let mut doc = read_existing_json_or_default(&hooks_path, || json!({}))?;
             let bin = resolve_hook_binary_shell(false);
-            let pre_cmd = format!(
-                "{bin} hook codex pre{strict_flag}; s=$?; [ $s -eq 0 ] || {{ [ $s -eq 2 ] || echo \"agent-taint: guard failed (exit $s), blocking\" >&2; exit 2; }}"
-            );
+            let pre_cmd = codex_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook codex post");
             let hooks = doc
                 .as_object_mut()
@@ -684,7 +779,7 @@ export default {{
             let added_pre = ensure_claude_event(hooks, "PreToolUse", &pre_cmd)?;
             let added_post = ensure_claude_event(hooks, "PostToolUse", &post_cmd)?;
             if added_pre || added_post {
-                fs::write(&hooks_path, serde_json::to_vec_pretty(&doc)?)?;
+                write_config_atomic(&hooks_path, serde_json::to_vec_pretty(&doc)?, false)?;
                 println!(
                     "Installed Codex CLI PreToolUse (fail-closed) + PostToolUse hooks in {}",
                     hooks_path.display()
@@ -701,14 +796,9 @@ export default {{
             if let Some(parent) = settings_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut doc: Value = if settings_path.exists() {
-                let raw = fs::read_to_string(&settings_path)?;
-                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-            } else {
-                json!({})
-            };
+            let mut doc = read_existing_json_or_default(&settings_path, || json!({}))?;
             let bin = resolve_hook_binary_shell(false);
-            let pre_cmd = format!("{bin} hook gemini pre{strict_flag}");
+            let pre_cmd = gemini_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook gemini post");
             let hooks = doc
                 .as_object_mut()
@@ -720,7 +810,7 @@ export default {{
             let added_pre = ensure_claude_event(hooks, "BeforeTool", &pre_cmd)?;
             let added_post = ensure_claude_event(hooks, "AfterTool", &post_cmd)?;
             if added_pre || added_post {
-                fs::write(&settings_path, serde_json::to_vec_pretty(&doc)?)?;
+                write_config_atomic(&settings_path, serde_json::to_vec_pretty(&doc)?, false)?;
                 println!(
                     "Installed Gemini CLI BeforeTool + AfterTool hooks in {}",
                     settings_path.display()
@@ -773,124 +863,91 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
     println!("\n{}", st.bold("agent-taint guided setup"));
     let report = discover_local()?;
     let is_first_run = !policy_path.exists();
-    let mut pol = load_policy(policy_path)?;
-    let mut changed = is_first_run;
+    // Read effective policy only as a read-only view for prompt defaults and filtering;
+    // all mutations below go through `update_policy` so `fleet-policy.json` is never baked into local `policy.json`.
+    let view_pol = load_policy(policy_path)?;
 
     // 1. Mode & enforcement decisions
     println!("\n{} {}", st.cyan("[1/4]"), st.bold("Enforcement mode & decisions"));
     let default_audit = if is_first_run {
         true
     } else {
-        pol.effective_mode() == crate::policy::PolicyMode::Audit
+        view_pol.effective_mode() == PolicyMode::Audit
     };
     let audit_mode = prompt_yes_no(
         "  Start in audit (learn) mode first (logs without blocking until you run `agent-taint review -i`)?",
         default_audit,
     )?;
-    if audit_mode && pol.effective_mode() != crate::policy::PolicyMode::Audit {
-        pol.set_mode(crate::policy::PolicyMode::Audit);
-        changed = true;
-    } else if !audit_mode && pol.effective_mode() == crate::policy::PolicyMode::Audit {
-        pol.set_mode(crate::policy::PolicyMode::Enforce);
-        changed = true;
-    }
 
     let strict_shell = prompt_yes_no(
         "  Enable strict_shell globally (default-deny shell commands when tainted; only allow_commands run)?",
-        pol.strict_shell,
+        view_pol.strict_shell,
     )?;
-    if pol.strict_shell != strict_shell {
-        pol.strict_shell = strict_shell;
-        changed = true;
-    }
 
     let ask_push = prompt_yes_no(
         "  Ask for confirmation on `git push` / `gh pr|issue` when tainted (No = hard deny)?",
-        pol.ask_on_git_push,
+        view_pol.ask_on_git_push,
     )?;
-    if pol.ask_on_git_push != ask_push {
-        pol.ask_on_git_push = ask_push;
-        changed = true;
-    }
 
     // 2. Folders & per-project profiles
     println!("\n{} {}", st.cyan("[2/4]"), st.bold("Folders & project boundaries (supports ~/ and * / ** globs)"));
     let untrusted_input = prompt_line(
         "  Untrusted folders that always start tainted (e.g. /tmp/*,~/Downloads/**, or Enter to skip): ",
     )?;
-    if !untrusted_input.is_empty() {
-        for raw in untrusted_input.split(',') {
-            let p = raw.trim().to_string();
-            if !p.is_empty() && !pol.untrusted_repos.contains(&p) {
-                pol.untrusted_repos.push(p);
-                changed = true;
-            }
-        }
-    }
+    let added_untrusted: Vec<String> = untrusted_input
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let strict_folders = prompt_line(
         "  High-security / work folders to lock down with a repo_profile (e.g. ~/work/prod/**, or Enter to skip): ",
     )?;
-    if !strict_folders.is_empty() {
-        let deny_net = prompt_yes_no(
+    let strict_folder_list: Vec<String> = strict_folders
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let deny_net = if !strict_folder_list.is_empty() {
+        prompt_yes_no(
             "  Deny all network egress when tainted inside those folder(s)?",
             false,
-        )?;
-        for raw in strict_folders.split(',') {
-            let p = raw.trim().to_string();
-            if !p.is_empty() {
-                let entry = pol
-                    .repo_profiles
-                    .entry(p)
-                    .or_insert_with(RepoProfile::default);
-                entry.strict_shell = Some(true);
-                if deny_net {
-                    entry.deny_network = true;
-                }
-                changed = true;
-            }
-        }
-    }
+        )?
+    } else {
+        false
+    };
 
     // 3. Discovered MCP servers
     println!("\n{} {}", st.cyan("[3/4]"), st.bold("MCP servers & network allowlists"));
-    let new_mcps: Vec<&String> = report
+    let new_mcps: Vec<String> = report
         .local_mcps
         .iter()
         .filter(|m| {
-            !pol.trusted_mcp_prefixes
+            !view_pol
+                .trusted_mcp_prefixes
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(m))
         })
+        .cloned()
         .collect();
-    if !new_mcps.is_empty() {
-        println!(
-            "  Local stdio MCP servers found: {}",
-            new_mcps
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        if prompt_yes_no(
+    let trust_mcps = if !new_mcps.is_empty() {
+        println!("  Local stdio MCP servers found: {}", new_mcps.join(", "));
+        prompt_yes_no(
             "  Trust these local stdio MCP servers so they don't taint sessions?",
             false,
-        )? {
-            for m in new_mcps {
-                pol.trusted_mcp_prefixes.push(m.clone());
-            }
-            changed = true;
-        }
+        )?
     } else {
         println!("  No new local stdio MCP servers discovered.");
-    }
+        false
+    };
 
-    let new_hosts: Vec<&String> = report
+    let new_hosts: Vec<String> = report
         .ssh_hosts
         .iter()
-        .filter(|h| !pol.allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(h)))
+        .filter(|h| !view_pol.allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(h)))
+        .cloned()
         .collect();
-    if !new_hosts.is_empty() {
+    let allow_ssh_hosts = if !new_hosts.is_empty() {
         println!(
             "  SSH hosts found in ~/.ssh/config ({}): {}",
             new_hosts.len(),
@@ -901,36 +958,91 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        if prompt_yes_no("  Allow these SSH hosts globally even in tainted sessions?", false)? {
-            for h in new_hosts {
-                pol.allowed_hosts.push(h.clone());
-            }
-            changed = true;
-        }
-    }
+        prompt_yes_no("  Allow these SSH hosts globally even in tainted sessions?", false)?
+    } else {
+        false
+    };
 
     // 4. Optional gh api prefixes
     println!("\n{} {}", st.cyan("[4/4]"), st.bold("GitHub API allowlist"));
     let gh_input = prompt_line(
         "  Optional read-only `gh api` prefixes to allow (e.g. repos/myorg/,orgs/myorg/, or Enter to skip): ",
     )?;
-    if !gh_input.is_empty() {
-        for raw in gh_input.split(',') {
-            let clean = raw.trim().trim_start_matches('/').to_ascii_lowercase();
-            if !clean.is_empty()
-                && !pol
-                    .allowed_gh_api_prefixes
-                    .iter()
-                    .any(|p| p.trim_start_matches('/').eq_ignore_ascii_case(&clean))
-            {
-                pol.allowed_gh_api_prefixes.push(clean);
+    let added_gh: Vec<String> = gh_input
+        .split(',')
+        .map(|raw| raw.trim().trim_start_matches('/').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let saved = update_policy(policy_path, |pol| {
+        let mut changed = is_first_run;
+
+        if audit_mode && pol.effective_mode() != PolicyMode::Audit {
+            pol.set_mode(PolicyMode::Audit);
+            changed = true;
+        } else if !audit_mode && pol.effective_mode() == PolicyMode::Audit {
+            pol.set_mode(PolicyMode::Enforce);
+            changed = true;
+        }
+        if pol.strict_shell != strict_shell {
+            pol.strict_shell = strict_shell;
+            changed = true;
+        }
+        if pol.ask_on_git_push != ask_push {
+            pol.ask_on_git_push = ask_push;
+            changed = true;
+        }
+        for p in &added_untrusted {
+            if !pol.untrusted_repos.contains(p) {
+                pol.untrusted_repos.push(p.clone());
                 changed = true;
             }
         }
-    }
+        for p in &strict_folder_list {
+            let entry = pol
+                .repo_profiles
+                .entry(p.clone())
+                .or_insert_with(RepoProfile::default);
+            entry.strict_shell = Some(true);
+            if deny_net {
+                entry.deny_network = true;
+            }
+            changed = true;
+        }
+        if trust_mcps {
+            for m in &new_mcps {
+                if !pol
+                    .trusted_mcp_prefixes
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(m))
+                {
+                    pol.trusted_mcp_prefixes.push(m.clone());
+                    changed = true;
+                }
+            }
+        }
+        if allow_ssh_hosts {
+            for h in &new_hosts {
+                if !pol.allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(h)) {
+                    pol.allowed_hosts.push(h.clone());
+                    changed = true;
+                }
+            }
+        }
+        for clean in &added_gh {
+            if !pol
+                .allowed_gh_api_prefixes
+                .iter()
+                .any(|p| p.trim_start_matches('/').eq_ignore_ascii_case(clean))
+            {
+                pol.allowed_gh_api_prefixes.push(clean.clone());
+                changed = true;
+            }
+        }
+        Ok((changed, changed))
+    })?;
 
-    if changed {
-        save_policy(policy_path, &pol)?;
+    if saved {
         println!("\n{} Saved policy to {}", st.ok(), st.dim(&policy_path.display().to_string()));
     }
     println!(
@@ -975,6 +1087,109 @@ mod tests {
         assert_eq!(written["companyPolicy"], json!("keep-me"));
         assert_eq!(written["allowManagedHooksOnly"], json!(true));
         assert!(written["hooks"]["PreToolUse"].is_array());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_or_jsonc_existing_settings_fail_closed_without_wiping_file() {
+        let dir = std::env::temp_dir().join(format!("agent-taint-jsonc-inst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("managed-settings.json");
+        let original = "// enterprise JSONC comment\n{\"companyPolicy\": true}\n";
+        fs::write(&out, original).unwrap();
+
+        let res = install_system_managed(Harness::Claude, false, Some(&out));
+        assert!(res.is_err(), "JSONC / invalid JSON must not be silently overwritten");
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            original,
+            "existing malformed/JSONC file must remain untouched"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_system_managed_merges_existing_hooks_and_pre_wrappers_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("agent-taint-cur-sys-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cursor_out = dir.join("cursor-hooks.json");
+        fs::write(
+            &cursor_out,
+            r#"{"version":1,"enterpriseKey":"preserve","hooks":{"preToolUse":[{"command":"corp-audit pre"}]}}"#,
+        )
+        .unwrap();
+
+        install_system_managed(Harness::Cursor, true, Some(&cursor_out)).unwrap();
+        let written: Value = serde_json::from_str(&fs::read_to_string(&cursor_out).unwrap()).unwrap();
+        assert_eq!(written["enterpriseKey"], json!("preserve"));
+        let pre_arr = written["hooks"]["preToolUse"].as_array().unwrap();
+        assert_eq!(pre_arr.len(), 2, "must merge alongside existing preToolUse hook");
+        assert_eq!(pre_arr[0]["command"], json!("corp-audit pre"));
+        assert!(
+            pre_arr[1]["command"]
+                .as_str()
+                .unwrap()
+                .contains("hook cursor pre --strict")
+        );
+        assert_eq!(pre_arr[1]["failClosed"], json!(true));
+
+        let vscode_out = dir.join("vscode-hooks.json");
+        install_system_managed(Harness::Vscode, true, Some(&vscode_out)).unwrap();
+        let vs_doc: Value = serde_json::from_str(&fs::read_to_string(&vscode_out).unwrap()).unwrap();
+        let vs_pre = vs_doc["hooks"]["preToolUse"][0]["bash"].as_str().unwrap();
+        assert!(vs_pre.contains("hook vscode pre --strict"));
+        assert!(vs_pre.contains("exit 2"));
+
+        let gem_pre = gemini_pre_command("agent-taint", " --strict");
+        assert!(gem_pre.contains("hook gemini pre --strict"));
+        assert!(gem_pre.contains("exit 2"));
+
+        let agy_pre = agy_pre_command("agent-taint", "");
+        assert!(agy_pre.contains(r#"{"decision":"deny","reason":"agent-taint guard failed"}"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_update_via_update_policy_does_not_bake_fleet_policy_or_bypass_cloud_agent_lock() {
+        let dir = std::env::temp_dir().join(format!("agent-taint-inst-pol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("policy.json");
+        let fleet_path = dir.join("fleet-policy.json");
+        fs::write(
+            &fleet_path,
+            serde_json::to_vec(&json!({
+                "mode": "enforce",
+                "allowed_hosts": ["fleet-only.corp.internal"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        update_policy(&policy_path, |pol| {
+            pol.auto_sandbox_on_taint = true;
+            Ok((true, ()))
+        })
+        .unwrap();
+
+        let local_raw: Value =
+            serde_json::from_str(&fs::read_to_string(&policy_path).unwrap()).unwrap();
+        assert_eq!(local_raw["auto_sandbox_on_taint"], json!(true));
+        let local_hosts = local_raw["allowed_hosts"].as_array().unwrap();
+        assert!(
+            !local_hosts.contains(&json!("fleet-only.corp.internal")),
+            "fleet-policy hosts must never be baked into local policy.json"
+        );
+
+        // Cloud-managed standalone agent (`kind: "agent"`) must reject local setup/install policy mutations.
+        fs::write(dir.join("cloud.json"), r#"{"kind":"agent"}"#).unwrap();
+        assert!(run_interactive_setup(&policy_path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

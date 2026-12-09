@@ -1,5 +1,6 @@
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -79,7 +80,8 @@ impl SessionState {
     }
     /// Consume one unexpired remote grant for this blocked call, pruning expired grants. A grant covers a call
     /// only when all of what the operator approved matches: the same tool, a rule that is a meaningful part of
-    /// the block reason (not empty, not a wildcard), and the same target when the grant names one.
+    /// the normalized block reason (not empty, not a wildcard or generic boilerplate, and never overriding
+    /// persistence or guard/self-tamper hard denies), and the same target when the grant names one.
     pub fn consume_matching_grant(
         &mut self,
         tool: &str,
@@ -89,14 +91,18 @@ impl SessionState {
     ) -> bool {
         const MIN_RULE_LEN: usize = 6;
         self.approved_grants.retain(|g| g.exp_unix > now);
-        let reason_l = reason.to_ascii_lowercase();
+        let core_reason = normalize_grant_reason(reason);
+        if core_reason.is_empty() || is_non_overridable_deny_reason(&core_reason) {
+            return false;
+        }
         if let Some(pos) = self.approved_grants.iter().position(|g| {
             let rule = g.rule.trim().to_ascii_lowercase();
             let grant_target = g.target.trim();
             !g.tool.is_empty()
                 && g.tool.eq_ignore_ascii_case(tool)
                 && rule.len() >= MIN_RULE_LEN
-                && reason_l.contains(&rule)
+                && !is_generic_grant_rule(&rule)
+                && core_reason.contains(&rule)
                 && (grant_target.is_empty()
                     || grant_target == "-"
                     || target.is_some_and(|t| t.eq_ignore_ascii_case(grant_target)))
@@ -106,6 +112,80 @@ impl SessionState {
         }
         false
     }
+}
+
+fn normalize_grant_reason(reason: &str) -> String {
+    let lower = reason.trim().to_ascii_lowercase();
+    let mut s = lower.as_str();
+    for prefix in [
+        "agent-taint: blocked ",
+        "agent-taint (confirm): ",
+        "agent-taint (strict): ",
+        "agent-taint: ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    for marker in [
+        " (session ",
+        " (guard mode",
+        " (working inside untrusted repo ",
+        " (clear with ",
+    ] {
+        if let Some(idx) = s.find(marker) {
+            s = &s[..idx];
+        }
+    }
+    s = s.trim();
+    if s.starts_with('(') && s.ends_with(')') && s.len() > 2 {
+        s = s[1..s.len() - 1].trim();
+    }
+    s.to_string()
+}
+
+fn is_generic_grant_rule(rule: &str) -> bool {
+    let trimmed = rule
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "blocked"
+            | "tainted"
+            | "session"
+            | "agent-taint"
+            | "untrusted"
+            | "policy"
+            | "confirm"
+            | "confirmation"
+            | "tainted session"
+            | "in tainted session"
+            | "blocked in tainted session"
+            | "by policy"
+            | "blocked by policy"
+            | "requires confirmation"
+            | "untrusted repo"
+            | "in untrusted repo"
+    )
+}
+
+fn is_non_overridable_deny_reason(core_reason: &str) -> bool {
+    core_reason.contains("persistence")
+        || core_reason.contains("crontab")
+        || core_reason.contains("self-tamper")
+        || core_reason.contains("guard")
+        || core_reason.contains("agent-gate")
+        || core_reason.contains("clearing session taint")
+        || core_reason.contains("changing agent-taint mode")
+        || core_reason.contains("expanding agent-taint allowlist")
+        || core_reason.contains("modifying agent-taint")
+        || core_reason.contains("installing or removing agent-taint")
+        || core_reason.contains("removing untrusted repo")
+        || core_reason.contains("applying discovered allowlists")
 }
 
 pub fn now_unix() -> u64 {
@@ -187,7 +267,8 @@ fn canonicalize_with_nonexistent_tail(path: &Path) -> PathBuf {
 
 /// Rejects relative paths, paths outside the user's trusted home directory, paths inside or equal
 /// to the current working directory (when `cwd` is a subdirectory of home), and existing paths
-/// that are not owned by the current UID or are world-writable.
+/// (or their deepest existing ancestor within `trusted_home`) that are not owned by the current UID
+/// or are world-writable.
 pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Option<&Path>) -> bool {
     if !candidate.is_absolute() {
         return false;
@@ -199,7 +280,7 @@ pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Optio
     {
         return false;
     }
-    let norm_home = fs::canonicalize(trusted_home).unwrap_or_else(|_| trusted_home.to_path_buf());
+    let norm_home = canonicalize_with_nonexistent_tail(trusted_home);
     let norm_cand = canonicalize_with_nonexistent_tail(candidate);
 
     // Must live inside the user's trusted home directory (blocks `/tmp/evil`, `/var/tmp/...`, etc.).
@@ -210,18 +291,29 @@ pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Optio
     // Reject if the override points inside the current working directory (e.g., an untrusted repo
     // setting `XDG_CONFIG_HOME=$PWD/.evil`), unless cwd itself is the user's home directory.
     if let Some(cwd_path) = cwd {
-        let norm_cwd = fs::canonicalize(cwd_path).unwrap_or_else(|_| cwd_path.to_path_buf());
+        let norm_cwd = canonicalize_with_nonexistent_tail(cwd_path);
         if norm_cwd != norm_home && (norm_cand == norm_cwd || norm_cand.starts_with(&norm_cwd)) {
             return false;
         }
     }
 
-    // If the path already exists on disk, verify ownership and non-world-writable permissions.
+    // Walk up from `norm_cand` to its deepest existing ancestor (bounded by `norm_home` when
+    // `trusted_home` is synthetic in unit tests) and verify ownership + non-world-writable mode.
     #[cfg(unix)]
-    if let Ok(meta) = fs::metadata(&norm_cand) {
+    {
         let uid = unsafe { libc::getuid() };
-        if meta.uid() != uid || (meta.mode() & 0o002) != 0 {
-            return false;
+        let mut cur: Option<&Path> = Some(norm_cand.as_path());
+        while let Some(p) = cur {
+            if !p.starts_with(&norm_home) {
+                break;
+            }
+            if let Ok(meta) = fs::metadata(p) {
+                if meta.uid() != uid || (meta.mode() & 0o002) != 0 {
+                    return false;
+                }
+                break;
+            }
+            cur = p.parent();
         }
     }
 
@@ -235,8 +327,9 @@ pub fn default_state_dir() -> Result<PathBuf> {
         && !xdg.is_empty()
     {
         let p = PathBuf::from(&xdg);
-        if is_trusted_xdg_override(&p, &home, cwd.as_deref()) {
-            return Ok(p.join("agent-taint").join("sessions"));
+        let at_dir = p.join("agent-taint");
+        if is_trusted_xdg_override(&at_dir, &home, cwd.as_deref()) {
+            return Ok(at_dir.join("sessions"));
         }
     }
     Ok(home.join(".cache").join("agent-taint").join("sessions"))
@@ -292,8 +385,8 @@ pub fn load_session(state_dir: &Path, session_id: &str) -> SessionState {
         Err(_) => return tainted_unreadable(fresh),
     };
     match serde_json::from_slice::<SessionState>(&bytes) {
-        Ok(state) => state,
-        Err(_) => tainted_unreadable(fresh),
+        Ok(state) if state.session_id == session_id => state,
+        Ok(_) | Err(_) => tainted_unreadable(fresh),
     }
 }
 
@@ -319,6 +412,7 @@ pub fn lock_session(state_dir: &Path, session_id: &str) -> Option<fs::File> {
         .read(true)
         .write(true)
         .truncate(false)
+        .mode(0o600)
         .open(path)
         .ok()?;
     file.lock().ok()?;
@@ -339,8 +433,17 @@ pub fn save_session(state_dir: &Path, state: &SessionState) -> Result<()> {
         std::process::id()
     ));
     let data = serde_json::to_vec_pretty(state)?;
-    fs::write(&tmp, data).with_context(|| format!("writing {}", tmp.display()))?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("opening {}", tmp.display()))?;
+    f.write_all(&data)
+        .with_context(|| format!("writing {}", tmp.display()))?;
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    drop(f);
     fs::rename(&tmp, &path)
         .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
     Ok(())
@@ -584,6 +687,133 @@ mod tests {
             Path::new("/home/alice/../bob/.config"),
             home,
             Some(repo)
+        ));
+    }
+
+    #[test]
+    fn mismatched_session_id_loads_as_tainted_and_file_mode_is_0600() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-mismatch-state-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let clean_other = SessionState {
+            session_id: "sess-other".into(),
+            tainted: false,
+            ..Default::default()
+        };
+        save_session(&dir, &clean_other).unwrap();
+        let saved_path = session_file_path(&dir, "sess-other");
+        let mode = fs::metadata(&saved_path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "session file must be created with 0600 permissions");
+
+        // Copy clean_other's JSON onto sess-target's path: mismatched session_id must fail closed as tainted.
+        let target_path = session_file_path(&dir, "sess-target");
+        fs::copy(&saved_path, &target_path).unwrap();
+        let loaded = load_session(&dir, "sess-target");
+        assert!(loaded.tainted, "mismatched session_id must fail closed as tainted");
+        assert_eq!(loaded.session_id, "sess-target");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xdg_override_checks_deepest_existing_ancestor_permissions_and_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "agent-taint-xdg-anc-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real_home = base.join("real-home");
+        let link_home = base.join("link-home");
+        let ww_cache = real_home.join("world-writable-cache");
+        fs::create_dir_all(&ww_cache).unwrap();
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+
+        // World-writable ancestor rejected even when `agent-taint` child dir does not exist yet.
+        fs::set_permissions(&ww_cache, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!is_trusted_xdg_override(
+            &ww_cache.join("agent-taint"),
+            &link_home,
+            None
+        ));
+
+        // Tightening ancestor to 0700 allows it, even when trusted_home is passed via symlink.
+        fs::set_permissions(&ww_cache, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_trusted_xdg_override(
+            &link_home.join("world-writable-cache").join("agent-taint"),
+            &link_home,
+            Some(&link_home.join("repo"))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn consume_matching_grant_rejects_boilerplate_and_non_overridable_denies() {
+        let mut s = SessionState {
+            session_id: "s1".into(),
+            tainted: true,
+            ..Default::default()
+        };
+        for generic in ["blocked", "tainted", "session", "agent-taint", "tainted session"] {
+            s.approved_grants.push(ApprovedGrant {
+                tool: "Bash".into(),
+                rule: generic.into(),
+                target: String::new(),
+                exp_unix: 9999,
+                nonce: format!("n-{generic}"),
+            });
+        }
+        let egress_reason = "agent-taint: BLOCKED (network egress (`curl`) to untrusted host `evil.example` blocked in tainted session) (session `s1` tainted via `WebFetch` [1 event(s)])";
+        assert!(
+            !s.consume_matching_grant("Bash", egress_reason, Some("evil.example"), 1000),
+            "generic boilerplate rules must never match"
+        );
+
+        // Hard denies for persistence and guard/self-tamper can never be overridden by allow_once grants.
+        s.approved_grants.clear();
+        s.approved_grants.push(ApprovedGrant {
+            tool: "Write".into(),
+            rule: "write to persistence".into(),
+            target: String::new(),
+            exp_unix: 9999,
+            nonce: "n-persist".into(),
+        });
+        assert!(!s.consume_matching_grant(
+            "Write",
+            "agent-taint: BLOCKED write to persistence/agent config `/home/u/.bashrc` (session `s1` tainted)",
+            None,
+            1000
+        ));
+
+        s.approved_grants.push(ApprovedGrant {
+            tool: "Bash".into(),
+            rule: "changing agent-taint mode".into(),
+            target: String::new(),
+            exp_unix: 9999,
+            nonce: "n-tamper".into(),
+        });
+        assert!(!s.consume_matching_grant(
+            "Bash",
+            "agent-taint: changing agent-taint mode requires confirmation",
+            None,
+            1000
+        ));
+
+        // Legitimate specific grant matches normalized reason (including in guard mode).
+        s.approved_grants.push(ApprovedGrant {
+            tool: "Bash".into(),
+            rule: "network egress".into(),
+            target: "evil.example".into(),
+            exp_unix: 9999,
+            nonce: "n-legit".into(),
+        });
+        assert!(s.consume_matching_grant(
+            "Bash",
+            "agent-taint: BLOCKED (network egress (`curl`) to untrusted host `evil.example` blocked by policy) (guard mode — stateless policy, applies even when untainted)",
+            Some("evil.example"),
+            1000
         ));
     }
 }

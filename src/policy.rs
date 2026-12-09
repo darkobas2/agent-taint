@@ -684,9 +684,19 @@ impl Policy {
 
     /// Resolve the effective policy for a given working directory by cumulatively folding all
     /// matching entries from `repo_profiles` from least-specific to most-specific (by expanded
-    /// path length, with exact/prefix matches outranking glob wildcards of equal base length).
-    /// Profiles live only in user policy.json, never inside the repo itself.
+    /// path length, with exact/prefix matches outranking glob wildcards of equal base length),
+    /// followed by cryptographically verified `agent-gate` permission manifests (`approved.json`
+    /// or `org-pins.json` + live BLAKE3 file integrity) when the repo is not marked untrusted.
     pub fn effective_for_cwd(&self, cwd: Option<&str>) -> std::borrow::Cow<'_, Policy> {
+        self.effective_for_cwd_and_skills(cwd, &[])
+    }
+
+    /// Resolve the effective policy for `cwd` and active session skills/subagents (`scope: skill`).
+    pub fn effective_for_cwd_and_skills(
+        &self,
+        cwd: Option<&str>,
+        active_skills: &[String],
+    ) -> std::borrow::Cow<'_, Policy> {
         let Some(cwd) = cwd else {
             return std::borrow::Cow::Borrowed(self);
         };
@@ -696,93 +706,139 @@ impl Policy {
             .filter(|(repo, _)| path_pattern_matches_cwd(repo, cwd))
             .collect();
 
-        if matched.is_empty() {
-            return std::borrow::Cow::Borrowed(self);
-        }
-
-        matched.sort_by(|(a, _), (b, _)| {
-            let ea = expand_tilde_path(a);
-            let eb = expand_tilde_path(b);
-            let ta = ea
-                .trim_end_matches('/')
-                .trim_end_matches("/**")
-                .trim_end_matches("/*");
-            let tb = eb
-                .trim_end_matches('/')
-                .trim_end_matches("/**")
-                .trim_end_matches("/*");
-            let exact_a = !ea.contains('*') && !ea.contains('?');
-            let exact_b = !eb.contains('*') && !eb.contains('?');
-            (ta.len(), exact_a, ea.len(), *a).cmp(&(tb.len(), exact_b, eb.len(), *b))
-        });
-
-        let mut eff = self.clone();
+        let mut owned_eff: Option<Policy> = None;
         let mut network_denied = false;
-        for (repo, profile) in matched {
-            if profile.untrusted && !eff.untrusted_repos.contains(repo) {
-                eff.untrusted_repos.push(repo.clone());
+
+        if !matched.is_empty() {
+            matched.sort_by(|(a, _), (b, _)| {
+                let ea = expand_tilde_path(a);
+                let eb = expand_tilde_path(b);
+                let ta = ea
+                    .trim_end_matches('/')
+                    .trim_end_matches("/**")
+                    .trim_end_matches("/*");
+                let tb = eb
+                    .trim_end_matches('/')
+                    .trim_end_matches("/**")
+                    .trim_end_matches("/*");
+                let exact_a = !ea.contains('*') && !ea.contains('?');
+                let exact_b = !eb.contains('*') && !eb.contains('?');
+                (ta.len(), exact_a, ea.len(), *a).cmp(&(tb.len(), exact_b, eb.len(), *b))
+            });
+
+            let mut eff = self.clone();
+            for (repo, profile) in matched {
+                if profile.untrusted && !eff.untrusted_repos.contains(repo) {
+                    eff.untrusted_repos.push(repo.clone());
+                }
+                if let Some(strict) = profile.strict_shell {
+                    eff.strict_shell = strict;
+                }
+                if profile.deny_network {
+                    network_denied = true;
+                    eff.allowed_hosts.clear();
+                    eff.allowed_gh_api_prefixes.clear();
+                } else if !network_denied {
+                    for h in &profile.allowed_hosts {
+                        if !eff.allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                            eff.allowed_hosts.push(h.clone());
+                        }
+                    }
+                    for p in &profile.allowed_gh_api_prefixes {
+                        if !eff
+                            .allowed_gh_api_prefixes
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(p))
+                        {
+                            eff.allowed_gh_api_prefixes.push(p.clone());
+                        }
+                    }
+                }
+                for m in &profile.trusted_mcp_prefixes {
+                    if !eff
+                        .trusted_mcp_prefixes
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(m))
+                    {
+                        eff.trusted_mcp_prefixes.push(m.clone());
+                    }
+                }
+                for c in &profile.deny_commands {
+                    if !eff.deny_commands.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                        eff.deny_commands.push(c.clone());
+                    }
+                }
+                for c in &profile.ask_commands {
+                    if !eff.ask_commands.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                        eff.ask_commands.push(c.clone());
+                    }
+                }
+                if !profile.skip_ask_commands.is_empty() {
+                    eff.ask_commands.retain(|c| {
+                        !profile
+                            .skip_ask_commands
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(c))
+                    });
+                }
+                for c in &profile.allow_commands {
+                    if !eff.allow_commands.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                        eff.allow_commands.push(c.clone());
+                    }
+                }
             }
-            if let Some(strict) = profile.strict_shell {
-                eff.strict_shell = strict;
-            }
-            if profile.deny_network {
-                network_denied = true;
+            if network_denied {
                 eff.allowed_hosts.clear();
                 eff.allowed_gh_api_prefixes.clear();
-            } else if !network_denied {
-                for h in &profile.allowed_hosts {
-                    if !eff.allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
-                        eff.allowed_hosts.push(h.clone());
+            }
+            owned_eff = Some(eff);
+        }
+
+        let is_untrusted = {
+            let cur = owned_eff.as_ref().unwrap_or(self);
+            cwd_is_untrusted_repo(Some(cwd), cur).is_some()
+        };
+        if !is_untrusted {
+            let gate = crate::gate_grants::resolve_verified_grants(cwd, active_skills);
+            if !gate.is_empty() {
+                let eff = owned_eff.get_or_insert_with(|| self.clone());
+                if !network_denied {
+                    for h in gate.destinations {
+                        if !eff.allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+                            eff.allowed_hosts.push(h);
+                        }
+                    }
+                    for p in gate.gh_api {
+                        if !eff
+                            .allowed_gh_api_prefixes
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&p))
+                        {
+                            eff.allowed_gh_api_prefixes.push(p);
+                        }
                     }
                 }
-                for p in &profile.allowed_gh_api_prefixes {
+                for m in gate.mcps {
                     if !eff
-                        .allowed_gh_api_prefixes
+                        .trusted_mcp_prefixes
                         .iter()
-                        .any(|x| x.eq_ignore_ascii_case(p))
+                        .any(|x| x.eq_ignore_ascii_case(&m))
                     {
-                        eff.allowed_gh_api_prefixes.push(p.clone());
+                        eff.trusted_mcp_prefixes.push(m);
+                    }
+                }
+                for c in gate.tools {
+                    if !eff.allow_commands.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
+                        eff.allow_commands.push(c);
                     }
                 }
             }
-            for m in &profile.trusted_mcp_prefixes {
-                if !eff
-                    .trusted_mcp_prefixes
-                    .iter()
-                    .any(|x| x.eq_ignore_ascii_case(m))
-                {
-                    eff.trusted_mcp_prefixes.push(m.clone());
-                }
-            }
-            for c in &profile.deny_commands {
-                if !eff.deny_commands.iter().any(|x| x.eq_ignore_ascii_case(c)) {
-                    eff.deny_commands.push(c.clone());
-                }
-            }
-            for c in &profile.ask_commands {
-                if !eff.ask_commands.iter().any(|x| x.eq_ignore_ascii_case(c)) {
-                    eff.ask_commands.push(c.clone());
-                }
-            }
-            if !profile.skip_ask_commands.is_empty() {
-                eff.ask_commands.retain(|c| {
-                    !profile
-                        .skip_ask_commands
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(c))
-                });
-            }
-            for c in &profile.allow_commands {
-                if !eff.allow_commands.iter().any(|x| x.eq_ignore_ascii_case(c)) {
-                    eff.allow_commands.push(c.clone());
-                }
-            }
         }
-        if network_denied {
-            eff.allowed_hosts.clear();
-            eff.allowed_gh_api_prefixes.clear();
+
+        match owned_eff {
+            Some(eff) => std::borrow::Cow::Owned(eff),
+            None => std::borrow::Cow::Borrowed(self),
         }
-        std::borrow::Cow::Owned(eff)
     }
 }
 
@@ -12165,8 +12221,18 @@ fn shell_weakens_agent_taint(cmd: &str) -> Option<&'static str> {
 
 /// Evaluate whether a completed tool call introduced untrusted content (taint source).
 pub fn classify_taint_source(inv: &ToolInvocation, policy: &Policy) -> Option<String> {
+    classify_taint_source_with_skills(inv, policy, &[])
+}
+
+/// Evaluate whether a completed tool call introduced untrusted content, accounting for active
+/// session skills (`scope: skill` `agent-gate` trusted MCP grants).
+pub fn classify_taint_source_with_skills(
+    inv: &ToolInvocation,
+    policy: &Policy,
+    active_skills: &[String],
+) -> Option<String> {
     let cwd = inv.cwd.as_deref();
-    let eff = policy.effective_for_cwd(cwd);
+    let eff = policy.effective_for_cwd_and_skills(cwd, active_skills);
     let policy = eff.as_ref();
     let name_lower = inv.tool_name.to_ascii_lowercase();
 
@@ -12221,7 +12287,7 @@ pub fn classify_secret_access(inv: &ToolInvocation, policy: &Policy) -> Option<S
 
 /// Evaluate `PreToolUse` policy given current session taint state.
 pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Policy) -> Decision {
-    let eff = policy.effective_for_cwd(inv.cwd.as_deref());
+    let eff = policy.effective_for_cwd_and_skills(inv.cwd.as_deref(), &state.active_skill_list());
     let guard_mode = eff.effective_mode() == PolicyMode::Guard;
     let untrusted_only = !guard_mode
         && !state.tainted

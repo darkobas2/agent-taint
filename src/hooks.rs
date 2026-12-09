@@ -8,8 +8,7 @@ use serde_json::{Value, json};
 use crate::audit::{record_block, record_taint, summarize_invocation_detail};
 use crate::policy::{
     Policy, PolicyMode, ResolvedPolicy, ToolInvocation, Verdict, classify_secret_access,
-    classify_taint_source, cwd_is_untrusted_repo, evaluate_pre_tool, load_policy_for_context,
-    mcp_server_name,
+    cwd_is_untrusted_repo, evaluate_pre_tool, load_policy_for_context, mcp_server_name,
 };
 use crate::state::{TaintEvent, load_session, lock_session, now_unix, save_session};
 
@@ -424,11 +423,33 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
     }
 }
 
-/// Detect when a tool call activates a skill (either via the `Skill` tool or by reading a `SKILL.md`).
+/// Detect when a tool call activates a skill or subagent (via `Skill`, `Task`/`invoke_subagent`,
+/// or by reading a `SKILL.md` / `.claude/agents/<name>.md` file).
 pub fn detect_skill_activation(inv: &ToolInvocation) -> Option<String> {
     let tool_l = inv.tool_name.to_ascii_lowercase();
     if tool_l == "skill" || tool_l == "invoke_skill" {
         for k in ["skill", "name", "skill_name"] {
+            if let Some(s) = inv.args.get(k).and_then(|v| v.as_str()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        return None;
+    }
+    if matches!(
+        tool_l.as_str(),
+        "task" | "agent" | "invoke_subagent" | "dispatch_agent"
+    ) {
+        for k in [
+            "subagent_type",
+            "subagentType",
+            "TypeName",
+            "type_name",
+            "agent",
+            "name",
+        ] {
             if let Some(s) = inv.args.get(k).and_then(|v| v.as_str()) {
                 let trimmed = s.trim();
                 if !trimmed.is_empty() {
@@ -484,6 +505,19 @@ pub fn detect_skill_activation(inv: &ToolInvocation) -> Option<String> {
                 && let Some(skill) = skill_name_from_cwd(inv.cwd.as_deref())
             {
                 return Some(skill);
+            } else if norm_lower.ends_with(".md")
+                && (norm_lower.contains("/.claude/agents/")
+                    || norm_lower.starts_with(".claude/agents/")
+                    || norm_lower.contains("/.agents/")
+                    || norm_lower.starts_with(".agents/")
+                    || norm_lower.contains("/.claude/commands/")
+                    || norm_lower.starts_with(".claude/commands/"))
+                && let Some(stem) = Path::new(&norm)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(stem.to_string());
             }
         }
     }
@@ -694,13 +728,16 @@ pub fn run_hook(
             }
 
             if let Some(skill) = detect_skill_activation(&inv)
-                && state.active_skill.as_deref() != Some(skill.as_str())
+                && state.record_active_skill(&skill)
             {
-                state.active_skill = Some(skill);
                 dirty = true;
             }
 
-            if let Some(reason) = classify_taint_source(&inv, policy) {
+            if let Some(reason) = crate::policy::classify_taint_source_with_skills(
+                &inv,
+                policy,
+                &state.active_skill_list(),
+            ) {
                 let detail = if policy.audit_omit_detail {
                     None
                 } else {
@@ -755,9 +792,8 @@ pub fn run_hook(
                 dirty = true;
             }
             if let Some(skill) = detect_skill_activation(&inv)
-                && state.active_skill.as_deref() != Some(skill.as_str())
+                && state.record_active_skill(&skill)
             {
-                state.active_skill = Some(skill);
                 dirty = true;
             }
             if dirty {
@@ -884,7 +920,10 @@ pub fn run_hook(
                 },
                 HookHarness::Claude => match decision.verdict {
                     Verdict::Allow => {
-                        let eff = policy.effective_for_cwd(inv.cwd.as_deref());
+                        let eff = policy.effective_for_cwd_and_skills(
+                            inv.cwd.as_deref(),
+                            &state.active_skill_list(),
+                        );
                         let in_untrusted_repo =
                             cwd_is_untrusted_repo(inv.cwd.as_deref(), eff.as_ref()).is_some();
                         if policy.auto_sandbox_on_taint

@@ -41,6 +41,9 @@ pub struct SessionState {
     /// Most recently invoked/loaded skill in this session (for runtime skill attribution).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_skill: Option<String>,
+    /// Cumulative skills/subagents activated during this session (for `scope: skill` gate grants).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_skills: Vec<String>,
     /// True once this session has entered or touched a `managed_paths`/`managed_remotes` zone
     /// (prevents starting in an unmanaged folder, reading a managed file, and exfiltrating it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -61,6 +64,40 @@ fn is_zero(v: &u64) -> bool {
 }
 
 impl SessionState {
+    /// Record an activated skill or subagent name on this session, returning true if state changed.
+    pub fn record_active_skill(&mut self, skill: &str) -> bool {
+        let trimmed = skill.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut dirty = false;
+        if self.active_skill.as_deref() != Some(trimmed) {
+            self.active_skill = Some(trimmed.to_string());
+            dirty = true;
+        }
+        if !self
+            .active_skills
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(trimmed))
+        {
+            self.active_skills.push(trimmed.to_string());
+            dirty = true;
+        }
+        dirty
+    }
+
+    /// Return all skill/subagent identifiers activated during this session.
+    pub fn active_skill_list(&self) -> Vec<String> {
+        let mut out = self.active_skills.clone();
+        if let Some(ref cur) = self.active_skill
+            && !cur.trim().is_empty()
+            && !out.iter().any(|s| s.eq_ignore_ascii_case(cur.trim()))
+        {
+            out.push(cur.trim().to_string());
+        }
+        out
+    }
+
     /// Best-effort last-activity timestamp (prefers `last_seen_unix`, then latest event, then file mtime).
     pub fn effective_last_seen(&self, file_mtime_unix: Option<u64>) -> u64 {
         if self.last_seen_unix > 0 {

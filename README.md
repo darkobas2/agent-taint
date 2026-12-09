@@ -155,6 +155,10 @@ agent-taint mcp-proxy --url https://mcp.example.com/mcp --listen 127.0.0.1:8787 
 # Pull & verify an Ed25519-signed fleet policy + org MCP pin catalog (and optionally ship discover + audit snapshots)
 agent-taint sync --server https://taint.example.com --pubkey <base64-ed25519-pubkey> --push-discover --push-audit --sync-mcp-pins
 
+# Manage your `agent-taint-cloud` control plane via MCP (stdio bridge to `/mcp`; mutating tools are hard-blocked when tainted)
+agent-taint cloud-mcp --server https://taint.example.com --print-config
+agent-taint trusted-mcp add -g taintd
+
 # Explicitly lift taint after manual review
 agent-taint clear <session-id>
 agent-taint clear --here

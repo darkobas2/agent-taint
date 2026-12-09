@@ -1965,6 +1965,10 @@ const CREDENTIAL_PATH_PATTERNS: &[&str] = &[
     "~/.config/bitwarden cli/",
     "agent-taint/sync.env",
     "agent-taint/device.key",
+    "agent-taint/admin",
+    "agent-taint/cloud.token",
+    "agent-taint/cloud-mcp",
+    "taintd-cloud/.env",
     "/etc/shadow",
     "id_rsa",
     "id_ed25519",
@@ -9740,7 +9744,49 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
             ) || (sub_lower == "archive"
                 && sub_args.iter().any(|a| a == "--remote" || a.starts_with("--remote=")));
 
-            for a in &args[1..] {
+            let is_local_only_git_subcmd = matches!(
+                sub_lower.as_str(),
+                "commit"
+                    | "tag"
+                    | "log"
+                    | "status"
+                    | "diff"
+                    | "show"
+                    | "add"
+                    | "rm"
+                    | "mv"
+                    | "reset"
+                    | "restore"
+                    | "switch"
+                    | "checkout"
+                    | "branch"
+                    | "stash"
+                    | "cherry-pick"
+                    | "revert"
+                    | "rebase"
+                    | "merge"
+                    | "grep"
+                    | "blame"
+                    | "rev-parse"
+                    | "describe"
+                    | "shortlog"
+                    | "reflog"
+                    | "clean"
+                    | "format-patch"
+                    | "bisect"
+                    | "notes"
+            );
+
+            // For purely local git subcommands (`git commit -m "v0.3.18: ..."`, `git grep "https://..."`, `git tag -m ...`),
+            // only inspect global flags before the subcommand (`git -c ...`), never commit messages or grep patterns.
+            let scan_slice = if is_local_only_git_subcmd {
+                let sub_offset = args.len().saturating_sub(sub_args.len());
+                &args[1..sub_offset]
+            } else {
+                &args[1..]
+            };
+
+            for a in scan_slice {
                 if is_io_redirection_token(a).is_some() {
                     continue;
                 }
@@ -9766,7 +9812,12 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
                             return None;
                         }
                         let (left, right) = ev.split_once(':')?;
-                        if right.starts_with("//") || left.contains('/') || left.contains('=') {
+                        if right.is_empty()
+                            || right.starts_with("//")
+                            || right.starts_with(char::is_whitespace)
+                            || left.contains('/')
+                            || left.contains('=')
+                        {
                             return None;
                         }
                         let host = if let Some((_, h)) = left.rsplit_once('@') {
@@ -10066,10 +10117,126 @@ fn shell_weakens_agent_gate(cmd: &str) -> Option<&'static str> {
     None
 }
 
+/// Read-only `agent-taint-cloud` control-plane MCP tools that never mutate fleet policy, pins, or grants.
+pub const READONLY_TAINTD_MCP_TOOLS: &[&str] = &[
+    "taintd_get_overview",
+    "taintd_list_machines",
+    "taintd_query_audit",
+    "taintd_list_requests",
+    "taintd_list_shadow_mcps",
+    "taintd_list_skills",
+    "taintd_get_policy",
+    "taintd_learn_policy",
+    "taintd_preview_policy_impact",
+    "taintd_list_wag_issuers",
+    "taintd_list_join_tokens",
+];
+
+fn extract_taintd_mcp_tool_name(name_lower: &str) -> Option<&str> {
+    if name_lower.starts_with("taintd_") {
+        return Some(name_lower);
+    }
+    for (needle, skip) in [
+        ("__taintd_", 2usize),
+        ("_taintd_", 1usize),
+        (":taintd_", 1usize),
+        ("/taintd_", 1usize),
+    ] {
+        if let Some(idx) = name_lower.rfind(needle) {
+            return Some(&name_lower[idx + skip..]);
+        }
+    }
+    if let Some(srv) = mcp_server_name(name_lower)
+        && matches!(
+            srv.as_str(),
+            "taintd"
+                | "taintd-cloud"
+                | "taintd_cloud"
+                | "agent-taint-cloud"
+                | "agent_taint_cloud"
+        )
+    {
+        if let Some(rest) = name_lower.strip_prefix("mcp__")
+            && let Some((_, tool)) = rest.split_once("__")
+            && !tool.is_empty()
+        {
+            return Some(tool);
+        }
+        if let Some(rest) = name_lower.strip_prefix("mcp_")
+            && let Some(tool) = rest.strip_prefix(&format!("{srv}_"))
+            && !tool.is_empty()
+        {
+            return Some(tool);
+        }
+    }
+    None
+}
+
+/// True if `tool_name` invokes an `agent-taint-cloud` control-plane MCP tool that mutates fleet state
+/// (approving break-glass requests, updating/rolling back policy, pinning skills/MCPs, minting join/WAG tokens,
+/// revoking or reassigning machines). Fails closed on unknown `taintd_*` tool names.
+pub fn is_mutating_cloud_control_mcp_tool(tool_name: &str) -> bool {
+    let lower = tool_name.to_ascii_lowercase();
+    if let Some(sub_tool) = extract_taintd_mcp_tool_name(&lower) {
+        !READONLY_TAINTD_MCP_TOOLS.contains(&sub_tool)
+    } else {
+        false
+    }
+}
+
+fn shell_invokes_cloud_mcp(cmd: &str) -> bool {
+    let var_env = ShellVarEnv::from_command(cmd);
+    for (seg_idx, seg) in split_shell_segments(cmd).into_iter().enumerate() {
+        for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
+            let stripped = strip_segment_prefix(&exp_seg);
+            let Some(first) = stripped.first() else {
+                continue;
+            };
+            let base = Path::new(first)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(first);
+            if !base.eq_ignore_ascii_case("agent-taint") {
+                continue;
+            }
+            let args = &stripped[1..];
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(a, "--state-dir" | "--policy") {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with("--state-dir=") || a.starts_with("--policy=") {
+                    i += 1;
+                    continue;
+                }
+                if a.starts_with('-') && a != "--" {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if let Some(sub) = args.get(i)
+                && sub.eq_ignore_ascii_case("cloud-mcp")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Checks that hold in every session, tainted or not, so a clean agent can't switch the guards off before it
 /// reads anything untrusted. A tainted session denies these paths outright instead.
 fn guard_self_protection(inv: &ToolInvocation, name_lower: &str) -> Option<Decision> {
     let cwd = inv.cwd.as_deref();
+    if is_mutating_cloud_control_mcp_tool(name_lower) {
+        return Some(Decision::ask(format!(
+            "agent-taint: mutating fleet control plane via `{}` requires confirmation",
+            inv.tool_name
+        )));
+    }
     if is_write_tool(name_lower) {
         for p in extract_paths(&inv.args) {
             if matches_persistence_path_with_cwd(&p, cwd) {
@@ -10171,6 +10338,11 @@ fn shell_weakens_agent_taint(cmd: &str) -> Option<&'static str> {
                 }
                 ("init-policy" | "install" | "setup" | "enroll", _) => {
                     return Some("modifying agent-taint configuration requires confirmation");
+                }
+                ("cloud-mcp", _) => {
+                    return Some(
+                        "launching agent-taint cloud-mcp bridge from the shell requires confirmation",
+                    );
                 }
                 ("sandbox" | "wrap", _) => {
                     // Inspect `sandbox`/`wrap` options before `--` (or first non-flag command word on `sandbox`).
@@ -10376,6 +10548,12 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
                 inv.tool_name, state.session_id
             ));
         }
+        if state.secrets_accessed && is_mutating_cloud_control_mcp_tool(&name_lower) {
+            return Decision::deny(format!(
+                "agent-taint: BLOCKED mutating control-plane MCP tool `{}` after credential access (clear with `agent-taint clear {}`)",
+                inv.tool_name, state.session_id
+            ));
+        }
         if state.secrets_accessed && is_mcp_tool(&name_lower) && !is_trusted_mcp(&name_lower, policy) {
             if is_side_effecting_mcp_name(&name_lower) {
                 return soft_deny(
@@ -10403,6 +10581,12 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
                 s.replace(" in tainted session", " after credential access")
                     .replace("from a tainted session", "after credential access")
             };
+            if shell_invokes_cloud_mcp(&expanded) {
+                return Decision::deny(format!(
+                    "agent-taint: BLOCKED (`agent-taint cloud-mcp` bridge execution blocked after credential access) (clear with `agent-taint clear {}`)",
+                    state.session_id
+                ));
+            }
             if let Some(why) = shell_has_obfuscated_exec(&expanded) {
                 let why = rewrite_rev(why);
                 return Decision::deny(format!(
@@ -10559,6 +10743,27 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
             suggested,
         );
     }
+    if is_mutating_cloud_control_mcp_tool(&name_lower) {
+        if effectively_tainted || state.secrets_accessed {
+            return Decision::deny(format!(
+                "agent-taint: BLOCKED mutating control-plane MCP tool `{}` in tainted session{suffix}",
+                inv.tool_name
+            ));
+        }
+        if is_trusted_mcp(&name_lower, policy) || !is_mcp_tool(&name_lower) {
+            return Decision::ask(format!(
+                "agent-taint: mutating fleet control plane via `{}` requires confirmation{suffix}",
+                inv.tool_name
+            ));
+        }
+        return soft_deny(
+            format!(
+                "agent-taint: BLOCKED mutating control-plane MCP tool `{}`{suffix}",
+                inv.tool_name
+            ),
+            None,
+        );
+    }
     if is_mcp_tool(&name_lower)
         && !is_trusted_mcp(&name_lower, policy)
         && is_side_effecting_mcp_name(&name_lower)
@@ -10576,6 +10781,11 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
     if is_shell_tool(&name_lower) {
         let expanded = extract_command(&inv.args).map(|c| with_nested_commands(&c));
         if let Some(cmd) = expanded.as_deref() {
+            if (effectively_tainted || state.secrets_accessed) && shell_invokes_cloud_mcp(cmd) {
+                return Decision::deny(format!(
+                    "agent-taint: BLOCKED (`agent-taint cloud-mcp` bridge execution blocked in tainted session){suffix}"
+                ));
+            }
             if let Some(why) = shell_reads_credentials(cmd, cwd, policy) {
                 return soft_deny(format!("agent-taint: BLOCKED ({why}){suffix}"), None);
             }
@@ -12682,6 +12892,164 @@ done"####;
                 Verdict::Ask,
                 "expected Ask for dynamic command: {dynamic_cmd} (got {:?})",
                 dec
+            );
+        }
+    }
+
+    #[test]
+    fn cloud_control_plane_mcp_tools_hard_denied_when_tainted_even_if_trusted_or_confirm() {
+        let mut trusted_policy = Policy {
+            trusted_mcp_prefixes: vec!["taintd".into(), "*".into()],
+            mode: Some(PolicyMode::Confirm),
+            ..Policy::default()
+        };
+
+        let clean_state = SessionState {
+            session_id: "s-clean".into(),
+            ..Default::default()
+        };
+        let tainted_state = SessionState {
+            session_id: "s-tainted".into(),
+            tainted: true,
+            taint_events: vec![crate::state::TaintEvent {
+                timestamp_unix: 1,
+                tool: "WebFetch".into(),
+                reason: "web".into(),
+            }],
+            ..Default::default()
+        };
+        let secrets_state = SessionState {
+            session_id: "s-sec".into(),
+            secrets_accessed: true,
+            ..Default::default()
+        };
+
+        // 1. Read-only taintd_* MCP tools are allowed in clean, tainted, and guard modes when trusted
+        for ro_tool in [
+            "mcp__taintd__taintd_get_overview",
+            "mcp__taintd__taintd_list_machines",
+            "mcp__taintd__taintd_query_audit",
+            "mcp__taintd__taintd_list_requests",
+            "mcp__taintd__taintd_list_skills",
+            "mcp__taintd__taintd_get_policy",
+            "mcp__my_cloud__taintd_preview_policy_impact",
+        ] {
+            let inv = ToolInvocation {
+                tool_name: ro_tool.into(),
+                args: json!({}),
+                cwd: None,
+            };
+            assert_eq!(
+                evaluate_pre_tool(&clean_state, &inv, &trusted_policy).verdict,
+                Verdict::Allow,
+                "clean session should allow read-only {ro_tool}"
+            );
+            assert_eq!(
+                evaluate_pre_tool(&tainted_state, &inv, &trusted_policy).verdict,
+                Verdict::Allow,
+                "tainted session should allow read-only {ro_tool}"
+            );
+            assert!(
+                classify_taint_source(&inv, &trusted_policy).is_none(),
+                "trusted taintd MCP must not self-taint session"
+            );
+        }
+
+        // 2. Mutating taintd_* MCP tools are HARD DENIED in tainted & secrets_accessed sessions
+        //    (even when trusted_mcp_prefixes contains "taintd" / "*" and mode is Confirm!),
+        //    and require Ask confirmation in clean sessions.
+        for mut_tool in [
+            "mcp__taintd__taintd_decide_request",
+            "mcp__taintd__taintd_update_policy",
+            "mcp__taintd__taintd_rollback_policy",
+            "mcp__taintd__taintd_manage_rollout",
+            "mcp__taintd__taintd_manage_gate_pins",
+            "mcp__taintd__taintd_manage_mcp_pins",
+            "mcp__taintd__taintd_approve_mcp",
+            "mcp__taintd__taintd_assign_machines",
+            "mcp__taintd__taintd_create_join_token",
+            "mcp__taintd__taintd_revoke_machine",
+            "mcp__taintd__taintd_manage_wag",
+            "mcp_custom_taintd_decide_request",
+            "mcp__taintd__unknown_future_admin_action",
+        ] {
+            let inv = ToolInvocation {
+                tool_name: mut_tool.into(),
+                args: json!({}),
+                cwd: None,
+            };
+            assert_eq!(
+                evaluate_pre_tool(&tainted_state, &inv, &trusted_policy).verdict,
+                Verdict::Deny,
+                "tainted session MUST hard-deny {mut_tool} even in Confirm mode with trusted `*`"
+            );
+            assert_eq!(
+                evaluate_pre_tool(&secrets_state, &inv, &trusted_policy).verdict,
+                Verdict::Deny,
+                "secrets_accessed session MUST hard-deny {mut_tool}"
+            );
+            assert_eq!(
+                evaluate_pre_tool(&clean_state, &inv, &trusted_policy).verdict,
+                Verdict::Ask,
+                "clean session should require confirmation before mutating fleet control plane via {mut_tool}"
+            );
+        }
+
+        // 3. Guard mode: trusted taintd asks confirmation for mutating tools; untrusted taintd denies
+        trusted_policy.mode = Some(PolicyMode::Guard);
+        let decide_inv = ToolInvocation {
+            tool_name: "mcp__taintd__taintd_decide_request".into(),
+            args: json!({"request_id": 1, "approved": true}),
+            cwd: None,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&clean_state, &decide_inv, &trusted_policy).verdict,
+            Verdict::Ask
+        );
+        let untrusted_guard = Policy {
+            mode: Some(PolicyMode::Guard),
+            ..Policy::default()
+        };
+        assert_eq!(
+            evaluate_pre_tool(&clean_state, &decide_inv, &untrusted_guard).verdict,
+            Verdict::Deny
+        );
+
+        // 4. Piping JSON-RPC to `agent-taint cloud-mcp` in Bash is hard-denied when tainted/secrets_accessed
+        let pipe_inv = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "echo '{}' | agent-taint --policy /tmp/p.json cloud-mcp --server http://127.0.0.1:8090"}),
+            cwd: None,
+        };
+        let enforce_pol = Policy::default();
+        assert_eq!(
+            evaluate_pre_tool(&tainted_state, &pipe_inv, &enforce_pol).verdict,
+            Verdict::Deny
+        );
+        assert_eq!(
+            evaluate_pre_tool(&secrets_state, &pipe_inv, &enforce_pol).verdict,
+            Verdict::Deny
+        );
+        assert_eq!(
+            evaluate_pre_tool(&clean_state, &pipe_inv, &enforce_pol).verdict,
+            Verdict::Ask
+        );
+
+        // 5. Local git commit/grep/tag with `v0.3.18: ...` or URLs in commit messages must not false-positive as SCP/URL egress
+        for safe_git in [
+            r#"git -C /repo commit -m "v0.3.18: cloud-mcp stdio bridge and https://example.com docs""#,
+            r#"git grep "https://evil.example/api""#,
+            r#"git tag -a v0.3.18 -m "v0.3.18: release""#,
+        ] {
+            let g_inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": safe_git}),
+                cwd: None,
+            };
+            assert_eq!(
+                evaluate_pre_tool(&tainted_state, &g_inv, &enforce_pol).verdict,
+                Verdict::Allow,
+                "local git command should not false-positive as network egress: {safe_git}"
             );
         }
     }

@@ -1,5 +1,6 @@
 mod audit;
 mod ci;
+mod cloud_mcp;
 mod discover;
 mod doctor;
 mod ebpf;
@@ -22,6 +23,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::audit::{print_nudge, print_review, run_interactive_review};
+use crate::cloud_mcp::{CloudMcpOptions, run_cloud_mcp};
 use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
 use crate::install::{Harness, install_harness, install_system_managed, run_interactive_setup};
@@ -387,6 +389,28 @@ enum Cmd {
         /// Verify signature without modifying local policy.json or uploading data
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Run a local stdio MCP server bridging to `agent-taint-cloud` (`/mcp`), with tainted-session self-protection
+    #[command(name = "cloud-mcp")]
+    CloudMcp {
+        /// Control plane base URL (defaults to `TAINTD_URL`, `AGENT_TAINT_SERVER`, or enrolled `cloud.json`)
+        #[arg(long)]
+        server: Option<String>,
+        /// Environment variable name holding the Bearer token (default checks `TAINTD_ADMIN_TOKEN`, `TAINTD_API_TOKEN`, `AGENT_TAINT_TOKEN`)
+        #[arg(long)]
+        token_env: Option<String>,
+        /// Path to a local 0600 file holding the Bearer token (default fallback: `~/.config/agent-taint/admin.token`)
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Restrict the MCP bridge strictly to read-only posture/audit/skills/policy-preview tools
+        #[arg(long)]
+        read_only: bool,
+        /// Optional local session ID to enforce taint checks directly inside the stdio bridge
+        #[arg(long)]
+        session: Option<String>,
+        /// Print a ready-to-paste `mcpServers` JSON config snippet for Claude Code / Cursor / Antigravity and exit
+        #[arg(long)]
+        print_config: bool,
     },
 }
 
@@ -1621,6 +1645,25 @@ fn real_main() -> Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::CloudMcp {
+            server,
+            token_env,
+            token_file,
+            read_only,
+            session,
+            print_config,
+        } => run_cloud_mcp(
+            CloudMcpOptions {
+                server,
+                token_env,
+                token_file,
+                read_only,
+                session,
+                print_config,
+            },
+            &state_dir,
+            &policy_path,
+        ),
     }
 }
 

@@ -7548,18 +7548,333 @@ fn token_has_multi_unresolved_vars(tok: &str) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+enum SshClientPathKind {
+    Config,
+    Identity,
+    KnownHosts,
+    ControlSocket,
+}
+
+fn extract_ssh_dir_rel_path(raw: &str, cwd: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '\'' | '"'));
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('`')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+        || trimmed.contains('[')
+    {
+        return None;
+    }
+
+    let check_single = |cand: &str| -> Option<String> {
+        let lower = cand.to_ascii_lowercase();
+        let rel = if let Some(r) = cand
+            .strip_prefix("~/.ssh/")
+            .or_else(|| cand.strip_prefix("$HOME/.ssh/"))
+            .or_else(|| cand.strip_prefix("${HOME}/.ssh/"))
+        {
+            r
+        } else if lower.starts_with("$home/.ssh/") {
+            &cand["$home/.ssh/".len()..]
+        } else if lower.starts_with("${home}/.ssh/") {
+            &cand["${home}/.ssh/".len()..]
+        } else if lower.starts_with("/root/.ssh/") {
+            &cand["/root/.ssh/".len()..]
+        } else {
+            let after_home = lower
+                .strip_prefix("/home/")
+                .map(|_| &cand["/home/".len()..])
+                .or_else(|| {
+                    lower
+                        .strip_prefix("/users/")
+                        .map(|_| &cand["/users/".len()..])
+                })?;
+            let slash = after_home.find('/')?;
+            let user = &after_home[..slash];
+            if user.is_empty() || user == "." || user == ".." || user.contains('$') {
+                return None;
+            }
+            let rest = &after_home[slash..];
+            if rest.len() <= "/.ssh/".len()
+                || !rest[.."/.ssh/".len()].eq_ignore_ascii_case("/.ssh/")
+            {
+                return None;
+            }
+            &rest["/.ssh/".len()..]
+        };
+
+        if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') || rel.contains('$') {
+            return None;
+        }
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.is_empty()
+            || parts.len() > 2
+            || parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..")
+        {
+            return None;
+        }
+        Some(rel.to_string())
+    };
+
+    if let Some(r) = check_single(trimmed) {
+        return Some(r);
+    }
+    for cand in normalize_tool_path_candidates(trimmed, cwd) {
+        if let Some(r) = check_single(&cand) {
+            return Some(r);
+        }
+    }
+    None
+}
+
+fn is_safe_ssh_client_path(raw: &str, cwd: Option<&str>, kind: SshClientPathKind) -> bool {
+    let Some(rel) = extract_ssh_dir_rel_path(raw, cwd) else {
+        return false;
+    };
+    let rel_l = rel.to_ascii_lowercase();
+    match kind {
+        SshClientPathKind::Config => {
+            (rel_l == "config"
+                || (rel_l.starts_with("config.d/") && rel_l.len() > "config.d/".len()))
+                && !rel_l.contains("id_rsa")
+                && !rel_l.contains("id_ed25519")
+                && !rel_l.contains("id_ecdsa")
+                && !rel_l.ends_with(".key")
+                && !rel_l.ends_with(".pem")
+                && !rel_l.ends_with(".p12")
+                && !rel_l.ends_with(".pfx")
+                && !rel_l.contains("authorized_keys")
+        }
+        SshClientPathKind::Identity => {
+            rel_l != "config"
+                && !rel_l.starts_with("config.d/")
+                && rel_l != "authorized_keys"
+                && !rel_l.starts_with("known_hosts")
+        }
+        SshClientPathKind::KnownHosts => {
+            rel_l == "known_hosts"
+                || rel_l == "known_hosts2"
+                || rel_l.starts_with("known_hosts.")
+                || rel_l.starts_with("known_hosts_")
+        }
+        SshClientPathKind::ControlSocket => {
+            rel_l != "config"
+                && !rel_l.starts_with("config.d/")
+                && rel_l != "authorized_keys"
+                && !rel_l.contains("id_rsa")
+                && !rel_l.contains("id_ed25519")
+                && !rel_l.contains("id_ecdsa")
+                && !rel_l.ends_with(".key")
+                && !rel_l.ends_with(".pem")
+        }
+    }
+}
+
+fn is_safe_ssh_dash_o_path(opt_expr: &str, cwd: Option<&str>) -> bool {
+    let trimmed = opt_expr.trim().trim_matches(|c| matches!(c, '\'' | '"'));
+    let Some((k, v)) = trimmed.split_once('=') else {
+        return false;
+    };
+    let key_l = k.trim().to_ascii_lowercase();
+    let val = v.trim();
+    match key_l.as_str() {
+        "identityfile" | "certificatefile" => {
+            is_safe_ssh_client_path(val, cwd, SshClientPathKind::Identity)
+        }
+        "userknownhostsfile" | "globalknownhostsfile" => {
+            is_safe_ssh_client_path(val, cwd, SshClientPathKind::KnownHosts)
+        }
+        "controlpath" => is_safe_ssh_client_path(val, cwd, SshClientPathKind::ControlSocket),
+        _ => false,
+    }
+}
+
+/// Inspect `ssh` / `scp` / `sftp` arguments (where `args = strip_segment_prefix(&exp_seg)`):
+/// 1. Returns `args` indices whose values are strictly local OpenSSH client paths inside `~/.ssh/`
+///    (e.g. `-F ~/.ssh/config`, `-i ~/.ssh/id_ed25519`, `-o UserKnownHostsFile=~/.ssh/known_hosts`),
+///    stopping before `--` and (for `ssh`/`sftp`) before the destination host so remote command
+///    arguments and `scp` copy source/target operands are never exempted.
+/// 2. For `ssh`, also returns the trailing remote command string (everything after destination)
+///    so `shell_reads_credentials` inspects remote commands recursively.
+fn analyze_ssh_client_segment(
+    args: &[String],
+    bin_l: &str,
+    cwd: Option<&str>,
+) -> (Vec<usize>, Option<String>) {
+    if !matches!(bin_l, "ssh" | "scp" | "sftp") {
+        return (Vec::new(), None);
+    }
+    let mut safe_indices = Vec::new();
+    let mut idx = 1usize;
+    let mut remote_start: Option<usize> = None;
+
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if let Some(consumes_next) = is_io_redirection_token(a) {
+            idx += if consumes_next && idx + 1 < args.len() { 2 } else { 1 };
+            continue;
+        }
+        if a == "--" {
+            if bin_l == "ssh" && idx + 2 < args.len() {
+                remote_start = Some(idx + 2);
+            }
+            break;
+        }
+        if !a.starts_with('-') {
+            if matches!(bin_l, "ssh" | "sftp") {
+                if bin_l == "ssh" && idx + 1 < args.len() {
+                    remote_start = Some(idx + 1);
+                }
+                break;
+            }
+            // For `scp`, positional copy operands are never safe client options.
+            idx += 1;
+            continue;
+        }
+
+        if a == "-F" {
+            if let Some(val) = args.get(idx + 1)
+                && is_safe_ssh_client_path(val, cwd, SshClientPathKind::Config)
+            {
+                safe_indices.push(idx + 1);
+            }
+            idx += 2;
+            continue;
+        }
+        if a.starts_with("-F") && a.len() > 2 && !a.starts_with("--") {
+            if is_safe_ssh_client_path(&a[2..], cwd, SshClientPathKind::Config) {
+                safe_indices.push(idx);
+            }
+            idx += 1;
+            continue;
+        }
+        if a == "-i" {
+            if let Some(val) = args.get(idx + 1)
+                && is_safe_ssh_client_path(val, cwd, SshClientPathKind::Identity)
+            {
+                safe_indices.push(idx + 1);
+            }
+            idx += 2;
+            continue;
+        }
+        if a.starts_with("-i") && a.len() > 2 && !a.starts_with("--") {
+            if is_safe_ssh_client_path(&a[2..], cwd, SshClientPathKind::Identity) {
+                safe_indices.push(idx);
+            }
+            idx += 1;
+            continue;
+        }
+        if a == "-S" && bin_l != "sftp" {
+            if let Some(val) = args.get(idx + 1)
+                && is_safe_ssh_client_path(val, cwd, SshClientPathKind::ControlSocket)
+            {
+                safe_indices.push(idx + 1);
+            }
+            idx += 2;
+            continue;
+        }
+        if a.starts_with("-S") && a.len() > 2 && !a.starts_with("--") && bin_l != "sftp" {
+            if is_safe_ssh_client_path(&a[2..], cwd, SshClientPathKind::ControlSocket) {
+                safe_indices.push(idx);
+            }
+            idx += 1;
+            continue;
+        }
+        if a == "-o" {
+            if let Some(val) = args.get(idx + 1)
+                && is_safe_ssh_dash_o_path(val, cwd)
+            {
+                safe_indices.push(idx + 1);
+            }
+            idx += 2;
+            continue;
+        }
+        if a.starts_with("-o") && a.len() > 2 && !a.starts_with("--") {
+            if is_safe_ssh_dash_o_path(&a[2..], cwd) {
+                safe_indices.push(idx);
+            }
+            idx += 1;
+            continue;
+        }
+
+        if matches!(
+            a,
+            "-B" | "-b"
+                | "-c"
+                | "-D"
+                | "-E"
+                | "-e"
+                | "-I"
+                | "-J"
+                | "-L"
+                | "-l"
+                | "-m"
+                | "-O"
+                | "-P"
+                | "-p"
+                | "-Q"
+                | "-R"
+                | "-S"
+                | "-W"
+                | "-w"
+        ) {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+
+    let remote_cmd = remote_start.and_then(|start| {
+        let mut parts = Vec::new();
+        let mut r_idx = start;
+        while r_idx < args.len() {
+            let tok = &args[r_idx];
+            if let Some(consumes_next) = is_io_redirection_token(tok) {
+                r_idx += if consumes_next && r_idx + 1 < args.len() { 2 } else { 1 };
+                continue;
+            }
+            parts.push(tok.as_str());
+            r_idx += 1;
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    });
+
+    (safe_indices, remote_cmd)
+}
+
 fn shell_reads_credentials(
     raw_cmd: &str,
     cwd: Option<&str>,
     policy: &Policy,
 ) -> Option<&'static str> {
+    shell_reads_credentials_with_depth(raw_cmd, cwd, policy, 0)
+}
+
+fn shell_reads_credentials_with_depth(
+    raw_cmd: &str,
+    cwd: Option<&str>,
+    policy: &Policy,
+    depth: usize,
+) -> Option<&'static str> {
+    if depth > 4 {
+        return Some("deeply nested remote shell command blocked");
+    }
     let stripped_docs = strip_quoted_non_interpreter_heredocs(raw_cmd);
     let cmd = stripped_docs.as_str();
     let lower = cmd.to_ascii_lowercase();
     let var_env = ShellVarEnv::from_command(cmd);
+    let mut allowed_ssh_opt_tokens: Vec<String> = Vec::new();
 
     for (seg_idx, seg) in split_shell_segments(cmd).into_iter().enumerate() {
-        for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 32) {
+        for (exp_idx, exp_seg) in var_env
+            .expand_segment_at(&seg, seg_idx, 32)
+            .into_iter()
+            .enumerate()
+        {
             let args = strip_segment_prefix(&exp_seg);
             if args.is_empty() {
                 if exp_seg.iter().any(|t| {
@@ -7624,9 +7939,29 @@ fn shell_reads_credentials(
                 return Some("shell builtin dumps environment variables");
             }
 
+            let (safe_ssh_arg_indices, ssh_remote_cmd) =
+                analyze_ssh_client_segment(args, &bin_l, cwd);
+            if let Some(remote) = ssh_remote_cmd.as_deref()
+                && let Some(why) =
+                    shell_reads_credentials_with_depth(remote, None, policy, depth + 1)
+            {
+                return Some(why);
+            }
+            let prefix_len = exp_seg.len().saturating_sub(args.len());
+            if exp_idx == 0 {
+                for &arg_i in &safe_ssh_arg_indices {
+                    if let Some(tok) = exp_seg.get(prefix_len + arg_i) {
+                        allowed_ssh_opt_tokens.push(tok.to_ascii_lowercase());
+                    }
+                }
+            }
+
             // Check expanded tokens in this segment for credential paths and unresolved path obfuscations.
             let is_file_reader = FILE_READ_INSPECT_COMMANDS.contains(&bin_l.as_str());
-            for tok in &exp_seg {
+            for (tok_idx, tok) in exp_seg.iter().enumerate() {
+                if tok_idx >= prefix_len && safe_ssh_arg_indices.contains(&(tok_idx - prefix_len)) {
+                    continue;
+                }
                 for sub_tok in tok
                     .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '<' | '>' | '&' | '@'))
                     .split(['=', ':'])
@@ -7684,6 +8019,10 @@ fn shell_reads_credentials(
     for tok in &tokens {
         for exp in var_env.expand_token_at(tok, usize::MAX, 32) {
             let exp_l = exp.to_ascii_lowercase();
+            if let Some(pos) = allowed_ssh_opt_tokens.iter().position(|a| a == &exp_l) {
+                allowed_ssh_opt_tokens.swap_remove(pos);
+                continue;
+            }
             if matches_credential_path_impl(&exp_l, cwd, policy, true).is_some()
                 || is_relative_credential_dir(&exp_l)
             {
@@ -13115,6 +13454,65 @@ done"####;
             evaluate_pre_tool(&tainted_state, &cred_read_inv, &enforce_pol).verdict,
             Verdict::Deny
         );
+
+        // 7. Standard OpenSSH client flags (`-F ~/.ssh/config`, `-i ~/.ssh/id_ed25519`, `-o UserKnownHostsFile=~/.ssh/known_hosts`)
+        //    must NOT false-positive as credential reads, while remote credential reads, redirections, `scp` copy operands,
+        //    `sftp -S`, and `-F` pointing to keys/non-SSH files remain hard-blocked!
+        let mut ssh_guard_pol = Policy {
+            mode: Some(PolicyMode::Guard),
+            ..Policy::default()
+        };
+        ssh_guard_pol.allowed_hosts.push("owncast".into());
+        let mut ssh_tainted_pol = Policy::default();
+        ssh_tainted_pol.allowed_hosts.push("owncast".into());
+
+        for safe_ssh in [
+            r#"hostname; ls -l /tmp/cm-* 2>/dev/null; ls -l /usr/etc/ssh/ssh_config.d/50-suse.conf; ssh -F ~/.ssh/config -o BatchMode=yes -o ConnectTimeout=8 owncast 'hostname; grep -c "downloads it instead" /opt/datafund/swarm/infra/mm-claude-bot/moderation.py' 2>&1 | tail -3"#,
+            r#"ssh -F "$HOME/.ssh/config" -i ~/.ssh/id_ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts -o ControlPath=~/.ssh/cm-%r@%h:%p owncast uptime"#,
+            r#"scp -F ~/.ssh/config -i ~/.ssh/id_ed25519 /tmp/build.txt owncast:/tmp/build.txt"#,
+        ] {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": safe_ssh}),
+                cwd: None,
+            };
+            assert_eq!(
+                evaluate_pre_tool(&clean_state, &inv, &ssh_guard_pol).verdict,
+                Verdict::Allow,
+                "expected Guard Allow for safe SSH client flags: {safe_ssh}"
+            );
+            assert_eq!(
+                evaluate_pre_tool(&tainted_state, &inv, &ssh_tainted_pol).verdict,
+                Verdict::Allow,
+                "expected Tainted Allow (allowed_hosts) for safe SSH client flags: {safe_ssh}"
+            );
+        }
+
+        for unsafe_ssh in [
+            r#"ssh -F ~/.aws/credentials owncast hostname"#,
+            r#"ssh -F ~/.ssh/id_ed25519 owncast hostname"#,
+            r#"ssh -F ~/.ssh/config owncast 'cat ~/.ssh/config'"#,
+            r#"ssh -F ~/.ssh/config owncast 'gh auth token'"#,
+            r#"ssh -F ~/.ssh/config owncast hostname < ~/.ssh/config"#,
+            r#"scp -F ~/.ssh/config ~/.ssh/config owncast:/tmp/"#,
+            r#"sftp -S ~/.ssh/helper owncast"#,
+        ] {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": unsafe_ssh}),
+                cwd: None,
+            };
+            assert_eq!(
+                evaluate_pre_tool(&clean_state, &inv, &ssh_guard_pol).verdict,
+                Verdict::Deny,
+                "expected Guard Deny for unsafe SSH command: {unsafe_ssh}"
+            );
+            assert_eq!(
+                evaluate_pre_tool(&tainted_state, &inv, &ssh_tainted_pol).verdict,
+                Verdict::Deny,
+                "expected Tainted Deny for unsafe SSH command: {unsafe_ssh}"
+            );
+        }
     }
 }
 

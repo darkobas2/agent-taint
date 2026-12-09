@@ -716,6 +716,22 @@ agent-gate refresh-guards --allow-hash &lt;64-char-blake3&gt;   # pre-approve an
         <div class="callout note">
           <strong>Agent-free local &amp; fleet verification:</strong> <code class="in">agent-gate</code> verifies GPG approvals with <code class="in">gpgv</code> against a dedicated exported keyring, supports SSH signing with hardware YubiKey / FIDO2 keys, and automatically verifies Ed25519-signed <code class="in">gate-pins:v1</code> catalogs synced by <code class="in">agent-taint sync</code> against the pinned <code class="in">server_pubkey_b64</code> in <code class="in">~/.config/agent-taint/cloud.json</code>.
         </div>
+        <h3>Declared Runtime Permission Manifests (<code class="in">agent-gate</code> &rarr; <code class="in">agent-taint</code>)</h3>
+        <p>
+          Skills (<code class="in">SKILL.md</code>), subagents (<code class="in">.claude/agents/*.md</code>), rules, and project instructions (<code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">GEMINI.md</code>) can declare narrow runtime grants in YAML frontmatter (<code class="in">permissions:</code>), a fenced <code class="in">```permissions</code> block, or a <code class="in">## Agent Permissions</code> section:
+        </p>
+<pre>---
+name: bee-finance
+permissions:
+  scope: repo # or `skill` (active only after session invokes this skill/subagent)
+  tools: [kubectl top, gdg]
+  destinations: [rpc-gnosis-haproxy.default.svc.bee2.local, github.com/ethersphere/bee]
+  mcps: [grafana]
+  gh_api: [repos/ethersphere/bee/pulls]
+---</pre>
+        <p>
+          <code class="in">agent-gate scan</code> rejects wildcards, bare multi-tenant hosts without <code class="in">/owner</code>, cloud IMDS IPs, shell-escape/secret CLIs, and control-plane <code class="in">taintd</code> MCPs as <code class="in">[HIGH] invalid-permission-grant</code> findings. At runtime, <code class="in">agent-taint</code> verifies the GPG (<code class="in">gpgv</code>), SSH (<code class="in">ssh-keygen -Y verify</code>), or Ed25519 (<code class="in">org-pins.json</code>) signature plus live BLAKE3 digests of every config file in the repo (refusing <code class="in">--sign unsigned</code> and any post-approval drift) before folding the grants into the effective policy. Hard guardrails (credential reads, persistence writes, <code class="in">curl | sh</code>, <code class="in">ask_commands</code>, <code class="in">deny_network</code>, <code class="in">untrusted_repos</code>, and mutating <code class="in">taintd_*</code> tools) remain non-overridable.
+        </p>
       </section>
 
       <!-- 9. ZERO-TOKEN FLEET ENROLLMENT -->
@@ -835,7 +851,7 @@ WantedBy=timers.target</pre>
               <tr><td><code class="in">~/.cache/agent-taint/audit.jsonl</code></td><td>Local append-only audit log of taint events and blocks.</td></tr>
               <tr><td><code class="in">~/.cache/agent-taint/audit_sync.offset</code></td><td>Byte cursor used by <code class="in">sync --push-audit</code> to prevent duplicate uploads.</td></tr>
               <tr><td><code class="in">~/.cache/agent-taint/org-mcp-pins.json</code></td><td>Ed25519-verified org MCP tool schema pins (<code class="in">mcp-pins:v1</code>) synced via <code class="in">sync --sync-mcp-pins</code>.</td></tr>
-              <tr><td><code class="in">~/.cache/agent-taint/org-gate-pins.json</code></td><td>Ed25519-verified org skill &amp; repo config pins (<code class="in">gate-pins:v1</code>) synced via <code class="in">agent-taint sync</code> and verified offline by <code class="in">agent-gate</code>.</td></tr>
+              <tr><td><code class="in">~/.config/agent-gate/org-pins.json</code></td><td>Ed25519-verified org skill &amp; repo config pins (<code class="in">gate-pins:v1</code>) synced via <code class="in">agent-taint sync</code> and verified offline by <code class="in">agent-gate</code> and <code class="in">agent-taint</code>.</td></tr>
               <tr><td><code class="in">~/.config/agent-gate/approved.json</code> (+ <code class="in">.asc</code>/<code class="in">.sig</code>)</td><td>Signed repo config hashes &amp; pinned <code class="in">agent-taint</code> binary/hook hashes.</td></tr>
             </tbody>
           </table>

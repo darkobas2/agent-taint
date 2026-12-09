@@ -33,7 +33,7 @@ Four enforcement modes (`agent-taint mode <enforce|confirm|guard|audit>`):
 
 ## 3. Repo Approval vs. PR / Issue Reads
 
-- `agent-gate approve . [--push]` cryptographically pins local checked-out config files (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, `SKILL.md`), automatically pins the `agent-taint` binary & hooks when `agent-taint` is on PATH, and optionally pushes BLAKE3 repo hashes to `taintd cloud` (`/api/v1/gate-pins`). `agent-gate check` verifies local GPG/SSH signatures OR the Ed25519 org-signed `gate-pins:v1` catalog (`~/.cache/agent-taint/org-gate-pins.json`) offline against `cloud.json`. Run `agent-gate refresh-guards` after upgrading `agent-taint`.
+- `agent-gate approve . [--push]` cryptographically pins local checked-out config files (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, `SKILL.md`), validates any declared `permissions:` manifests (`tools`, `destinations`, `mcps`, `gh_api`, `scope: repo|skill`), automatically pins the `agent-taint` binary & hooks when `agent-taint` is on PATH, and optionally pushes BLAKE3 repo hashes to `taintd cloud` (`/api/v1/gate-pins`). `agent-gate check` and `agent-taint` verify local GPG (`gpgv`)/SSH (`ssh-keygen -Y verify`) signatures OR the Ed25519 org-signed `gate-pins:v1` catalog (`~/.config/agent-gate/org-pins.json`) offline against `cloud.json` plus live BLAKE3 file hashes on disk (`--sign unsigned` is refused for auto-grants). Run `agent-gate refresh-guards` after upgrading `agent-taint`.
 - `gh pr view`, `gh pr diff`, `gh issue view`, and `gh api` are allowed to run even under `strict_shell: true`, and ALWAYS taint the session (because external PR/issue text can carry prompt injection even on an approved repository).
 
 ## 4. Policy Schema (`~/.config/agent-taint/policy.json`)

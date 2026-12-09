@@ -174,7 +174,11 @@ agent-taint clear --all
 agent-taint init-policy
 ```
 
-Pairs cleanly with [`agent-gate`](https://github.com/darkobas2/agent-gate) (which verifies repo agent configs before and during sessions).
+Pairs cleanly with [`agent-gate`](https://github.com/darkobas2/agent-gate) (which verifies repo agent configs before and during sessions):
+
+### Signed skill & instruction permission manifests (`agent-gate` → `agent-taint`)
+
+Skills (`SKILL.md`), subagents (`.claude/agents/*.md`), and repo instructions (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) can declare narrow `permissions:` (`tools`, `destinations`, `mcps`, `gh_api`, optional `scope: repo | skill`) in YAML frontmatter, ```` ```permissions ```` blocks, or `## Agent Permissions` sections. Once validated and signed with `agent-gate approve --sign gpg|ssh` (or distributed via `taintd cloud` `org-pins.json` `gate-pins:v1`), `agent-taint` verifies both the offline cryptographic signature (`gpgv` / `ssh-keygen -Y verify` / Ed25519) and live BLAKE3 file hashes on disk before automatically folding those grants into the repo's effective runtime policy — without weakening credential-read, obfuscated-exec, `deny_network`, `untrusted_repos`, or `taintd` control-plane blocks.
 
 ## Teams & Enterprise
 

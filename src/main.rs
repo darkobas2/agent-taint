@@ -4,6 +4,7 @@ mod cloud_mcp;
 mod discover;
 mod doctor;
 mod ebpf;
+mod gate_grants;
 mod hooks;
 mod install;
 mod mcp_proxy;

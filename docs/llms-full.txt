@@ -61,7 +61,7 @@ Top-level fields:
 - `policy:v2`, `grant:v2`, `mcp-pins:v1`, & `gate-pins:v1` domain-separated Ed25519 server signatures with monotonic anti-rollback versioning.
 - Workload Authorization Grants (`WAG`, `oauth-wag+jwt` / RFC 7523): `/.well-known/jwks.json` + `POST /api/v1/wag/mint` issues short-lived EdDSA workload JWTs for enrolled endpoints (`agent-taint wag mint`), while `POST /oauth/token` and `POST /api/v1/enroll/wag` accept external OIDC/Claude WAG assertions from trusted SSRF-validated issuers (`/api/v1/wag/issuers`).
 - Skills & Config Drift Tracking (`/api/v1/skills` + `/api/v1/gate-pins`): `sync --push-discover` ships global & repo skill/config observations, records `added`/`modified`/`removed` change history, attributes `active_skill` on `audit_events`, and distributes Ed25519-signed `gate-pins:v1` approvals to `agent-gate`.
-- Cloud Management MCP (`POST /mcp` + `agent-taint cloud-mcp`): native 22-tool Streamable HTTP JSON-RPC 2.0 server with 3-tier RBAC (`Viewer` / `Operator` / strict `Admin`) and local stdio bridge (`--read-only`, `--print-config`). Mutating `taintd_*` MCP tools are hard-blocked by local `agent-taint` hooks whenever the calling session is tainted or `secrets_accessed` (even in `confirm` mode or when `taintd` is in `trusted_mcp_prefixes`).
+- Cloud Management MCP (`POST /mcp` + `agent-taint cloud-mcp`): native 22-tool Streamable HTTP JSON-RPC 2.0 server with 3-tier RBAC (`Viewer` / `Operator` / strict `Admin`) and local stdio bridge (`--store-token` encrypts via `systemd-creds --user` to `~/.config/agent-taint/admin.token.cred` or macOS Keychain / `secret-tool`, refusing plaintext token files unless `--allow-file-key`; `--read-only`, `--print-config`). Mutating `taintd_*` MCP tools are hard-blocked by local `agent-taint` hooks whenever the calling session is tainted or `secrets_accessed` (even in `confirm` mode or when `taintd` is in `trusted_mcp_prefixes`).
 - `--kind developer`: layered local allowlists under a non-weakenable fleet floor, or workspace-scoped lockdown via `managed_paths` + `managed_remotes` + `lock_local_policy` (personal folders stay 100% private with zero cloud telemetry).
 - `--kind agent`: strict cloud-only lockdown; local `policy.json` is ignored and local mutating CLIs are refused.
 - Learn -> Canary -> Enforce: multi-scope policy synthesis (`?machines=`, `?profile=`, `?tag=`, `?since=`) with baseline subtraction, `*.domain` wildcard collapse, Policy Impact Preview, tag-staged canary rollouts (`canary_tags` + promote/abort), and monotonic anti-rollback rollback.
@@ -89,6 +89,6 @@ agent-taint wag mint --audience <https://mcp.example.com> [--scope "..."] [--ttl
 agent-taint ci [--harness <h>] [--generate-github-action] -- <command...>
 agent-taint enroll --server <URL> --join-token <atj_...> [--kind developer|agent] [--machine <name>]
 agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit <age1...>] [--apply-grants] [--sync-mcp-pins] [--dry-run]
-agent-taint cloud-mcp [--server <URL>] [--token-env TAINTD_ADMIN_TOKEN] [--read-only] [--print-config]
+agent-taint cloud-mcp --store-token | cloud-mcp [--server <URL>] [--cred-file <path.cred>] [--read-only] [--print-config]
 agent-gate scan . | approve . [--push] | push . | check . | install <claude|cursor|vscode|agy|opencode> | refresh-guards [--allow-hash <blake3>]
 ```

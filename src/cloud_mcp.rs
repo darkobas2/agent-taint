@@ -1,7 +1,9 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -13,7 +15,10 @@ use crate::policy::{
     load_policy_for_context,
 };
 use crate::state::load_session;
-use crate::sync::{config_dir_for_policy, load_enrollment};
+use crate::sync::{
+    KeyBackend, command_exists, config_dir_for_policy, detect_key_backend, load_enrollment,
+    write_private_atomic,
+};
 
 const DEFAULT_TOKEN_ENV_VARS: &[&str] = &[
     "TAINTD_ADMIN_TOKEN",
@@ -22,13 +27,27 @@ const DEFAULT_TOKEN_ENV_VARS: &[&str] = &[
     "AGENT_TAINT_TOKEN",
 ];
 
+const KEYRING_ACCOUNT: &str = "cloud-mcp-token";
+const SYSTEMD_CRED_NAME: &str = "admin_token";
+
 pub struct CloudMcpOptions {
     pub server: Option<String>,
+    pub store_token: bool,
+    pub cred_file: Option<PathBuf>,
     pub token_env: Option<String>,
     pub token_file: Option<PathBuf>,
+    pub allow_file_key: bool,
     pub read_only: bool,
     pub session: Option<String>,
     pub print_config: bool,
+}
+
+pub fn admin_cred_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("admin.token.cred")
+}
+
+pub fn admin_file_token_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("admin.token")
 }
 
 struct SecureHeaderFile(PathBuf);
@@ -136,21 +155,264 @@ fn validate_bearer_token(raw: &str, source: &str) -> Result<String> {
     Ok(tok.to_string())
 }
 
+#[cfg(unix)]
+struct NoEchoGuard {
+    fd: i32,
+    orig: libc::termios,
+}
+
+#[cfg(unix)]
+impl NoEchoGuard {
+    fn acquire(fd: i32) -> Option<Self> {
+        // SAFETY: `tcgetattr`/`tcsetattr` operate on a valid TTY fd with zero-initialized termios struct.
+        unsafe {
+            let mut orig: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut orig) != 0 {
+                return None;
+            }
+            let mut raw = orig;
+            raw.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
+                return None;
+            }
+            Some(Self { fd, orig })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NoEchoGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores the saved termios flags on drop.
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+        }
+    }
+}
+
+fn read_token_from_stdin_or_tty() -> Result<String> {
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    #[cfg(unix)]
+    let _echo_guard = if is_tty {
+        eprint!("Enter agent-taint-cloud Bearer token: ");
+        let _ = std::io::stderr().flush();
+        NoEchoGuard::acquire(stdin.as_raw_fd())
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if is_tty {
+        eprint!("Enter agent-taint-cloud Bearer token: ");
+        let _ = std::io::stderr().flush();
+    }
+
+    let mut line = String::new();
+    let mut reader = BufReader::new(stdin.lock());
+    reader
+        .read_line(&mut line)
+        .context("reading Bearer token from stdin")?;
+    if is_tty {
+        eprintln!();
+    }
+    validate_bearer_token(&line, "stdin")
+}
+
+fn store_cloud_mcp_token(
+    token: &str,
+    cred_file: Option<&Path>,
+    allow_file_key: bool,
+    policy_path: &Path,
+) -> Result<(KeyBackend, String)> {
+    let clean = validate_bearer_token(token, "input")?;
+    let config_dir = config_dir_for_policy(policy_path);
+    fs::create_dir_all(&config_dir)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700));
+
+    let backend = if cred_file.is_some() {
+        KeyBackend::SystemdCreds
+    } else {
+        detect_key_backend(allow_file_key)?
+    };
+
+    match backend {
+        KeyBackend::SystemdCreds => {
+            let dest = cred_file
+                .map(PathBuf::from)
+                .unwrap_or_else(|| admin_cred_path(&config_dir));
+            if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+            let mut child = Command::new("systemd-creds")
+                .args([
+                    "encrypt",
+                    "--user",
+                    &format!("--name={SYSTEMD_CRED_NAME}"),
+                    "-",
+                ])
+                .arg(&dest)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("executing systemd-creds encrypt")?;
+            if let Some(mut child_in) = child.stdin.take() {
+                child_in.write_all(clean.as_bytes())?;
+            }
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                bail!(
+                    "systemd-creds encrypt failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            #[cfg(unix)]
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+            Ok((backend, dest.display().to_string()))
+        }
+        KeyBackend::MacosKeychain => {
+            let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
+            let mut child = Command::new("/usr/bin/security")
+                .arg("-i")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("executing /usr/bin/security")?;
+            if let Some(mut child_in) = child.stdin.take() {
+                writeln!(
+                    child_in,
+                    "add-generic-password -U -s \"agent-taint\" -a \"{KEYRING_ACCOUNT}\" -w \"{escaped}\""
+                )?;
+            }
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                bail!(
+                    "macOS Keychain store failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok((backend, format!("macOS Keychain ({KEYRING_ACCOUNT})")))
+        }
+        KeyBackend::SecretTool => {
+            let mut child = Command::new("secret-tool")
+                .args([
+                    "store",
+                    "--label=agent-taint cloud-mcp token",
+                    "service",
+                    "agent-taint",
+                    "account",
+                    KEYRING_ACCOUNT,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("executing secret-tool store")?;
+            if let Some(mut child_in) = child.stdin.take() {
+                child_in.write_all(clean.as_bytes())?;
+            }
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                bail!(
+                    "secret-tool store failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok((backend, format!("secret-tool ({KEYRING_ACCOUNT})")))
+        }
+        KeyBackend::File => {
+            eprintln!(
+                "Warning: using 0600 file token backend (--allow-file-key). Prefer systemd-creds or macOS Keychain where available."
+            );
+            let dest = admin_file_token_path(&config_dir);
+            write_private_atomic(&dest, format!("{clean}\n").as_bytes())
+                .with_context(|| format!("writing {}", dest.display()))?;
+            Ok((backend, dest.display().to_string()))
+        }
+    }
+}
+
+fn decrypt_systemd_cred_file(src: &Path) -> Result<String> {
+    let out = Command::new("systemd-creds")
+        .args([
+            "decrypt",
+            "--user",
+            "--refuse-null",
+            &format!("--name={SYSTEMD_CRED_NAME}"),
+        ])
+        .arg(src)
+        .arg("-")
+        .output()
+        .context("executing systemd-creds decrypt")?;
+    if !out.status.success() {
+        bail!(
+            "systemd-creds decrypt failed for {}: {}",
+            src.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    validate_bearer_token(
+        &String::from_utf8_lossy(&out.stdout),
+        &format!("systemd-creds ({})", src.display()),
+    )
+}
+
 fn resolve_bearer_token(
+    cred_file: Option<&Path>,
     token_env: Option<&str>,
     token_file: Option<&Path>,
+    allow_file_key: bool,
     policy_path: &Path,
 ) -> Result<String> {
+    // 1. Fast-path: systemd `LoadCredentialEncrypted=admin_token:...` ephemeral tmpfs
+    if let Ok(cred_dir) = std::env::var("CREDENTIALS_DIRECTORY")
+        && !cred_dir.trim().is_empty()
+    {
+        let p = PathBuf::from(cred_dir).join(SYSTEMD_CRED_NAME);
+        if p.is_file() {
+            let raw = fs::read_to_string(&p)
+                .with_context(|| format!("reading systemd credential {}", p.display()))?;
+            return validate_bearer_token(&raw, &format!("$CREDENTIALS_DIRECTORY/{SYSTEMD_CRED_NAME}"));
+        }
+    }
+
+    // 2. Explicit encrypted `--cred-file <path>` via `systemd-creds decrypt --user`
+    if let Some(src) = cred_file {
+        return decrypt_systemd_cred_file(src);
+    }
+
+    // 3. Explicit `--token-file` requires `--allow-file-key` (plaintext files are refused by default)
     if let Some(path) = token_file {
+        if !allow_file_key {
+            bail!(
+                "refusing to read plaintext token file {} without `--allow-file-key`; store encrypted credentials via `agent-taint cloud-mcp --store-token` (systemd-creds) instead",
+                path.display()
+            );
+        }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("reading token file {}", path.display()))?;
         return validate_bearer_token(&raw, &path.display().to_string());
     }
+
+    // 4. Explicit `--token-env <VAR>`
     if let Some(var) = token_env.map(str::trim).filter(|s| !s.is_empty()) {
         let raw = std::env::var(var)
             .with_context(|| format!("environment variable `{var}` is not set"))?;
         return validate_bearer_token(&raw, &format!("${var}"));
     }
+
+    // 5. Default encrypted `systemd-creds` file `~/.config/agent-taint/admin.token.cred`
+    let config_dir = config_dir_for_policy(policy_path);
+    let default_cred = admin_cred_path(&config_dir);
+    if default_cred.is_file() {
+        return decrypt_systemd_cred_file(&default_cred);
+    }
+
+    // 6. Standard environment variables (e.g. CI or ephemeral shell export)
     for var in DEFAULT_TOKEN_ENV_VARS {
         if let Ok(val) = std::env::var(var)
             && !val.trim().is_empty()
@@ -158,15 +420,67 @@ fn resolve_bearer_token(
             return validate_bearer_token(&val, &format!("${var}"));
         }
     }
-    let default_file = config_dir_for_policy(policy_path).join("admin.token");
+
+    // 7. OS keyring lookup (macOS Keychain or Linux libsecret `secret-tool`)
+    if cfg!(target_os = "macos")
+        && (Path::new("/usr/bin/security").exists() || command_exists("security"))
+    {
+        let out = Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "agent-taint",
+                "-a",
+                KEYRING_ACCOUNT,
+                "-w",
+            ])
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            let raw = String::from_utf8_lossy(&o.stdout);
+            if !raw.trim().is_empty() {
+                return validate_bearer_token(&raw, "macOS Keychain");
+            }
+        }
+    } else if !cfg!(target_os = "macos") && command_exists("secret-tool") {
+        let out = Command::new("secret-tool")
+            .args([
+                "lookup",
+                "service",
+                "agent-taint",
+                "account",
+                KEYRING_ACCOUNT,
+            ])
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            let raw = String::from_utf8_lossy(&o.stdout);
+            if !raw.trim().is_empty() {
+                return validate_bearer_token(&raw, "secret-tool");
+            }
+        }
+    }
+
+    // 8. Legacy plaintext file check: refuse unless `--allow-file-key` was passed
+    let default_file = admin_file_token_path(&config_dir);
     if default_file.is_file() {
+        if !allow_file_key {
+            bail!(
+                "refusing plaintext token file {} (plaintext token files are disabled by default); migrate to systemd-creds with `agent-taint cloud-mcp --store-token < {}` and delete the plaintext file",
+                default_file.display(),
+                default_file.display()
+            );
+        }
         let raw = fs::read_to_string(&default_file)
             .with_context(|| format!("reading {}", default_file.display()))?;
         return validate_bearer_token(&raw, &default_file.display().to_string());
     }
+
     bail!(
-        "no control-plane Bearer token found; set `TAINTD_ADMIN_TOKEN` (or `TAINTD_API_TOKEN` for read-only), pass `--token-env <VAR>`, or store a 0600 token at {}",
-        default_file.display()
+        "no control-plane credential found; encrypt and store your token via `agent-taint cloud-mcp --store-token` (systemd-creds -> {})",
+        default_cred.display()
     )
 }
 
@@ -385,14 +699,18 @@ fn request_contains_tools_list(msg: &Value) -> bool {
     }
 }
 
-fn print_harness_config_snippet(server_base: &str, read_only: bool) -> Result<()> {
+fn build_harness_config_snippet(
+    server_base: &str,
+    cred_file: Option<&Path>,
+    read_only: bool,
+) -> Result<(Value, String)> {
     let endpoint = resolve_mcp_endpoint_url(server_base)?;
     let base = endpoint.trim_end_matches("/mcp");
-    let mut args = vec![
-        json!("cloud-mcp"),
-        json!("--server"),
-        json!(base),
-    ];
+    let mut args = vec![json!("cloud-mcp"), json!("--server"), json!(base)];
+    if let Some(cf) = cred_file {
+        args.push(json!("--cred-file"));
+        args.push(json!(cf.display().to_string()));
+    }
     if read_only {
         args.push(json!("--read-only"));
     }
@@ -400,16 +718,22 @@ fn print_harness_config_snippet(server_base: &str, read_only: bool) -> Result<()
         "mcpServers": {
             "taintd": {
                 "command": "agent-taint",
-                "args": args,
-                "env": {
-                    "TAINTD_ADMIN_TOKEN": "<YOUR_TAINTD_ADMIN_OR_API_TOKEN>"
-                }
+                "args": args
             }
         }
     });
+    Ok((snippet, endpoint))
+}
+
+fn print_harness_config_snippet(
+    server_base: &str,
+    cred_file: Option<&Path>,
+    read_only: bool,
+) -> Result<()> {
+    let (snippet, endpoint) = build_harness_config_snippet(server_base, cred_file, read_only)?;
     println!("{}", serde_json::to_string_pretty(&snippet)?);
     eprintln!(
-        "\n# Tip: trust `taintd` locally so read-only fleet queries do not taint your admin session:\n#   agent-taint trusted-mcp add -g taintd\n# (Mutating tools remain hard-blocked automatically whenever a session becomes tainted.)\n# Direct Streamable HTTP endpoint is also available at: {endpoint}"
+        "\n# 1. Store your token encrypted via systemd-creds (or macOS Keychain / secret-tool — never in plaintext files):\n#      agent-taint cloud-mcp --store-token\n# 2. Trust `taintd` locally so read-only fleet queries do not taint your admin session:\n#      agent-taint trusted-mcp add -g taintd\n# (Mutating tools remain hard-blocked automatically whenever a session becomes tainted.)\n# Direct Streamable HTTP endpoint: {endpoint}"
     );
     Ok(())
 }
@@ -420,16 +744,33 @@ pub fn run_cloud_mcp(
     state_dir: &Path,
     policy_path: &Path,
 ) -> Result<ExitCode> {
+    if opts.store_token {
+        let tok = read_token_from_stdin_or_tty()?;
+        let (backend, loc) = store_cloud_mcp_token(
+            &tok,
+            opts.cred_file.as_deref(),
+            opts.allow_file_key,
+            policy_path,
+        )?;
+        eprintln!(
+            "Stored cloud-mcp Bearer token in {} ({loc})",
+            backend.as_str()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let server_base = resolve_server_base(opts.server.as_deref(), policy_path)?;
     if opts.print_config {
-        print_harness_config_snippet(&server_base, opts.read_only)?;
+        print_harness_config_snippet(&server_base, opts.cred_file.as_deref(), opts.read_only)?;
         return Ok(ExitCode::SUCCESS);
     }
 
     let endpoint_url = resolve_mcp_endpoint_url(&server_base)?;
     let token = resolve_bearer_token(
+        opts.cred_file.as_deref(),
         opts.token_env.as_deref(),
         opts.token_file.as_deref(),
+        opts.allow_file_key,
         policy_path,
     )?;
     let session_id = opts.session.or_else(|| {
@@ -719,5 +1060,65 @@ mod tests {
         let parsed: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["result"]["ok"], true);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn print_config_never_embeds_plaintext_env_token_and_plaintext_files_are_refused_by_default() {
+        let (snippet, endpoint) =
+            build_harness_config_snippet("https://darkllm.illegal.audio/taintd", None, false)
+                .unwrap();
+        assert_eq!(endpoint, "https://darkllm.illegal.audio/taintd/mcp");
+        assert!(
+            snippet["mcpServers"]["taintd"].get("env").is_none(),
+            "printed MCP config must never embed plaintext token env vars: {snippet}"
+        );
+
+        let tmp =
+            std::env::temp_dir().join(format!("at-cloud-mcp-cred-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let pol_path = tmp.join("policy.json");
+        let plain_file = admin_file_token_path(&tmp);
+        fs::write(&plain_file, "plaintext-tok\n").unwrap();
+
+        // Plaintext `admin.token` and `--token-file` must be refused without `--allow-file-key`
+        let err_default = resolve_bearer_token(None, None, None, false, &pol_path).unwrap_err();
+        assert!(
+            err_default.to_string().contains("refusing plaintext token file"),
+            "unexpected error: {err_default}"
+        );
+        let err_explicit =
+            resolve_bearer_token(None, None, Some(&plain_file), false, &pol_path).unwrap_err();
+        assert!(
+            err_explicit
+                .to_string()
+                .contains("without `--allow-file-key`"),
+            "unexpected error: {err_explicit}"
+        );
+
+        // Allowed only when `--allow-file-key` is explicitly set
+        assert_eq!(
+            resolve_bearer_token(None, None, Some(&plain_file), true, &pol_path).unwrap(),
+            "plaintext-tok"
+        );
+        fs::remove_file(&plain_file).unwrap();
+
+        // If `systemd-creds --user` is available on this host, verify full encrypted `.cred` round-trip!
+        if let Ok(KeyBackend::SystemdCreds) = detect_key_backend(false) {
+            let (backend, loc) =
+                store_cloud_mcp_token("at_systemd_encrypted_tok_123", None, false, &pol_path)
+                    .unwrap();
+            assert_eq!(backend, KeyBackend::SystemdCreds);
+            assert!(loc.ends_with("admin.token.cred"));
+            let raw_bytes = fs::read(admin_cred_path(&tmp)).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&raw_bytes).contains("at_systemd_encrypted_tok_123"),
+                "ciphertext on disk must not contain plaintext token"
+            );
+            let decrypted = resolve_bearer_token(None, None, None, false, &pol_path).unwrap();
+            assert_eq!(decrypted, "at_systemd_encrypted_tok_123");
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

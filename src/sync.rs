@@ -47,7 +47,7 @@ fn random_nonce() -> Result<String> {
 }
 
 /// Write `bytes` atomically via a `0o600` temp file (`create_new(true).mode(0o600)`) + `rename`.
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -194,7 +194,7 @@ fn probe_systemd_creds_user() -> bool {
         .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
-fn command_exists(bin: &str) -> bool {
+pub(crate) fn command_exists(bin: &str) -> bool {
     Command::new("sh")
         .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
         .status()

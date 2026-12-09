@@ -390,25 +390,34 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Run a local stdio MCP server bridging to `agent-taint-cloud` (`/mcp`), with tainted-session self-protection
+    /// Run a local stdio MCP server bridging to `agent-taint-cloud` (`/mcp`), using `systemd-creds` / OS keyring auth and tainted-session self-protection
     #[command(name = "cloud-mcp")]
     CloudMcp {
         /// Control plane base URL (defaults to `TAINTD_URL`, `AGENT_TAINT_SERVER`, or enrolled `cloud.json`)
         #[arg(long)]
         server: Option<String>,
-        /// Environment variable name holding the Bearer token (default checks `TAINTD_ADMIN_TOKEN`, `TAINTD_API_TOKEN`, `AGENT_TAINT_TOKEN`)
+        /// Read the Bearer token from stdin/TTY and store it encrypted via `systemd-creds --user` (`~/.config/agent-taint/admin.token.cred`), macOS Keychain, or `secret-tool`
+        #[arg(long, alias = "set-token")]
+        store_token: bool,
+        /// Path to a `systemd-creds` encrypted credential file (default: `~/.config/agent-taint/admin.token.cred`)
+        #[arg(long)]
+        cred_file: Option<PathBuf>,
+        /// Environment variable name holding the Bearer token (for CI/ephemeral containers)
         #[arg(long)]
         token_env: Option<String>,
-        /// Path to a local 0600 file holding the Bearer token (default fallback: `~/.config/agent-taint/admin.token`)
+        /// Path to a plaintext 0600 token file (refused unless `--allow-file-key` is also set)
         #[arg(long)]
         token_file: Option<PathBuf>,
+        /// Allow 0600 plaintext file token fallback on containers/headless hosts without `systemd-creds`, Keychain, or `secret-tool`
+        #[arg(long)]
+        allow_file_key: bool,
         /// Restrict the MCP bridge strictly to read-only posture/audit/skills/policy-preview tools
         #[arg(long)]
         read_only: bool,
         /// Optional local session ID to enforce taint checks directly inside the stdio bridge
         #[arg(long)]
         session: Option<String>,
-        /// Print a ready-to-paste `mcpServers` JSON config snippet for Claude Code / Cursor / Antigravity and exit
+        /// Print a ready-to-paste `mcpServers` JSON config snippet (with zero plaintext secrets) and exit
         #[arg(long)]
         print_config: bool,
     },
@@ -1647,16 +1656,22 @@ fn real_main() -> Result<ExitCode> {
         }
         Cmd::CloudMcp {
             server,
+            store_token,
+            cred_file,
             token_env,
             token_file,
+            allow_file_key,
             read_only,
             session,
             print_config,
         } => run_cloud_mcp(
             CloudMcpOptions {
                 server,
+                store_token,
+                cred_file,
                 token_env,
                 token_file,
+                allow_file_key,
                 read_only,
                 session,
                 print_config,

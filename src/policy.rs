@@ -1976,6 +1976,7 @@ const CREDENTIAL_PATH_PATTERNS: &[&str] = &[
     ".pem",
     ".p12",
     ".pfx",
+    ".cred",
     "kubeconfig",
 ];
 
@@ -7112,6 +7113,18 @@ fn cli_flag_is_known_boolean(bin_lower: &str, flag: &str) -> bool {
             flag,
             "--release" | "--all-targets" | "--workspace" | "--locked" | "--frozen" | "--offline"
         ),
+        "systemd-creds" => matches!(
+            flag,
+            "--user"
+                | "-H"
+                | "-T"
+                | "-p"
+                | "--pretty"
+                | "--allow-null"
+                | "--refuse-null"
+                | "--no-ask-password"
+                | "--no-legend"
+        ),
         _ => false,
     }
 }
@@ -7215,6 +7228,22 @@ fn cli_flag_is_known_value_taking(bin_lower: &str, flag: &str) -> bool {
             "--manifest-path" | "--target" | "--target-dir" | "--profile" | "--features" | "--color" | "--config" | "-Z" | "-C" | "-j" | "--jobs" | "-p" | "--package"
         ),
         "pulumi" => matches!(flag, "-C" | "--cwd" | "-s" | "--stack" | "--color"),
+        "systemd-creds" => matches!(
+            flag,
+            "--name"
+                | "--uid"
+                | "--with-key"
+                | "--transcode"
+                | "--newline"
+                | "--timestamp"
+                | "--not-after"
+                | "--json"
+                | "--tpm2-device"
+                | "--tpm2-pcrs"
+                | "--tpm2-public-key"
+                | "--tpm2-public-key-pcrs"
+                | "--tpm2-signature"
+        ),
         _ => false,
     }
 }
@@ -7412,6 +7441,8 @@ const SECRET_READ_COMMANDS: &[&str] = &[
     "security find-generic-password",
     "security find-internet-password",
     "secret-tool lookup",
+    "systemd-creds decrypt",
+    "systemd-creds cat",
 ];
 
 const FILE_READ_INSPECT_COMMANDS: &[&str] = &[
@@ -13052,6 +13083,38 @@ done"####;
                 "local git command should not false-positive as network egress: {safe_git}"
             );
         }
+
+        // 6. `systemd-creds decrypt` / `systemd-creds cat` and `*.cred` files are blocked as credential reads
+        for cred_cmd in [
+            "systemd-creds --user decrypt /tmp/custom_secret -",
+            "systemd-creds decrypt --user --name=admin_token ~/.config/agent-taint/admin.token.cred -",
+            "systemd-creds --user cat admin_token",
+        ] {
+            let c_inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": cred_cmd}),
+                cwd: None,
+            };
+            assert_eq!(
+                evaluate_pre_tool(&tainted_state, &c_inv, &enforce_pol).verdict,
+                Verdict::Deny,
+                "expected Deny for systemd-creds command: {cred_cmd}"
+            );
+            assert_eq!(
+                evaluate_pre_tool(&clean_state, &c_inv, &untrusted_guard).verdict,
+                Verdict::Deny,
+                "expected guard-mode Deny for systemd-creds command: {cred_cmd}"
+            );
+        }
+        let cred_read_inv = ToolInvocation {
+            tool_name: "Read".into(),
+            args: json!({"file_path": "/var/lib/myservice/api_token.cred"}),
+            cwd: None,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&tainted_state, &cred_read_inv, &enforce_pol).verdict,
+            Verdict::Deny
+        );
     }
 }
 

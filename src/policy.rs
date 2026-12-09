@@ -3038,14 +3038,6 @@ fn tokenize_shell_preserve_case(cmd: &str) -> Vec<String> {
     tokens
 }
 
-fn tokenize_shell(cmd: &str) -> Vec<String> {
-    tokenize_shell_preserve_case(cmd)
-        .into_iter()
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     h == "localhost"
@@ -7443,6 +7435,7 @@ const SECRET_READ_COMMANDS: &[&str] = &[
     "secret-tool lookup",
     "systemd-creds decrypt",
     "systemd-creds cat",
+    "kubectl config view",
 ];
 
 const FILE_READ_INSPECT_COMMANDS: &[&str] = &[
@@ -7693,22 +7686,1080 @@ fn is_safe_ssh_dash_o_path(opt_expr: &str, cwd: Option<&str>) -> bool {
     }
 }
 
+fn is_safe_kubeconfig_client_path(raw: &str, cwd: Option<&str>) -> bool {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '\'' | '"'));
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('`')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+        || trimmed.contains('[')
+    {
+        return false;
+    }
+
+    let check_single = |cand: &str| -> Option<String> {
+        let lower = cand.to_ascii_lowercase();
+        let rel = if let Some(r) = cand
+            .strip_prefix("~/.kube/")
+            .or_else(|| cand.strip_prefix("$HOME/.kube/"))
+            .or_else(|| cand.strip_prefix("${HOME}/.kube/"))
+        {
+            r
+        } else if lower.starts_with("$home/.kube/") {
+            &cand["$home/.kube/".len()..]
+        } else if lower.starts_with("${home}/.kube/") {
+            &cand["${home}/.kube/".len()..]
+        } else if lower.starts_with("/root/.kube/") {
+            &cand["/root/.kube/".len()..]
+        } else {
+            let after_home = lower
+                .strip_prefix("/home/")
+                .map(|_| &cand["/home/".len()..])
+                .or_else(|| {
+                    lower
+                        .strip_prefix("/users/")
+                        .map(|_| &cand["/users/".len()..])
+                })?;
+            let slash = after_home.find('/')?;
+            let user = &after_home[..slash];
+            if user.is_empty() || user == "." || user == ".." || user.contains('$') {
+                return None;
+            }
+            let rest = &after_home[slash..];
+            if rest.len() <= "/.kube/".len()
+                || !rest[.."/.kube/".len()].eq_ignore_ascii_case("/.kube/")
+            {
+                return None;
+            }
+            &rest["/.kube/".len()..]
+        };
+
+        if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') || rel.contains('$') {
+            return None;
+        }
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.is_empty()
+            || parts.len() > 2
+            || parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..")
+        {
+            return None;
+        }
+        Some(rel.to_ascii_lowercase())
+    };
+
+    let Some(rel_l) = check_single(trimmed).or_else(|| {
+        normalize_tool_path_candidates(trimmed, cwd)
+            .into_iter()
+            .find_map(|c| check_single(&c))
+    }) else {
+        return false;
+    };
+
+    !rel_l.ends_with(".key")
+        && !rel_l.ends_with(".pem")
+        && !rel_l.ends_with(".p12")
+        && !rel_l.ends_with(".pfx")
+        && !rel_l.ends_with(".cred")
+        && !rel_l.contains("id_rsa")
+        && !rel_l.contains("id_ed25519")
+        && !rel_l.contains("id_ecdsa")
+        && !rel_l.contains("authorized_keys")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentArgRole {
+    /// `args[0]` binary / command word.
+    CommandWord,
+    /// CLI slot that is strictly literal text, message body, regex pattern, or filter expression
+    /// and is never opened as a file or socket by the binary.
+    NonPathLiteral,
+    /// Validated client-owned local config/identity/socket option (e.g. `ssh -F ~/.ssh/config`,
+    /// `kubectl --kubeconfig ~/.kube/config` on non-exporting subcommands).
+    ClientOwnConfig,
+    /// Inline script / program code passed directly on the command line (`python -c`, `node -e`,
+    /// `awk '<prog>'`, or `<<< '<code>'` to an interpreter).
+    InlineCode,
+    /// Trailing `ssh` remote shell tokens that are evaluated recursively as their own command string.
+    DelegatedRemoteShell,
+    /// Default fail-closed role for file operands, file-input flags, unknown flags/commands, and redirections.
+    PathOrUnknown,
+}
+
+fn can_be_non_path_literal(tok: &str) -> bool {
+    if is_io_redirection_token(tok).is_some()
+        || tok.contains("$(")
+        || tok.contains('`')
+        || tok.contains("<(")
+        || tok.contains(">(")
+    {
+        return false;
+    }
+    !is_home_dotpath_glob(&tok.to_ascii_lowercase())
+}
+
+fn next_non_redir_arg(args: &[String], is_redir: &[bool], mut idx: usize) -> Option<usize> {
+    while idx < args.len() {
+        if !is_redir[idx] {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn is_known_grep_rg_bool_long_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--hidden"
+            | "--no-ignore"
+            | "--no-ignore-vcs"
+            | "--no-ignore-dot"
+            | "--no-ignore-global"
+            | "--no-ignore-parent"
+            | "--no-ignore-exclude"
+            | "--no-ignore-files"
+            | "--no-ignore-messages"
+            | "--fixed-strings"
+            | "--extended-regexp"
+            | "--basic-regexp"
+            | "--perl-regexp"
+            | "--pcre2"
+            | "--auto-hybrid-regex"
+            | "--no-pcre2-unicode"
+            | "--pcre2-unicode"
+            | "--smart-case"
+            | "--ignore-case"
+            | "--case-sensitive"
+            | "--word-regexp"
+            | "--line-regexp"
+            | "--invert-match"
+            | "--line-number"
+            | "--no-line-number"
+            | "--column"
+            | "--no-column"
+            | "--byte-offset"
+            | "--b"
+            | "--unix-byte-offsets"
+            | "--with-filename"
+            | "--no-filename"
+            | "--files"
+            | "--files-with-matches"
+            | "--files-without-match"
+            | "--count"
+            | "--count-matches"
+            | "--only-matching"
+            | "--quiet"
+            | "--silent"
+            | "--text"
+            | "--binary"
+            | "--multiline"
+            | "--multiline-dotall"
+            | "--no-multiline"
+            | "--follow"
+            | "--no-follow"
+            | "--no-messages"
+            | "--null"
+            | "--null-data"
+            | "--heading"
+            | "--no-heading"
+            | "--vimgrep"
+            | "--json"
+            | "--stats"
+            | "--trim"
+            | "--passthru"
+            | "--pretty"
+            | "--mmap"
+            | "--no-mmap"
+            | "--no-config"
+            | "--one-file-system"
+            | "--recursive"
+            | "--dereference-recursive"
+            | "--untracked"
+            | "--no-index"
+            | "--cached"
+            | "--full-name"
+            | "--break"
+            | "-- line-buffered"
+            | "--line-buffered"
+            | "--block-buffered"
+            | "--include-zero"
+            | "--search-zip"
+            | "--no-search-zip"
+            | "--crlf"
+            | "--no-crlf"
+            | "--no-unicode"
+            | "--unicode"
+    )
+}
+
+fn is_known_grep_rg_val_long_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--after-context"
+            | "--before-context"
+            | "--context"
+            | "--max-count"
+            | "--max-columns"
+            | "--max-depth"
+            | "--maxdepth"
+            | "--max-filesize"
+            | "--threads"
+            | "--type"
+            | "--type-not"
+            | "--type-add"
+            | "--type-clear"
+            | "--glob"
+            | "--iglob"
+            | "--include"
+            | "--exclude"
+            | "--exclude-from"
+            | "--exclude-dir"
+            | "--color"
+            | "--colour"
+            | "--colors"
+            | "--encoding"
+            | "--engine"
+            | "--binary-files"
+            | "--devices"
+            | "--directories"
+            | "--label"
+            | "--path-separator"
+            | "--context-separator"
+            | "--field-context-separator"
+            | "--field-match-separator"
+            | "--dfa-size-limit"
+            | "--regex-size-limit"
+            | "--sort"
+            | "--sortr"
+            | "--pre"
+            | "--pre-glob"
+            | "--ignore-file"
+            | "--hyperlink-format"
+    )
+}
+
+fn classify_grep_like_roles(
+    args: &[String],
+    start_idx: usize,
+    is_rg: bool,
+    is_redir: &[bool],
+    roles: &mut [SegmentArgRole],
+) {
+    let mut i = start_idx;
+    let mut after_double_dash = false;
+    let mut has_explicit_pattern = false;
+    let mut seen_first_positional = false;
+    let mut saw_unknown_flag = false;
+
+    while i < args.len() {
+        if is_redir[i] {
+            i += 1;
+            continue;
+        }
+        let a = args[i].as_str();
+        if !after_double_dash {
+            if a == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if a == "-e" || a == "--regexp" {
+                has_explicit_pattern = true;
+                if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                    if can_be_non_path_literal(&args[val_i]) {
+                        roles[val_i] = SegmentArgRole::NonPathLiteral;
+                    }
+                    i = val_i + 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if a.starts_with("--regexp=") {
+                has_explicit_pattern = true;
+                if can_be_non_path_literal(a) {
+                    roles[i] = SegmentArgRole::NonPathLiteral;
+                }
+                i += 1;
+                continue;
+            }
+            if a == "-f" || a == "--file" {
+                has_explicit_pattern = true;
+                if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                    i = val_i + 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if a.starts_with("--file=") {
+                has_explicit_pattern = true;
+                i += 1;
+                continue;
+            }
+            if is_rg && (a == "-r" || a == "--replace") {
+                if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                    if can_be_non_path_literal(&args[val_i]) {
+                        roles[val_i] = SegmentArgRole::NonPathLiteral;
+                    }
+                    i = val_i + 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if is_rg && a.starts_with("--replace=") {
+                if can_be_non_path_literal(a) {
+                    roles[i] = SegmentArgRole::NonPathLiteral;
+                }
+                i += 1;
+                continue;
+            }
+            if a.starts_with("--") {
+                if a.contains('=') || is_known_grep_rg_bool_long_flag(a) {
+                    i += 1;
+                    continue;
+                }
+                if is_known_grep_rg_val_long_flag(a) {
+                    i = next_non_redir_arg(args, is_redir, i + 1)
+                        .map(|vi| vi + 1)
+                        .unwrap_or(args.len());
+                    continue;
+                }
+                // Unknown `--flag` without `=`: fail closed on positional pattern slot.
+                saw_unknown_flag = true;
+                i += 1;
+                continue;
+            }
+            if a.starts_with('-') && a.len() > 1 {
+                let chars: Vec<char> = a[1..].chars().collect();
+                let mut advance_to = i + 1;
+                for (ci, ch) in chars.iter().copied().enumerate() {
+                    let at_end = ci + 1 == chars.len();
+                    if ch == 'e' {
+                        has_explicit_pattern = true;
+                        if at_end {
+                            if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                                if can_be_non_path_literal(&args[val_i]) {
+                                    roles[val_i] = SegmentArgRole::NonPathLiteral;
+                                }
+                                advance_to = val_i + 1;
+                            }
+                        } else if can_be_non_path_literal(a) {
+                            roles[i] = SegmentArgRole::NonPathLiteral;
+                        }
+                        break;
+                    }
+                    if ch == 'f' {
+                        has_explicit_pattern = true;
+                        if at_end
+                            && let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1)
+                        {
+                            advance_to = val_i + 1;
+                        }
+                        break;
+                    }
+                    if is_rg && ch == 'r' {
+                        if at_end {
+                            if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                                if can_be_non_path_literal(&args[val_i]) {
+                                    roles[val_i] = SegmentArgRole::NonPathLiteral;
+                                }
+                                advance_to = val_i + 1;
+                            }
+                        } else if can_be_non_path_literal(a) {
+                            roles[i] = SegmentArgRole::NonPathLiteral;
+                        }
+                        break;
+                    }
+                    let takes_val = if is_rg {
+                        matches!(
+                            ch,
+                            'A' | 'B' | 'C' | 'E' | 'g' | 'j' | 'M' | 'm' | 't' | 'T'
+                        )
+                    } else {
+                        matches!(ch, 'A' | 'B' | 'C' | 'D' | 'd' | 'm' | 'O')
+                    };
+                    if takes_val {
+                        if at_end
+                            && let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1)
+                        {
+                            advance_to = val_i + 1;
+                        }
+                        break;
+                    }
+                }
+                i = advance_to;
+                continue;
+            }
+        }
+
+        // Positional operand: first positional is the regex pattern only when no `-e` / `-f`
+        // and no unrecognized long flag appeared; all subsequent positionals are target paths.
+        if !seen_first_positional {
+            seen_first_positional = true;
+            if !has_explicit_pattern && !saw_unknown_flag && can_be_non_path_literal(a) {
+                roles[i] = SegmentArgRole::NonPathLiteral;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Classify each token of `args` (`strip_segment_prefix(&exp_seg)`) by its semantic CLI argument role.
+/// Fails closed (`SegmentArgRole::PathOrUnknown`) for all unknown commands, unknown flags, file-input flags,
+/// positional file operands, and I/O redirections.
+fn classify_segment_arg_roles(
+    args: &[String],
+    bin_l: &str,
+    cwd: Option<&str>,
+) -> (Vec<SegmentArgRole>, Option<String>) {
+    if args.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut roles = vec![SegmentArgRole::PathOrUnknown; args.len()];
+    roles[0] = SegmentArgRole::CommandWord;
+
+    // Pre-mark all I/O redirection tokens and their consumed targets so per-CLI parsers never
+    // treat a redirection operand (`< ~/.ssh/id_rsa`) as a literal message or regex pattern.
+    let mut is_redir = vec![false; args.len()];
+    let is_code_interp = is_inline_interpreter(bin_l)
+        || matches!(bin_l, "awk" | "gawk" | "mawk" | "nawk");
+    let mut ri = 1usize;
+    while ri < args.len() {
+        let tok = args[ri].as_str();
+        if let Some(consumes_next) = is_io_redirection_token(tok) {
+            is_redir[ri] = true;
+            if tok == "<<<" && is_code_interp && ri + 1 < args.len() {
+                roles[ri + 1] = SegmentArgRole::InlineCode;
+            } else if tok.starts_with("<<<") && tok.len() > 3 && is_code_interp {
+                roles[ri] = SegmentArgRole::InlineCode;
+            }
+            if consumes_next && ri + 1 < args.len() {
+                is_redir[ri + 1] = true;
+                ri += 2;
+                continue;
+            }
+        }
+        ri += 1;
+    }
+    let is_redir = is_redir.as_slice();
+
+    // 1. OpenSSH client binaries (`ssh`, `scp`, `sftp`)
+    if matches!(bin_l, "ssh" | "scp" | "sftp") {
+        let (safe_indices, remote_cmd, remote_indices) =
+            analyze_ssh_client_segment(args, bin_l, cwd);
+        for idx in safe_indices {
+            if idx < roles.len() && !is_redir[idx] {
+                roles[idx] = SegmentArgRole::ClientOwnConfig;
+            }
+        }
+        for idx in remote_indices {
+            if idx < roles.len() && !is_redir[idx] {
+                roles[idx] = SegmentArgRole::DelegatedRemoteShell;
+            }
+        }
+        return (roles, remote_cmd);
+    }
+
+    // 2. Pure stdout formatters (`echo`, `printf`) — never open files
+    if matches!(bin_l, "echo" | "printf") {
+        for i in 1..args.len() {
+            if !is_redir[i] && can_be_non_path_literal(&args[i]) {
+                roles[i] = SegmentArgRole::NonPathLiteral;
+            }
+        }
+        return (roles, None);
+    }
+
+    // 3. `grep` / `egrep` / `fgrep` / `rg` / `ugrep` / `ack`
+    if matches!(bin_l, "grep" | "egrep" | "fgrep" | "rg" | "ugrep" | "ack") {
+        classify_grep_like_roles(args, 1, bin_l == "rg", is_redir, &mut roles);
+        return (roles, None);
+    }
+
+    // 4. `git` subcommands
+    if bin_l == "git" {
+        if let Some((sub, sub_args)) = find_git_subcommand_and_args(args) {
+            let sub_l = sub.to_ascii_lowercase();
+            let sub_offset = args.len().saturating_sub(sub_args.len());
+            if sub_l == "grep" {
+                classify_grep_like_roles(args, sub_offset, false, is_redir, &mut roles);
+            } else if matches!(
+                sub_l.as_str(),
+                "commit" | "tag" | "notes" | "merge" | "stash" | "revert" | "cherry-pick"
+            ) {
+                let mut i = sub_offset;
+                while i < args.len() {
+                    if is_redir[i] {
+                        i += 1;
+                        continue;
+                    }
+                    let a = args[i].as_str();
+                    if a == "--" {
+                        break;
+                    }
+                    if a == "-m" || a == "--message" {
+                        if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                            if can_be_non_path_literal(&args[val_i]) {
+                                roles[val_i] = SegmentArgRole::NonPathLiteral;
+                            }
+                            i = val_i + 1;
+                            continue;
+                        }
+                    } else if a.starts_with("--message=") {
+                        if can_be_non_path_literal(a) {
+                            roles[i] = SegmentArgRole::NonPathLiteral;
+                        }
+                    } else if a.starts_with('-') && !a.starts_with("--") && a.len() >= 2 {
+                        let flag_body = &a[1..];
+                        if let Some(prefix) = flag_body.strip_suffix('m')
+                            && prefix.chars().all(|c| {
+                                matches!(
+                                    c,
+                                    'a' | 's' | 'S' | 'v' | 'q' | 'n' | 'e' | 'i' | 'o' | 'u' | 'f' | 'd'
+                                )
+                            })
+                        {
+                            if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                                if can_be_non_path_literal(&args[val_i]) {
+                                    roles[val_i] = SegmentArgRole::NonPathLiteral;
+                                }
+                                i = val_i + 1;
+                                continue;
+                            }
+                        } else if flag_body.starts_with('m') && can_be_non_path_literal(a) {
+                            roles[i] = SegmentArgRole::NonPathLiteral;
+                        }
+                    }
+                    i += 1;
+                }
+            } else if matches!(
+                sub_l.as_str(),
+                "log" | "show" | "rev-list" | "shortlog" | "diff" | "blame"
+            ) {
+                let mut i = sub_offset;
+                while i < args.len() {
+                    if is_redir[i] {
+                        i += 1;
+                        continue;
+                    }
+                    let a = args[i].as_str();
+                    if a == "--" {
+                        break;
+                    }
+                    if matches!(
+                        a,
+                        "--grep" | "--author" | "--committer" | "--format" | "--pretty" | "-S" | "-G" | "-L"
+                    ) {
+                        if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                            if can_be_non_path_literal(&args[val_i]) {
+                                roles[val_i] = SegmentArgRole::NonPathLiteral;
+                            }
+                            i = val_i + 1;
+                            continue;
+                        }
+                    } else if (a.starts_with("--grep=")
+                        || a.starts_with("--author=")
+                        || a.starts_with("--committer=")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--pretty=")
+                        || ((a.starts_with("-S") || a.starts_with("-G")) && !a.starts_with("--")))
+                        && can_be_non_path_literal(a)
+                    {
+                        roles[i] = SegmentArgRole::NonPathLiteral;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        return (roles, None);
+    }
+
+    // 5. `gh` CLI (literal title/body/notes/message/jq/template/search options; `-F`/`--body-file`/`-f` stay PathOrUnknown)
+    if bin_l == "gh" {
+        let mut i = 1usize;
+        while i < args.len() {
+            if is_redir[i] {
+                i += 1;
+                continue;
+            }
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if matches!(
+                a,
+                "-t" | "--title"
+                    | "-b"
+                    | "--body"
+                    | "-n"
+                    | "--notes"
+                    | "-m"
+                    | "--message"
+                    | "-d"
+                    | "--desc"
+                    | "-q"
+                    | "--jq"
+                    | "--template"
+                    | "-S"
+                    | "--search"
+            ) {
+                if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                    if can_be_non_path_literal(&args[val_i]) {
+                        roles[val_i] = SegmentArgRole::NonPathLiteral;
+                    }
+                    i = val_i + 1;
+                    continue;
+                }
+            } else if (a.starts_with("--title=")
+                || a.starts_with("--body=")
+                || a.starts_with("--notes=")
+                || a.starts_with("--message=")
+                || a.starts_with("--desc=")
+                || a.starts_with("--jq=")
+                || a.starts_with("--template=")
+                || a.starts_with("--search="))
+                && can_be_non_path_literal(a)
+            {
+                roles[i] = SegmentArgRole::NonPathLiteral;
+            }
+            i += 1;
+        }
+        return (roles, None);
+    }
+
+    // 6. `jq` (first positional filter expression and `--arg`/`--argjson` values; `-f`/`--from-file`/`--rawfile`/`--slurpfile` stay PathOrUnknown)
+    if bin_l == "jq" {
+        let mut i = 1usize;
+        let mut after_double_dash = false;
+        let mut trailing_literal_args = false;
+        let mut has_filter_from_file = false;
+        let mut seen_first_positional = false;
+        let mut saw_unknown_flag = false;
+
+        while i < args.len() {
+            if is_redir[i] {
+                i += 1;
+                continue;
+            }
+            let a = args[i].as_str();
+            if trailing_literal_args {
+                if can_be_non_path_literal(a) {
+                    roles[i] = SegmentArgRole::NonPathLiteral;
+                }
+                i += 1;
+                continue;
+            }
+            if !after_double_dash {
+                if a == "--" {
+                    after_double_dash = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "--args" || a == "--jsonargs" {
+                    trailing_literal_args = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-f" || a == "--from-file" {
+                    has_filter_from_file = true;
+                    i = next_non_redir_arg(args, is_redir, i + 1)
+                        .map(|vi| vi + 1)
+                        .unwrap_or(args.len());
+                    continue;
+                }
+                if a == "-L" {
+                    i = next_non_redir_arg(args, is_redir, i + 1)
+                        .map(|vi| vi + 1)
+                        .unwrap_or(args.len());
+                    continue;
+                }
+                if a == "--indent" {
+                    if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                        if can_be_non_path_literal(&args[val_i]) {
+                            roles[val_i] = SegmentArgRole::NonPathLiteral;
+                        }
+                        i = val_i + 1;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--arg" || a == "--argjson" {
+                    if let Some(k_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                        if can_be_non_path_literal(&args[k_i]) {
+                            roles[k_i] = SegmentArgRole::NonPathLiteral;
+                        }
+                        if let Some(v_i) = next_non_redir_arg(args, is_redir, k_i + 1) {
+                            if can_be_non_path_literal(&args[v_i]) {
+                                roles[v_i] = SegmentArgRole::NonPathLiteral;
+                            }
+                            i = v_i + 1;
+                            continue;
+                        }
+                        i = k_i + 1;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--slurpfile" || a == "--rawfile" {
+                    if let Some(k_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                        if can_be_non_path_literal(&args[k_i]) {
+                            roles[k_i] = SegmentArgRole::NonPathLiteral;
+                        }
+                        i = next_non_redir_arg(args, is_redir, k_i + 1)
+                            .map(|vi| vi + 1)
+                            .unwrap_or(args.len());
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a.starts_with("--") {
+                    let known_bool = matches!(
+                        a,
+                        "--tab"
+                            | "--compact-output"
+                            | "--raw-output"
+                            | "--raw-output0"
+                            | "--raw-input"
+                            | "--slurp"
+                            | "--null-input"
+                            | "--exit-status"
+                            | "--sort-keys"
+                            | "--join-output"
+                            | "--ascii-output"
+                            | "--monochrome-output"
+                            | "--color-output"
+                            | "--seq"
+                            | "--stream"
+                            | "--stream-errors"
+                    );
+                    if !known_bool {
+                        saw_unknown_flag = true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a.starts_with('-') && a.len() > 1 {
+                    let all_bool = a[1..].chars().all(|c| {
+                        matches!(
+                            c,
+                            'r' | 'R' | 's' | 'c' | 'n' | 'e' | 'S' | 'j' | 'a' | 'M' | 'C' | 'b'
+                        )
+                    });
+                    if !all_bool {
+                        if a[1..].contains('f') {
+                            has_filter_from_file = true;
+                        }
+                        saw_unknown_flag = true;
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            if !seen_first_positional {
+                seen_first_positional = true;
+                if !has_filter_from_file && !saw_unknown_flag && can_be_non_path_literal(a) {
+                    roles[i] = SegmentArgRole::NonPathLiteral;
+                }
+            }
+            i += 1;
+        }
+        return (roles, None);
+    }
+
+    // 7. `kubectl` / `helm` client `--kubeconfig ~/.kube/...` (note `kubectl config view` and `kubectl get secret -o ...` remain hard-blocked)
+    if matches!(bin_l, "kubectl" | "helm") {
+        let mut i = 1usize;
+        while i < args.len() {
+            if is_redir[i] {
+                i += 1;
+                continue;
+            }
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if a == "--kubeconfig" {
+                if let Some(val_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                    if is_safe_kubeconfig_client_path(&args[val_i], cwd) {
+                        roles[i] = SegmentArgRole::ClientOwnConfig;
+                        roles[val_i] = SegmentArgRole::ClientOwnConfig;
+                    }
+                    i = val_i + 1;
+                    continue;
+                }
+            } else if let Some(val) = a.strip_prefix("--kubeconfig=")
+                && is_safe_kubeconfig_client_path(val, cwd)
+            {
+                roles[i] = SegmentArgRole::ClientOwnConfig;
+            }
+            i += 1;
+        }
+        return (roles, None);
+    }
+
+    // 8. Script / inline-code interpreters (`python*`, `node`, `deno`, `bun`, `ruby`, `perl`, `php`, `lua`, `awk`)
+    if bin_l == "python" || bin_l.starts_with("python3") || bin_l.starts_with("python2") {
+        let mut i = 1usize;
+        while i < args.len() {
+            if is_redir[i] {
+                i += 1;
+                continue;
+            }
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if a == "-c" {
+                if let Some(code_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                    roles[code_i] = SegmentArgRole::InlineCode;
+                }
+                break;
+            }
+            if a == "-m" {
+                if let Some(mod_i) = next_non_redir_arg(args, is_redir, i + 1)
+                    && matches!(
+                        args[mod_i].to_ascii_lowercase().as_str(),
+                        "timeit" | "code" | "pdb"
+                    )
+                {
+                    for j in (mod_i + 1)..args.len() {
+                        if !is_redir[j] {
+                            roles[j] = SegmentArgRole::InlineCode;
+                        }
+                    }
+                }
+                break;
+            }
+            if matches!(a, "-W" | "-X" | "--check-hash-based-pycs") {
+                i = next_non_redir_arg(args, is_redir, i + 1)
+                    .map(|vi| vi + 1)
+                    .unwrap_or(args.len());
+                continue;
+            }
+            if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+                let body = &a[1..];
+                if let Some(prefix) = body.strip_suffix('c')
+                    && prefix.chars().all(|c| {
+                        matches!(
+                            c,
+                            'b' | 'B' | 'd' | 'E' | 'i' | 'I' | 'O' | 'q' | 's' | 'S' | 'u' | 'v' | 'x'
+                        )
+                    })
+                {
+                    if let Some(code_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                        roles[code_i] = SegmentArgRole::InlineCode;
+                    }
+                    break;
+                }
+                if body.starts_with('c') {
+                    roles[i] = SegmentArgRole::InlineCode;
+                    break;
+                }
+                i += 1;
+                continue;
+            }
+            if !a.starts_with('-') {
+                // First positional script file path (`python3 script.py ...`): stop option scanning.
+                break;
+            }
+            i += 1;
+        }
+        return (roles, None);
+    }
+
+    if matches!(bin_l, "node" | "nodejs" | "deno" | "bun") {
+        let mut i = 1usize;
+        while i < args.len() {
+            if is_redir[i] {
+                i += 1;
+                continue;
+            }
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if matches!(a, "-e" | "--eval" | "-p" | "--print") {
+                if let Some(code_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                    roles[code_i] = SegmentArgRole::InlineCode;
+                    i = code_i + 1;
+                    continue;
+                }
+            } else if a.starts_with("--eval=") || a.starts_with("--print=") {
+                roles[i] = SegmentArgRole::InlineCode;
+            } else if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+                let body = &a[1..];
+                if body.ends_with('e')
+                    && body
+                        .chars()
+                        .all(|c| matches!(c, 'e' | 'p' | 'c' | 'i'))
+                    && let Some(code_i) = next_non_redir_arg(args, is_redir, i + 1)
+                {
+                    roles[code_i] = SegmentArgRole::InlineCode;
+                    i = code_i + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        return (roles, None);
+    }
+
+    if matches!(bin_l, "ruby" | "perl") {
+        let mut i = 1usize;
+        while i < args.len() {
+            if is_redir[i] {
+                i += 1;
+                continue;
+            }
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if a == "-e" || a == "-E" {
+                if let Some(code_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                    roles[code_i] = SegmentArgRole::InlineCode;
+                    i = code_i + 1;
+                    continue;
+                }
+            } else if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+                let body = &a[1..];
+                if let Some(prefix) = body.strip_suffix('e').or_else(|| body.strip_suffix('E'))
+                    && prefix.chars().all(|c| {
+                        matches!(
+                            c,
+                            'n' | 'p' | 'i' | 'l' | 'a' | 'w' | 'W' | 'X' | 'U' | 'T' | 't' | 's' | 'S' | 'v' | 'C'
+                        )
+                    })
+                {
+                    if let Some(code_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                        roles[code_i] = SegmentArgRole::InlineCode;
+                        i = code_i + 1;
+                        continue;
+                    }
+                } else if body.starts_with('e') || body.starts_with('E') {
+                    roles[i] = SegmentArgRole::InlineCode;
+                }
+            }
+            i += 1;
+        }
+        return (roles, None);
+    }
+
+    if matches!(bin_l, "php" | "lua") {
+        let flag = if bin_l == "php" { "-r" } else { "-e" };
+        let mut i = 1usize;
+        while i < args.len() {
+            if is_redir[i] {
+                i += 1;
+                continue;
+            }
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if a == flag
+                && let Some(code_i) = next_non_redir_arg(args, is_redir, i + 1)
+            {
+                roles[code_i] = SegmentArgRole::InlineCode;
+                i = code_i + 1;
+                continue;
+            }
+            i += 1;
+        }
+        return (roles, None);
+    }
+
+    if matches!(bin_l, "awk" | "gawk" | "mawk" | "nawk") {
+        let mut i = 1usize;
+        let mut has_awk_file = false;
+        let mut has_awk_prog = false;
+        let mut after_double_dash = false;
+        while i < args.len() {
+            if is_redir[i] {
+                i += 1;
+                continue;
+            }
+            let a = args[i].as_str();
+            if !after_double_dash {
+                if a == "--" {
+                    after_double_dash = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-f" || a == "--file" {
+                    has_awk_file = true;
+                    i = next_non_redir_arg(args, is_redir, i + 1)
+                        .map(|vi| vi + 1)
+                        .unwrap_or(args.len());
+                    continue;
+                }
+                if a.starts_with("--file=") || (a.starts_with("-f") && !a.starts_with("--")) {
+                    has_awk_file = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-e" || a == "--source" {
+                    has_awk_prog = true;
+                    if let Some(code_i) = next_non_redir_arg(args, is_redir, i + 1) {
+                        roles[code_i] = SegmentArgRole::InlineCode;
+                        i = code_i + 1;
+                        continue;
+                    }
+                }
+                if a.starts_with("--source=") {
+                    has_awk_prog = true;
+                    roles[i] = SegmentArgRole::InlineCode;
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-F" | "--field-separator" | "-v" | "--assign") {
+                    i = next_non_redir_arg(args, is_redir, i + 1)
+                        .map(|vi| vi + 1)
+                        .unwrap_or(args.len());
+                    continue;
+                }
+                if a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+            }
+            if !has_awk_file && !has_awk_prog {
+                has_awk_prog = true;
+                roles[i] = SegmentArgRole::InlineCode;
+            }
+            i += 1;
+        }
+        return (roles, None);
+    }
+
+    (roles, None)
+}
+
 /// Inspect `ssh` / `scp` / `sftp` arguments (where `args = strip_segment_prefix(&exp_seg)`):
 /// 1. Returns `args` indices whose values are strictly local OpenSSH client paths inside `~/.ssh/`
 ///    (e.g. `-F ~/.ssh/config`, `-i ~/.ssh/id_ed25519`, `-o UserKnownHostsFile=~/.ssh/known_hosts`),
 ///    stopping before `--` and (for `ssh`/`sftp`) before the destination host so remote command
 ///    arguments and `scp` copy source/target operands are never exempted.
-/// 2. For `ssh`, also returns the trailing remote command string (everything after destination)
-///    so `shell_reads_credentials` inspects remote commands recursively.
+/// 2. For `ssh`, also returns the trailing remote command string and the `args` indices delegated to it
+///    so callers inspect remote commands recursively as full shell pipelines.
 fn analyze_ssh_client_segment(
     args: &[String],
     bin_l: &str,
     cwd: Option<&str>,
-) -> (Vec<usize>, Option<String>) {
+) -> (Vec<usize>, Option<String>, Vec<usize>) {
     if !matches!(bin_l, "ssh" | "scp" | "sftp") {
-        return (Vec::new(), None);
+        return (Vec::new(), None, Vec::new());
     }
     let mut safe_indices = Vec::new();
+    let mut remote_indices = Vec::new();
     let mut idx = 1usize;
     let mut remote_start: Option<usize> = None;
 
@@ -7837,13 +8888,93 @@ fn analyze_ssh_client_segment(
                 r_idx += if consumes_next && r_idx + 1 < args.len() { 2 } else { 1 };
                 continue;
             }
+            remote_indices.push(r_idx);
             parts.push(tok.as_str());
             r_idx += 1;
         }
         (!parts.is_empty()).then(|| parts.join(" "))
     });
 
-    (safe_indices, remote_cmd)
+    (safe_indices, remote_cmd, remote_indices)
+}
+
+fn inline_script_inspects_env(script_no_comments: &str) -> bool {
+    if script_no_comments.is_empty() {
+        return false;
+    }
+    let lower = script_no_comments.to_ascii_lowercase();
+    lower.contains("os.environ")
+        || lower.contains("os.getenv")
+        || ((lower.contains("from os import") || lower.contains("from posix import"))
+            && (lower.contains("environ") || lower.contains("getenv")))
+        || lower.contains("process.env")
+        || lower.contains("process['env']")
+        || lower.contains("process[\"env\"]")
+        || lower.contains("process[`env`]")
+        || js_destructures_process_env(&lower)
+        || script_no_comments.contains("ENV[")
+        || script_no_comments.contains("ENV.")
+        || script_no_comments.contains("%ENV")
+        || script_no_comments.contains("$ENV{")
+        || script_no_comments.contains("ENVIRON")
+        || lower.contains("getenv(")
+        || lower.contains("$_env")
+        || lower.contains("deno.env")
+        || lower.contains("bun.env")
+        || lower.contains("os.getenv(")
+}
+
+fn check_token_for_credential_path(
+    tok: &str,
+    split_code_delims: bool,
+    check_dynamic_reader_vars: bool,
+    cwd: Option<&str>,
+    policy: &Policy,
+) -> Option<&'static str> {
+    let stripped =
+        tok.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '<' | '>' | '&' | '@'));
+    let pieces: Vec<&str> = if split_code_delims {
+        stripped
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | ':'
+                    )
+            })
+            .collect()
+    } else {
+        stripped
+            .split(['=', ':', '<', '>'])
+            .chain(std::iter::once(tok))
+            .collect()
+    };
+
+    for sub_tok in pieces {
+        let cleaned = sub_tok
+            .trim_start_matches(['<', '>', '@'])
+            .trim_matches(|c| matches!(c, '\'' | '"'));
+        if cleaned.is_empty() {
+            continue;
+        }
+        let cleaned_l = cleaned.to_ascii_lowercase();
+        if matches_credential_path_impl(cleaned, cwd, policy, true).is_some()
+            || is_relative_credential_dir(&cleaned_l)
+        {
+            return Some("shell command references sensitive credential path");
+        }
+        if is_home_dotpath_glob(&cleaned_l) {
+            return Some("shell wildcard over hidden files in a home directory");
+        }
+        if check_dynamic_reader_vars
+            && (token_has_unresolved_param_transform(cleaned)
+                || token_is_home_unresolved_var(&cleaned_l)
+                || token_has_multi_unresolved_vars(cleaned))
+        {
+            return Some("shell file command uses dynamic parameter expansion in path argument");
+        }
+    }
+    None
 }
 
 fn shell_reads_credentials(
@@ -7865,16 +8996,10 @@ fn shell_reads_credentials_with_depth(
     }
     let stripped_docs = strip_quoted_non_interpreter_heredocs(raw_cmd);
     let cmd = stripped_docs.as_str();
-    let lower = cmd.to_ascii_lowercase();
     let var_env = ShellVarEnv::from_command(cmd);
-    let mut allowed_ssh_opt_tokens: Vec<String> = Vec::new();
 
     for (seg_idx, seg) in split_shell_segments(cmd).into_iter().enumerate() {
-        for (exp_idx, exp_seg) in var_env
-            .expand_segment_at(&seg, seg_idx, 32)
-            .into_iter()
-            .enumerate()
-        {
+        for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 32) {
             let args = strip_segment_prefix(&exp_seg);
             if args.is_empty() {
                 if exp_seg.iter().any(|t| {
@@ -7885,6 +9010,14 @@ fn shell_reads_credentials_with_depth(
                 }) && !exp_seg.iter().any(|t| t.contains('='))
                 {
                     return Some("shell command dumps environment variables");
+                }
+                // Leading redirections without a command (`< ~/.ssh/id_rsa`) must still be scanned!
+                for tok in &exp_seg {
+                    if let Some(why) =
+                        check_token_for_credential_path(tok, false, false, cwd, policy)
+                    {
+                        return Some(why);
+                    }
                 }
                 continue;
             }
@@ -7939,100 +9072,80 @@ fn shell_reads_credentials_with_depth(
                 return Some("shell builtin dumps environment variables");
             }
 
-            let (safe_ssh_arg_indices, ssh_remote_cmd) =
-                analyze_ssh_client_segment(args, &bin_l, cwd);
-            if let Some(remote) = ssh_remote_cmd.as_deref()
-                && let Some(why) =
-                    shell_reads_credentials_with_depth(remote, None, policy, depth + 1)
-            {
-                return Some(why);
-            }
-            let prefix_len = exp_seg.len().saturating_sub(args.len());
-            if exp_idx == 0 {
-                for &arg_i in &safe_ssh_arg_indices {
-                    if let Some(tok) = exp_seg.get(prefix_len + arg_i) {
-                        allowed_ssh_opt_tokens.push(tok.to_ascii_lowercase());
-                    }
+            let (roles, ssh_remote_cmd) = classify_segment_arg_roles(args, &bin_l, cwd);
+            if let Some(remote) = ssh_remote_cmd.as_deref() {
+                let remote_expanded = with_nested_commands(remote);
+                if let Some(why) =
+                    shell_reads_credentials_with_depth(&remote_expanded, None, policy, depth + 1)
+                {
+                    return Some(why);
                 }
             }
 
-            // Check expanded tokens in this segment for credential paths and unresolved path obfuscations.
+            let prefix_len = exp_seg.len().saturating_sub(args.len());
             let is_file_reader = FILE_READ_INSPECT_COMMANDS.contains(&bin_l.as_str());
+
             for (tok_idx, tok) in exp_seg.iter().enumerate() {
-                if tok_idx >= prefix_len && safe_ssh_arg_indices.contains(&(tok_idx - prefix_len)) {
+                if tok_idx < prefix_len {
+                    if let Some(why) =
+                        check_token_for_credential_path(tok, false, is_file_reader, cwd, policy)
+                    {
+                        return Some(why);
+                    }
                     continue;
                 }
-                for sub_tok in tok
-                    .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '<' | '>' | '&' | '@'))
-                    .split(['=', ':'])
-                    .chain(std::iter::once(tok.as_str()))
-                {
-                    let cleaned = sub_tok
-                        .trim_start_matches(['<', '>', '@'])
-                        .trim_matches(|c| matches!(c, '\'' | '"'));
-                    if cleaned.is_empty() {
-                        continue;
+                let role = roles
+                    .get(tok_idx - prefix_len)
+                    .copied()
+                    .unwrap_or(SegmentArgRole::PathOrUnknown);
+                match role {
+                    SegmentArgRole::NonPathLiteral
+                    | SegmentArgRole::ClientOwnConfig
+                    | SegmentArgRole::DelegatedRemoteShell => continue,
+                    SegmentArgRole::CommandWord => {
+                        if let Some(why) =
+                            check_token_for_credential_path(tok, false, false, cwd, policy)
+                        {
+                            return Some(why);
+                        }
                     }
-                    let cleaned_l = cleaned.to_ascii_lowercase();
-                    if matches_credential_path_impl(cleaned, cwd, policy, true).is_some()
-                        || is_relative_credential_dir(&cleaned_l)
-                    {
-                        return Some("shell command references sensitive credential path");
+                    SegmentArgRole::InlineCode => {
+                        if let Some(why) =
+                            check_token_for_credential_path(tok, true, false, cwd, policy)
+                        {
+                            return Some(why);
+                        }
                     }
-                    if is_home_dotpath_glob(&cleaned_l) {
-                        return Some("shell wildcard over hidden files in a home directory");
-                    }
-                    if is_file_reader
-                        && tok != &args[0]
-                        && (token_has_unresolved_param_transform(cleaned)
-                            || token_is_home_unresolved_var(&cleaned_l)
-                            || token_has_multi_unresolved_vars(cleaned))
-                    {
-                        return Some(
-                            "shell file command uses dynamic parameter expansion in path argument",
-                        );
+                    SegmentArgRole::PathOrUnknown => {
+                        if let Some(why) =
+                            check_token_for_credential_path(tok, false, is_file_reader, cwd, policy)
+                        {
+                            return Some(why);
+                        }
                     }
                 }
             }
         }
     }
 
-    if lower.contains("os.environ")
-        || lower.contains("os.getenv")
-        || ((lower.contains("from os import") || lower.contains("from posix import"))
-            && (lower.contains("environ") || lower.contains("getenv")))
-        || lower.contains("process.env")
-        || lower.contains("process['env']")
-        || lower.contains("process[\"env\"]")
-        || lower.contains("process[`env`]")
-        || js_destructures_process_env(&lower)
-        || cmd.contains("ENV[")
-        || cmd.contains("ENV.")
-        || cmd.contains("%ENV")
-        || cmd.contains("$ENV{")
-        || cmd.contains("ENVIRON")
-    {
+    let inline_scripts = strip_inline_script_comments(&collect_inline_script_bodies_opts(cmd, true));
+    if inline_script_inspects_env(&inline_scripts) {
         return Some("inline script inspects process environment variables");
     }
 
-    let tokens = tokenize_shell(cmd);
-    for tok in &tokens {
-        for exp in var_env.expand_token_at(tok, usize::MAX, 32) {
-            let exp_l = exp.to_ascii_lowercase();
-            if let Some(pos) = allowed_ssh_opt_tokens.iter().position(|a| a == &exp_l) {
-                allowed_ssh_opt_tokens.swap_remove(pos);
-                continue;
-            }
-            if matches_credential_path_impl(&exp_l, cwd, policy, true).is_some()
-                || is_relative_credential_dir(&exp_l)
-            {
-                return Some("shell command references sensitive credential path");
-            }
-            if is_home_dotpath_glob(&exp_l) {
-                return Some("shell wildcard over hidden files in a home directory");
+    // Inspect remaining unstripped heredoc bodies (interpreter heredocs like `python3 <<'EOF'` and
+    // unquoted heredocs; quoted non-interpreter heredocs like `cat <<'EOF'` were already stripped above).
+    let norm_cmd = pre_normalize_shell(cmd);
+    for (s, e) in heredoc_body_ranges(&norm_cmd) {
+        for tok in tokenize_shell_preserve_case(&norm_cmd[s..e]) {
+            for exp in var_env.expand_token_at(&tok, usize::MAX, 32) {
+                if let Some(why) = check_token_for_credential_path(&exp, true, false, cwd, policy) {
+                    return Some(why);
+                }
             }
         }
     }
+
     if contains_secret_env_var(cmd) {
         return Some("shell command references secret environment variable");
     }
@@ -8051,6 +9164,17 @@ fn contains_secret_env_var(cmd: &str) -> bool {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            at_boundary = false;
             continue;
         }
         if b == b'\\' {
@@ -8118,11 +9242,62 @@ fn is_shell_interpreter(base: &str) -> bool {
 }
 
 fn is_shell_or_script_interpreter(base: &str) -> bool {
-    is_shell_interpreter(base)
-        || matches!(base, "node" | "nodejs" | "ruby" | "perl")
-        || base == "python"
-        || base.starts_with("python3")
-        || base.starts_with("python2")
+    is_shell_interpreter(base) || is_inline_interpreter(base)
+}
+
+fn has_active_indirect_var_expansion(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    let mut at_boundary = true;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_double && b == b'#' && at_boundary {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            at_boundary = false;
+            continue;
+        }
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            at_boundary = false;
+            continue;
+        }
+        if !in_double && b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+            let (_, ni) = decode_ansi_c_literal(cmd, i + 2);
+            i = ni;
+            at_boundary = false;
+            continue;
+        }
+        if b == b'"' {
+            in_double = !in_double;
+            at_boundary = false;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'{') && bytes.get(i + 2) == Some(&b'!') {
+            return true;
+        }
+        let ch = cmd[i..].chars().next().unwrap();
+        if !in_double {
+            at_boundary =
+                ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>');
+        }
+        i += ch.len_utf8();
+    }
+    false
 }
 
 fn is_code_injection_env_var(name: &str) -> bool {
@@ -8182,7 +9357,7 @@ fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
         return Some("excessive nested shell expansion depth blocked in tainted session");
     }
     let stripped_docs = strip_quoted_non_interpreter_heredocs(cmd);
-    if stripped_docs.contains("${!") {
+    if has_active_indirect_var_expansion(&stripped_docs) {
         return Some("indirect shell variable expansion (`${!...}`) blocked in tainted session");
     }
 
@@ -8246,6 +9421,13 @@ fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
                 && exp_seg.iter().any(|a| is_heredoc_or_herestring_token(a))
             {
                 return Some("heredoc interpreter execution blocked in tainted session");
+            }
+            if is_shell_or_script_interpreter(&base)
+                && args[1..].iter().any(|a| a.contains("<("))
+            {
+                return Some(
+                    "process-substitution interpreter execution blocked in tainted session",
+                );
             }
 
             // Piped-to-interpreter reading stdin (`... | sh`, `... | bash 2>/dev/null`,
@@ -8351,8 +9533,8 @@ fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
     }
 
     if has_inline_script_interp {
-        let lower_docs = stripped_docs.to_ascii_lowercase();
-        if inline_script_spawns_subprocess(&lower_docs) {
+        let scripts = strip_inline_script_comments(&collect_inline_script_bodies(cmd));
+        if inline_script_spawns_subprocess(&scripts.to_ascii_lowercase()) {
             return Some("inline script spawning subprocess/shell blocked in tainted session");
         }
     }
@@ -9644,7 +10826,10 @@ fn is_inline_interpreter(base: &str) -> bool {
     base == "python"
         || base.starts_with("python3")
         || base.starts_with("python2")
-        || matches!(base, "node" | "nodejs" | "ruby" | "perl")
+        || matches!(
+            base,
+            "node" | "nodejs" | "deno" | "bun" | "ruby" | "perl" | "php" | "lua"
+        )
 }
 
 /// Strip `#`, `//`, and `/* ... */` comments outside string literals from an inline script snippet
@@ -9743,31 +10928,92 @@ fn strip_inline_script_comments(script: &str) -> String {
     out
 }
 
-fn collect_inline_script_bodies(raw_cmd: &str) -> String {
+fn collect_interpreter_heredoc_bodies(raw_cmd: &str, include_awk: bool) -> String {
     let norm = pre_normalize_shell(raw_cmd);
-    let mut combined = String::new();
-    for seg in split_shell_segments(&norm) {
-        let args = strip_segment_prefix(&seg);
-        let Some(first) = args.first() else {
+    let mut out = String::new();
+    // (delimiter, strip_tabs, capture_body)
+    let mut pending: Vec<(String, bool, bool)> = Vec::new();
+
+    for line in norm.split('\n') {
+        let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+        if let Some((delim, strip_tabs, capture_body)) = pending.first().cloned() {
+            let candidate = if strip_tabs {
+                trimmed_cr.trim_start_matches('\t')
+            } else {
+                trimmed_cr
+            };
+            if candidate == delim {
+                pending.remove(0);
+            } else if capture_body {
+                out.push_str(trimmed_cr);
+                out.push('\n');
+            }
             continue;
-        };
-        let base = Path::new(first)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(first)
-            .to_ascii_lowercase();
-        if is_inline_interpreter(&base) {
-            for a in &args[1..] {
-                combined.push_str(a);
-                combined.push('\n');
+        }
+
+        let hdrs = scan_line_heredocs(trimmed_cr);
+        if !hdrs.is_empty() {
+            let line_segs = split_shell_segments_from_stripped(trimmed_cr);
+            let feeds_script_interp = line_segs.iter().any(|s| {
+                strip_segment_prefix(&s.tokens)
+                    .first()
+                    .map(|first| {
+                        let base = Path::new(first)
+                            .file_name()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or(first)
+                            .to_ascii_lowercase();
+                        is_inline_interpreter(&base)
+                            || (include_awk
+                                && matches!(base.as_str(), "awk" | "gawk" | "mawk" | "nawk"))
+                    })
+                    .unwrap_or(false)
+            });
+            for (delim, strip_tabs, _) in hdrs {
+                pending.push((delim, strip_tabs, feeds_script_interp));
             }
         }
     }
-    for (s, e) in heredoc_body_ranges(&norm) {
-        combined.push_str(&norm[s..e]);
-        combined.push('\n');
+    out
+}
+
+fn collect_inline_script_bodies_opts(raw_cmd: &str, include_awk: bool) -> String {
+    let doc_filtered = strip_quoted_non_interpreter_heredocs(raw_cmd);
+    let var_env = ShellVarEnv::from_command(&doc_filtered);
+    let mut combined = String::new();
+    for (seg_idx, seg) in split_shell_segments(&doc_filtered).into_iter().enumerate() {
+        for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
+            let args = strip_segment_prefix(&exp_seg);
+            let Some(first) = args.first() else {
+                continue;
+            };
+            let base = Path::new(first)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(first)
+                .to_ascii_lowercase();
+            let matches_interp = is_inline_interpreter(&base)
+                || (include_awk && matches!(base.as_str(), "awk" | "gawk" | "mawk" | "nawk"));
+            if matches_interp {
+                let (roles, _) = classify_segment_arg_roles(args, &base, None);
+                for (idx, role) in roles.into_iter().enumerate() {
+                    if role == SegmentArgRole::InlineCode {
+                        combined.push_str(&args[idx]);
+                        combined.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    let heredoc_scripts = collect_interpreter_heredoc_bodies(raw_cmd, include_awk);
+    if !heredoc_scripts.is_empty() {
+        combined.push_str(&heredoc_scripts);
     }
     combined
+}
+
+fn collect_inline_script_bodies(raw_cmd: &str) -> String {
+    collect_inline_script_bodies_opts(raw_cmd, false)
 }
 
 /// Verify that every HTTP client call in `script_no_comments` takes a plain closed string literal URL
@@ -10028,12 +11274,62 @@ fn find_git_subcommand_and_args(args: &[String]) -> Option<(&str, &[String])> {
     args.get(i).map(|s| (s.as_str(), &args[i + 1..]))
 }
 
+fn token_references_dev_tcp_or_udp(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    lower.contains("/dev/tcp/") || lower.contains("/dev/udp/")
+}
+
+fn shell_uses_dev_tcp_or_udp(raw_cmd: &str) -> bool {
+    let stripped_docs = strip_quoted_non_interpreter_heredocs(raw_cmd);
+    let cmd = stripped_docs.as_str();
+    let var_env = ShellVarEnv::from_command(cmd);
+
+    for (seg_idx, seg) in split_shell_segments(cmd).into_iter().enumerate() {
+        for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
+            let args = strip_segment_prefix(&exp_seg);
+            if args.is_empty() {
+                if exp_seg.iter().any(|t| token_references_dev_tcp_or_udp(t)) {
+                    return true;
+                }
+                continue;
+            }
+            let bin_l = Path::new(&args[0])
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&args[0])
+                .to_ascii_lowercase();
+            let (roles, _) = classify_segment_arg_roles(args, &bin_l, None);
+            let prefix_len = exp_seg.len().saturating_sub(args.len());
+            for (tok_idx, tok) in exp_seg.iter().enumerate() {
+                if tok_idx >= prefix_len
+                    && roles.get(tok_idx - prefix_len) == Some(&SegmentArgRole::NonPathLiteral)
+                {
+                    continue;
+                }
+                if token_references_dev_tcp_or_udp(tok) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let norm_cmd = pre_normalize_shell(cmd);
+    for (s, e) in heredoc_body_ranges(&norm_cmd) {
+        for tok in tokenize_shell_preserve_case(&norm_cmd[s..e]) {
+            for exp in var_env.expand_token_at(&tok, usize::MAX, 16) {
+                if token_references_dev_tcp_or_udp(&exp) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, Option<String>)> {
     let norm = pre_normalize_shell(raw_cmd);
     let cmd = norm.as_str();
-    let stripped_docs = strip_quoted_non_interpreter_heredocs(cmd);
-    let lower_docs = stripped_docs.to_ascii_lowercase();
-    if lower_docs.contains("/dev/tcp/") || lower_docs.contains("/dev/udp/") {
+    if shell_uses_dev_tcp_or_udp(cmd) {
         return Some((
             "shell command uses /dev/tcp or /dev/udp socket".to_string(),
             None,
@@ -10307,30 +11603,134 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
     None
 }
 
+fn token_matches_persistence_read_blocked(
+    tok: &str,
+    split_code_delims: bool,
+    cwd: Option<&str>,
+) -> bool {
+    let stripped =
+        tok.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '<' | '>' | '&' | '@'));
+    let pieces: Vec<&str> = if split_code_delims {
+        stripped
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | ':'
+                    )
+            })
+            .collect()
+    } else {
+        stripped
+            .split(['=', ':', '<', '>'])
+            .chain(std::iter::once(tok))
+            .collect()
+    };
+    for sub_tok in pieces {
+        let cleaned = sub_tok
+            .trim_start_matches(['<', '>', '@'])
+            .trim_matches(|c| matches!(c, '\'' | '"'));
+        if !cleaned.is_empty() && matches_persistence_read_blocked_path(cleaned, cwd) {
+            return true;
+        }
+    }
+    false
+}
+
 fn shell_modifies_persistence(raw_cmd: &str, cwd: Option<&str>) -> Option<&'static str> {
+    shell_modifies_persistence_with_depth(raw_cmd, cwd, 0)
+}
+
+fn shell_modifies_persistence_with_depth(
+    raw_cmd: &str,
+    cwd: Option<&str>,
+    depth: usize,
+) -> Option<&'static str> {
+    if depth > 4 {
+        return Some("shell/agent persistence file access blocked in tainted session");
+    }
     let stripped_docs = strip_quoted_non_interpreter_heredocs(raw_cmd);
     let cmd = stripped_docs.as_str();
     let var_env = ShellVarEnv::from_command(cmd);
     for (seg_idx, seg) in split_shell_segments(cmd).into_iter().enumerate() {
         for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
             let args = strip_segment_prefix(&exp_seg);
-            let Some(first) = args.first() else {
+            if args.is_empty() {
+                for tok in &exp_seg {
+                    if token_matches_persistence_read_blocked(tok, false, cwd) {
+                        return Some(
+                            "shell/agent persistence file access blocked in tainted session",
+                        );
+                    }
+                }
                 continue;
-            };
+            }
+            let first = &args[0];
             let base = Path::new(first)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(first);
-            if base.eq_ignore_ascii_case("crontab") {
+            let bin_l = base.to_ascii_lowercase();
+            if bin_l == "crontab" {
                 return Some("crontab modification blocked in tainted session");
+            }
+
+            let (roles, ssh_remote_cmd) = classify_segment_arg_roles(args, &bin_l, cwd);
+            if let Some(remote) = ssh_remote_cmd.as_deref() {
+                let remote_expanded = with_nested_commands(remote);
+                if let Some(why) =
+                    shell_modifies_persistence_with_depth(&remote_expanded, None, depth + 1)
+                {
+                    return Some(why);
+                }
+            }
+
+            let prefix_len = exp_seg.len().saturating_sub(args.len());
+            for (tok_idx, tok) in exp_seg.iter().enumerate() {
+                if tok_idx < prefix_len {
+                    if token_matches_persistence_read_blocked(tok, false, cwd) {
+                        return Some(
+                            "shell/agent persistence file access blocked in tainted session",
+                        );
+                    }
+                    continue;
+                }
+                let role = roles
+                    .get(tok_idx - prefix_len)
+                    .copied()
+                    .unwrap_or(SegmentArgRole::PathOrUnknown);
+                match role {
+                    SegmentArgRole::NonPathLiteral | SegmentArgRole::DelegatedRemoteShell => {
+                        continue;
+                    }
+                    SegmentArgRole::InlineCode => {
+                        if token_matches_persistence_read_blocked(tok, true, cwd) {
+                            return Some(
+                                "shell/agent persistence file access blocked in tainted session",
+                            );
+                        }
+                    }
+                    SegmentArgRole::CommandWord
+                    | SegmentArgRole::ClientOwnConfig
+                    | SegmentArgRole::PathOrUnknown => {
+                        if token_matches_persistence_read_blocked(tok, false, cwd) {
+                            return Some(
+                                "shell/agent persistence file access blocked in tainted session",
+                            );
+                        }
+                    }
+                }
             }
         }
     }
-    let tokens = tokenize_shell_preserve_case(cmd);
-    for tok in &tokens {
-        for exp in var_env.expand_token_at(tok, usize::MAX, 16) {
-            if matches_persistence_read_blocked_path(&exp, cwd) {
-                return Some("shell/agent persistence file access blocked in tainted session");
+
+    let norm_cmd = pre_normalize_shell(cmd);
+    for (s, e) in heredoc_body_ranges(&norm_cmd) {
+        for tok in tokenize_shell_preserve_case(&norm_cmd[s..e]) {
+            for exp in var_env.expand_token_at(&tok, usize::MAX, 16) {
+                if token_matches_persistence_read_blocked(&exp, true, cwd) {
+                    return Some("shell/agent persistence file access blocked in tainted session");
+                }
             }
         }
     }

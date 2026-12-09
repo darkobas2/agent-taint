@@ -159,7 +159,8 @@ agent-taint wag verify <jwt> --issuer https://taint.example.com --audience https
 # Pull & verify an Ed25519-signed fleet policy + org MCP & agent-gate (`gate-pins:v1`) pin catalogs (and ship discover/skill/audit snapshots)
 agent-taint sync --server https://taint.example.com --pubkey <base64-ed25519-pubkey> --push-discover --push-audit --sync-mcp-pins
 
-# Manage your `agent-taint-cloud` control plane via MCP (stdio bridge to `/mcp`; mutating tools are hard-blocked when tainted)
+# Manage your `agent-taint-cloud` control plane via MCP (`systemd-creds` encrypted token; mutating tools hard-blocked when tainted)
+agent-taint cloud-mcp --store-token
 agent-taint cloud-mcp --server https://taint.example.com --print-config
 agent-taint trusted-mcp add -g taintd
 

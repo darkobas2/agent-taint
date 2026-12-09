@@ -21,6 +21,9 @@ use sha2::{Digest, Sha256};
 pub const WAG_JWT_TYP: &str = "oauth-wag+jwt";
 pub const JWT_BEARER_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const MAX_CLOCK_SKEW_SECS: u64 = 60;
+const MAX_WAG_LIFETIME_SECS: u64 = 86_400;
+const MAX_JTI_LEN: usize = 128;
+const MAX_REPLAY_CACHE_ENTRIES: usize = 65_536;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WagHeader {
@@ -53,6 +56,8 @@ pub struct WagClaims {
     pub aud: AudClaim,
     pub exp: u64,
     pub iat: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbf: Option<u64>,
     pub jti: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
@@ -87,13 +92,52 @@ pub struct JtiReplayCache {
 
 impl JtiReplayCache {
     pub fn check_and_record(&mut self, jti: &str, exp: u64, now: u64) -> Result<()> {
+        if jti.is_empty() || jti.len() > MAX_JTI_LEN {
+            bail!("invalid WAG `jti` length (must be 1..={MAX_JTI_LEN} bytes)");
+        }
         self.seen.retain(|_, v| *v > now);
         if self.seen.contains_key(jti) {
             bail!("WAG assertion replay detected (duplicate jti `{jti}`)");
         }
+        if self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
+            bail!("WAG JTI replay cache capacity ({MAX_REPLAY_CACHE_ENTRIES}) exceeded");
+        }
         self.seen.insert(jti.to_string(), exp);
         Ok(())
     }
+}
+
+/// Validate a remote WAG HTTP(S) URL: requires `https://`, except explicit `http://127.0.0.1` or
+/// `http://localhost` (or `http://[::1]`) for local loopback tests. Returns `Ok(true)` if `https://`.
+pub(crate) fn validate_wag_http_url(raw_url: &str, label: &str) -> Result<bool> {
+    let url = raw_url.trim();
+    if url.is_empty() || url.starts_with('-') || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("invalid {label} URL `{raw_url}`");
+    }
+    if let Some(after) = url.strip_prefix("https://") {
+        let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            bail!("invalid {label} HTTPS URL `{url}`");
+        }
+        return Ok(true);
+    }
+    if let Some(after) = url.strip_prefix("http://") {
+        let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+        if !authority.contains('@') {
+            let is_loopback = authority == "127.0.0.1"
+                || authority.starts_with("127.0.0.1:")
+                || authority == "localhost"
+                || authority.starts_with("localhost:")
+                || authority == "[::1]"
+                || authority.starts_with("[::1]:");
+            if is_loopback {
+                return Ok(false);
+            }
+        }
+    }
+    bail!(
+        "{label} URL must use https:// (plain http:// is only permitted for local 127.0.0.1/localhost): {url}"
+    )
 }
 
 /// Deterministic `kid` derived from an Ed25519 verifying key (first 16 hex chars of SHA-256).
@@ -182,10 +226,20 @@ pub fn verify_wag_jwt(
     let sig = Signature::from_bytes(&sig_arr);
     let signing_input = format!("{}.{}", parts[0], parts[1]);
 
-    // Match candidate Ed25519 keys from JWKS (strictly match `kid` if present in header)
+    // Match candidate Ed25519 signing keys from JWKS (strictly match `kid`, `use == "sig"`, `alg == "EdDSA"`).
     let mut verified = false;
     for key in &jwks.keys {
         if key.kty != "OKP" || key.crv.as_deref() != Some("Ed25519") {
+            continue;
+        }
+        if let Some(ref u) = key.key_use
+            && u != "sig"
+        {
+            continue;
+        }
+        if let Some(ref alg) = key.alg
+            && alg != "EdDSA"
+        {
             continue;
         }
         if let Some(ref want_kid) = header.kid
@@ -231,11 +285,38 @@ pub fn verify_wag_jwt(
     if claims.jti.trim().is_empty() {
         bail!("WAG JWT missing non-empty `jti` claim");
     }
+    if claims.jti.len() > MAX_JTI_LEN {
+        bail!(
+            "WAG JWT `jti` exceeds maximum length of {MAX_JTI_LEN} bytes (got {})",
+            claims.jti.len()
+        );
+    }
+    if claims.exp < claims.iat {
+        bail!(
+            "WAG JWT `exp` ({}) precedes `iat` ({})",
+            claims.exp,
+            claims.iat
+        );
+    }
     if claims.exp <= now_unix.saturating_sub(MAX_CLOCK_SKEW_SECS) {
         bail!("WAG JWT has expired (exp={})", claims.exp);
     }
+    let max_exp = now_unix
+        .saturating_add(MAX_WAG_LIFETIME_SECS)
+        .saturating_add(MAX_CLOCK_SKEW_SECS);
+    if claims.exp > max_exp {
+        bail!(
+            "WAG JWT `exp` ({}) exceeds maximum 24h lifetime",
+            claims.exp
+        );
+    }
     if claims.iat > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
         bail!("WAG JWT `iat` is in the future (iat={})", claims.iat);
+    }
+    if let Some(nbf) = claims.nbf
+        && nbf > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS)
+    {
+        bail!("WAG JWT is not yet valid (nbf={nbf})");
     }
     if let Some(cache) = replay_cache {
         cache.check_and_record(&claims.jti, claims.exp, now_unix)?;
@@ -243,25 +324,37 @@ pub fn verify_wag_jwt(
     Ok(claims)
 }
 
-/// Load a JWKS document from a local file path, `file://` URL, or remote `http(s)://` URL.
+pub fn fetch_jwks_url(url: &str) -> Result<JwksDocument> {
+    let is_https = validate_wag_http_url(url, "JWKS")?;
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsS", "--max-time", "10", "--max-redirs", "0"]);
+    if is_https {
+        cmd.args(["--proto", "=https"]);
+    } else {
+        cmd.args(["--proto", "=http"]);
+    }
+    cmd.arg("--").arg(url.trim());
+    let out = cmd.output().context("running curl to fetch JWKS")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("fetching JWKS from {url} failed: {}", err.trim());
+    }
+    serde_json::from_slice(&out.stdout).context("parsing fetched JWKS JSON")
+}
+
+/// Load a JWKS document from a local file path, `file://` URL, or remote `https://` URL
+/// (or explicit `http://127.0.0.1` / `http://localhost` loopback).
 pub fn load_jwks(source: &str) -> Result<JwksDocument> {
-    if let Some(path) = source.strip_prefix("file://") {
+    let trimmed = source.trim();
+    if let Some(path) = trimmed.strip_prefix("file://") {
         let raw = fs::read_to_string(path).with_context(|| format!("reading JWKS file {path}"))?;
         return serde_json::from_str(&raw).context("parsing JWKS JSON");
     }
-    if source.starts_with("http://") || source.starts_with("https://") {
-        let out = Command::new("curl")
-            .args(["-fsSL", "--max-time", "10", source])
-            .output()
-            .context("running curl to fetch JWKS")?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            bail!("fetching JWKS from {source} failed: {}", err.trim());
-        }
-        return serde_json::from_slice(&out.stdout).context("parsing fetched JWKS JSON");
+    if trimmed.contains("://") {
+        return fetch_jwks_url(trimmed);
     }
-    let p = Path::new(source);
-    let raw = fs::read_to_string(p).with_context(|| format!("reading JWKS file {source}"))?;
+    let p = Path::new(trimmed);
+    let raw = fs::read_to_string(p).with_context(|| format!("reading JWKS file {trimmed}"))?;
     serde_json::from_str(&raw).context("parsing JWKS JSON")
 }
 
@@ -278,10 +371,19 @@ pub fn exchange_wag_for_token(
     assertion: &str,
     scope: Option<&str>,
 ) -> Result<WagTokenResponse> {
+    let is_https = validate_wag_http_url(token_endpoint, "WAG token endpoint")?;
     let mut args = vec![
-        "-fsSL".to_string(),
+        "-fsS".to_string(),
         "--max-time".to_string(),
         "15".to_string(),
+        "--max-redirs".to_string(),
+        "0".to_string(),
+        "--proto".to_string(),
+        if is_https {
+            "=https".to_string()
+        } else {
+            "=http".to_string()
+        },
         "-X".to_string(),
         "POST".to_string(),
         "-H".to_string(),
@@ -295,7 +397,8 @@ pub fn exchange_wag_for_token(
         args.push("--data-urlencode".to_string());
         args.push(format!("scope={}", sc.trim()));
     }
-    args.push(token_endpoint.to_string());
+    args.push("--".to_string());
+    args.push(token_endpoint.trim().to_string());
 
     let out = Command::new("curl")
         .args(&args)
@@ -351,6 +454,7 @@ mod tests {
             aud: AudClaim::Single("https://mcp.corp.example".into()),
             exp: 2000,
             iat: 1900,
+            nbf: Some(1900),
             jti: "jti-001".into(),
             scope: Some("mcp:read".into()),
             nickname: Some("mm-bot".into()),
@@ -408,5 +512,133 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn wag_jwt_enforces_nbf_max_exp_jti_len_and_jwk_use_alg() {
+        let sk = SigningKey::from_bytes(&[8u8; 32]);
+        let jwks = jwks_from_verifying_key(&sk.verifying_key(), None);
+        let base_claims = WagClaims {
+            iss: "https://iss.example".into(),
+            sub: "agent/1".into(),
+            aud: AudClaim::Single("https://aud.example".into()),
+            exp: 2000,
+            iat: 1900,
+            nbf: None,
+            jti: "jti-valid".into(),
+            scope: None,
+            nickname: None,
+        };
+
+        // 1. Future `nbf` beyond clock skew fails
+        let mut future_nbf = base_claims.clone();
+        future_nbf.nbf = Some(2100);
+        let tok_nbf = mint_wag_jwt(&sk, None, &future_nbf).unwrap();
+        assert!(
+            verify_wag_jwt(
+                &tok_nbf,
+                "https://iss.example",
+                "https://aud.example",
+                &jwks,
+                1950,
+                None
+            )
+            .is_err()
+        );
+
+        // 2. `exp < iat` fails
+        let mut bad_order = base_claims.clone();
+        bad_order.iat = 1950;
+        bad_order.exp = 1940;
+        let tok_ord = mint_wag_jwt(&sk, None, &bad_order).unwrap();
+        assert!(
+            verify_wag_jwt(
+                &tok_ord,
+                "https://iss.example",
+                "https://aud.example",
+                &jwks,
+                1900,
+                None
+            )
+            .is_err()
+        );
+
+        // 3. `exp > now + 86_400 + skew` fails
+        let mut long_exp = base_claims.clone();
+        long_exp.exp = 1950 + 90_000;
+        let tok_long = mint_wag_jwt(&sk, None, &long_exp).unwrap();
+        assert!(
+            verify_wag_jwt(
+                &tok_long,
+                "https://iss.example",
+                "https://aud.example",
+                &jwks,
+                1950,
+                None
+            )
+            .is_err()
+        );
+
+        // 4. `jti.len() > 128` fails
+        let mut long_jti = base_claims.clone();
+        long_jti.jti = "x".repeat(129);
+        let tok_jti = mint_wag_jwt(&sk, None, &long_jti).unwrap();
+        assert!(
+            verify_wag_jwt(
+                &tok_jti,
+                "https://iss.example",
+                "https://aud.example",
+                &jwks,
+                1950,
+                None
+            )
+            .is_err()
+        );
+
+        // 5. JWK with `use: "enc"` or `alg: "ES256"` must be skipped
+        let tok_ok = mint_wag_jwt(&sk, None, &base_claims).unwrap();
+        let mut enc_jwks = jwks.clone();
+        enc_jwks.keys[0].key_use = Some("enc".into());
+        assert!(
+            verify_wag_jwt(
+                &tok_ok,
+                "https://iss.example",
+                "https://aud.example",
+                &enc_jwks,
+                1950,
+                None
+            )
+            .is_err()
+        );
+        let mut bad_alg_jwks = jwks;
+        bad_alg_jwks.keys[0].alg = Some("ES256".into());
+        assert!(
+            verify_wag_jwt(
+                &tok_ok,
+                "https://iss.example",
+                "https://aud.example",
+                &bad_alg_jwks,
+                1950,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn wag_url_validator_enforces_https_except_explicit_loopback() {
+        assert!(
+            validate_wag_http_url("https://taint.corp.example/.well-known/jwks.json", "JWKS")
+                .unwrap()
+        );
+        assert!(
+            !validate_wag_http_url("http://127.0.0.1:8090/.well-known/jwks.json", "JWKS").unwrap()
+        );
+        assert!(!validate_wag_http_url("http://localhost:8090/oauth/token", "token").unwrap());
+        // Non-loopback http:// or subdomain spoofing `http://localhost.evil.com` must fail!
+        assert!(validate_wag_http_url("http://evil.example/jwks.json", "JWKS").is_err());
+        assert!(validate_wag_http_url("http://localhost.evil.example/jwks.json", "JWKS").is_err());
+        assert!(validate_wag_http_url("http://127.0.0.1.evil.example/jwks.json", "JWKS").is_err());
+        assert!(validate_wag_http_url("-o/tmp/pwn", "JWKS").is_err());
     }
 }

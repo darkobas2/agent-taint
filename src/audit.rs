@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -53,7 +53,11 @@ pub fn append_audit(state_dir: &Path, entry: &AuditEntry) {
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     if let Ok(line) = serde_json::to_string(entry)
-        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path)
+        && let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
     {
         let _ = writeln!(f, "{line}");
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
@@ -1435,5 +1439,29 @@ mod tests {
             Some("/home/u/geozs"),
         );
         assert_eq!(fallback, Some(vec!["/home/u/geozs".to_string()]));
+    }
+
+    #[test]
+    fn append_audit_opens_with_0600_mode() {
+        use std::os::unix::fs::MetadataExt;
+        let base = std::env::temp_dir().join(format!("agent-taint-audit-perm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let state_dir = base.join("sessions");
+        record_taint(
+            &state_dir,
+            "s1",
+            "WebFetch",
+            None,
+            "external fetch",
+            false,
+            None,
+            None,
+            None,
+            Some("claude".into()),
+            None,
+        );
+        let log_path = audit_log_path(&state_dir);
+        assert_eq!(fs::metadata(&log_path).unwrap().mode() & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&base);
     }
 }

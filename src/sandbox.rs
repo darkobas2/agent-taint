@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "macos", allow(dead_code))]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -17,10 +19,19 @@ const HIDDEN_HOME_DIRS: &[&str] = &[
     ".config/Bitwarden CLI",
     ".config/agent-taint",
     ".config/opencode",
+    ".config/Cursor",
     ".claude",
     ".cursor",
     ".copilot",
     ".gemini",
+    ".codex",
+    ".cache/agent-taint",
+    ".local/state/agent-taint",
+    ".azure",
+    ".password-store",
+    ".local/share/keyrings",
+    "Library/Keychains",
+    "Library/LaunchAgents",
 ];
 
 const HIDDEN_HOME_FILES: &[&str] = &[
@@ -32,6 +43,13 @@ const HIDDEN_HOME_FILES: &[&str] = &[
     ".git-credentials",
     ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".claude.json",
+    ".bashrc",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".profile",
+    ".bash_profile",
 ];
 
 const SCRUBBED_ENV_VARS: &[&str] = &[
@@ -45,6 +63,7 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
     "CARGO_REGISTRY_TOKEN",
     "BW_SESSION",
     "BWS_ACCESS_TOKEN",
@@ -52,8 +71,49 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "OP_SERVICE_ACCOUNT_TOKEN",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "DATABASE_URL",
+    "PGPASSWORD",
+    "MYSQL_PWD",
+    "REDISCLI_AUTH",
     "SSH_AUTH_SOCK",
 ];
+
+const DYNAMIC_SECRET_ENV_SUFFIXES: &[&str] = &[
+    "_TOKEN",
+    "_SECRET",
+    "_SECRET_KEY",
+    "_API_KEY",
+    "_APIKEY",
+    "_PASSWORD",
+    "_PASSWD",
+    "_PRIVATE_KEY",
+    "_CREDENTIALS",
+];
+
+pub(crate) fn is_secret_env_var_name(name: &str) -> bool {
+    if SCRUBBED_ENV_VARS
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    DYNAMIC_SECRET_ENV_SUFFIXES
+        .iter()
+        .any(|suf| upper.ends_with(suf))
+}
+
+fn collect_scrubbed_env_vars() -> Vec<String> {
+    let mut out: Vec<String> = SCRUBBED_ENV_VARS.iter().map(|s| (*s).to_string()).collect();
+    for (k, _) in std::env::vars_os() {
+        let Some(name) = k.to_str() else {
+            continue;
+        };
+        if is_secret_env_var_name(name) && !out.iter().any(|existing| existing == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
 
 /// Non-secret user toolchain / runtime paths under `$HOME` that are safe to expose read-only
 /// inside a sandboxed shell when `$HOME` itself is replaced by an isolated `tmpfs`.
@@ -73,34 +133,150 @@ const SAFE_HOME_TOOLCHAINS: &[&str] = &[
     ".gitconfig",
 ];
 
-/// Return top-level `.env` / `.env.*` files inside `cwd` that should be masked in a tainted
-/// sandbox, excluding inert templates like `.env.example`, `.env.sample`, `.env.template`, `.env.dist`.
+fn is_cwd_secret_filename(name_str: &str) -> bool {
+    let lower = name_str.to_ascii_lowercase();
+    if lower == ".env" || lower == ".envrc" || lower == ".dev.vars" {
+        return true;
+    }
+    if lower.starts_with(".env.")
+        && !matches!(
+            lower.as_str(),
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist" | ".env.schema"
+        )
+    {
+        return true;
+    }
+    if lower.starts_with(".dev.vars.")
+        && !matches!(
+            lower.as_str(),
+            ".dev.vars.example" | ".dev.vars.sample" | ".dev.vars.template"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// Return `.env` / `.env.*` / `.envrc` / `.dev.vars` files inside `cwd` (walking up to depth 4,
+/// skipping `.git`, `node_modules`, and `target`, without following directory symlinks) that should
+/// be masked in a tainted sandbox, excluding inert templates like `.env.example`.
 pub fn find_cwd_secret_files(cwd: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(cwd) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
+    const MAX_DEPTH: usize = 4;
+
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
         };
-        let lower = name_str.to_ascii_lowercase();
-        let is_env = lower == ".env"
-            || (lower.starts_with(".env.")
-                && !matches!(
-                    lower.as_str(),
-                    ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
-                ));
-        if is_env {
+        for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_file() {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < MAX_DEPTH && !matches!(name_str, ".git" | "node_modules" | "target") {
+                    walk(&p, depth + 1, out);
+                }
+            } else if (ft.is_file() || ft.is_symlink()) && is_cwd_secret_filename(name_str) {
                 out.push(p);
             }
         }
     }
+
+    let mut out = Vec::new();
+    walk(cwd, 1, &mut out);
     out.sort();
     out
+}
+
+fn escape_sb(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' | '\r' | '\0' => {}
+            c if c.is_control() => {}
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn shell_quote_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '=' | ',')
+        })
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn format_shell_words(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| shell_quote_arg(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn canonical_extra_path(path: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    if canon == path || canon == Path::new("/dev/null") || canon == Path::new("/dev/tty") {
+        None
+    } else {
+        Some(canon)
+    }
+}
+
+/// If `raw` canonicalizes to a macOS per-user temp directory under `/private/var/folders/<a>/<b>/T`
+/// (or `/var/folders/<a>/<b>/T`), return that canonical path so Seatbelt allows writes only to that
+/// user's `T` directory instead of all of `/var/folders`.
+fn resolved_macos_user_tmpdir(raw: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(raw).ok()?;
+    let rel = canon
+        .strip_prefix("/private/var/folders")
+        .or_else(|_| canon.strip_prefix("/var/folders"))
+        .ok()?;
+    let comps: Vec<&str> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if comps.len() >= 3 && comps[2] == "T" {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+fn bwrap_mask_secret_file(args: &mut Vec<String>, cwd: &Path, secret_file: &Path) {
+    let is_symlink = std::fs::symlink_metadata(secret_file)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_symlink {
+        if let Ok(canon) = std::fs::canonicalize(secret_file)
+            && canon.is_file()
+            && canon.starts_with(cwd)
+        {
+            args.push("--ro-bind".into());
+            args.push("/dev/null".into());
+            args.push(canon.to_string_lossy().to_string());
+        }
+    } else {
+        args.push("--ro-bind".into());
+        args.push("/dev/null".into());
+        args.push(secret_file.to_string_lossy().to_string());
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -168,11 +344,9 @@ pub fn build_bwrap_args(
     args.push(cwd_str.clone());
     args.push(cwd_str.clone());
 
-    // Mask repo-local .env* files inside cwd so tainted shell commands cannot read them.
+    // Mask repo-local .env* / .envrc / .dev.vars files inside cwd so tainted shell commands cannot read them.
     for secret_file in find_cwd_secret_files(cwd) {
-        args.push("--ro-bind".into());
-        args.push("/dev/null".into());
-        args.push(secret_file.to_string_lossy().to_string());
+        bwrap_mask_secret_file(&mut args, cwd, &secret_file);
     }
 
     for rel in HIDDEN_HOME_DIRS {
@@ -194,10 +368,10 @@ pub fn build_bwrap_args(
     args.push("--chdir".into());
     args.push(cwd_str);
 
-    // Scrub secret environment variables
-    for var in SCRUBBED_ENV_VARS {
+    // Scrub secret environment variables (static + dynamic suffix matches)
+    for var in collect_scrubbed_env_vars() {
         args.push("--unsetenv".into());
-        args.push((*var).into());
+        args.push(var);
     }
 
     args.push("--".into());
@@ -211,10 +385,16 @@ pub fn build_bwrap_args(
 /// to `cwd` and temp directories.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn build_seatbelt_profile(home: &Path, cwd: &Path, allow_net: bool) -> String {
-    fn escape_sb(s: &str) -> String {
-        s.replace('\\', "\\\\").replace('"', "\\\"")
-    }
+    build_seatbelt_profile_with_proxy(home, cwd, allow_net, None)
+}
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn build_seatbelt_profile_with_proxy(
+    home: &Path,
+    cwd: &Path,
+    allow_net: bool,
+    proxy_port: Option<u16>,
+) -> String {
     let home_str = escape_sb(&home.to_string_lossy());
     let cwd_str = escape_sb(&cwd.to_string_lossy());
     let mut lines = vec![
@@ -222,7 +402,13 @@ pub fn build_seatbelt_profile(home: &Path, cwd: &Path, allow_net: bool) -> Strin
         "(allow default)".to_string(),
     ];
 
-    if !allow_net {
+    if let Some(port) = proxy_port {
+        lines.push("(deny network*)".to_string());
+        lines.push(format!(
+            "(allow network-outbound (remote ip \"localhost:{port}\"))"
+        ));
+        lines.push("(allow network-outbound (remote unix-socket))".to_string());
+    } else if !allow_net {
         lines.push("(deny network*)".to_string());
     }
 
@@ -231,31 +417,56 @@ pub fn build_seatbelt_profile(home: &Path, cwd: &Path, allow_net: bool) -> Strin
     lines.push(format!("(allow file-read* (literal \"{home_str}\"))"));
     lines.push(format!("(allow file-read* (subpath \"{cwd_str}\"))"));
     for rel in SAFE_HOME_TOOLCHAINS {
-        let p = escape_sb(&home.join(rel).to_string_lossy());
+        let raw = home.join(rel);
+        let p = escape_sb(&raw.to_string_lossy());
         lines.push(format!("(allow file-read* (subpath \"{p}\"))"));
+        if let Some(canon) = canonical_extra_path(&raw) {
+            let cp = escape_sb(&canon.to_string_lossy());
+            lines.push(format!("(allow file-read* (subpath \"{cp}\"))"));
+        }
     }
 
-    // Restrict file writes outside workspace + temp directories
+    // Restrict file writes outside workspace + scoped temp directories
     lines.push("(deny file-write*)".to_string());
     lines.push(format!("(allow file-write* (subpath \"{cwd_str}\"))"));
-    lines.push("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))".to_string());
+    lines.push("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\"))".to_string());
+    if let Some(tmpdir) =
+        std::env::var_os("TMPDIR").and_then(|v| resolved_macos_user_tmpdir(Path::new(&v)))
+    {
+        let t = escape_sb(&tmpdir.to_string_lossy());
+        lines.push(format!("(allow file-write* (subpath \"{t}\"))"));
+    }
     lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))".to_string());
 
-    // Deny reads and writes to repo-local .env* files inside cwd
+    // Deny reads and writes to repo-local .env* / .envrc / .dev.vars files inside cwd (and symlink targets)
     for secret_file in find_cwd_secret_files(cwd) {
         let p = escape_sb(&secret_file.to_string_lossy());
         lines.push(format!("(deny file-read* file-write* (literal \"{p}\"))"));
+        if let Some(canon) = canonical_extra_path(&secret_file) {
+            let cp = escape_sb(&canon.to_string_lossy());
+            lines.push(format!("(deny file-read* file-write* (literal \"{cp}\"))"));
+        }
     }
 
     // Deny reads and writes to sensitive credential and agent-config directories/files. Last, because the
     // last matching rule wins: a workspace that contains them (cwd = $HOME) must not allow writes to them.
     for rel in HIDDEN_HOME_DIRS {
-        let p = escape_sb(&home.join(rel).to_string_lossy());
+        let raw = home.join(rel);
+        let p = escape_sb(&raw.to_string_lossy());
         lines.push(format!("(deny file-read* file-write* (subpath \"{p}\"))"));
+        if let Some(canon) = canonical_extra_path(&raw) {
+            let cp = escape_sb(&canon.to_string_lossy());
+            lines.push(format!("(deny file-read* file-write* (subpath \"{cp}\"))"));
+        }
     }
     for rel in HIDDEN_HOME_FILES {
-        let p = escape_sb(&home.join(rel).to_string_lossy());
+        let raw = home.join(rel);
+        let p = escape_sb(&raw.to_string_lossy());
         lines.push(format!("(deny file-read* file-write* (literal \"{p}\"))"));
+        if let Some(canon) = canonical_extra_path(&raw) {
+            let cp = escape_sb(&canon.to_string_lossy());
+            lines.push(format!("(deny file-read* file-write* (literal \"{cp}\"))"));
+        }
     }
 
     lines.join("\n")
@@ -586,16 +797,14 @@ pub fn build_wrap_bwrap_args(
 
     if !expose_env {
         for secret_file in find_cwd_secret_files(cwd) {
-            args.push("--ro-bind".into());
-            args.push("/dev/null".into());
-            args.push(secret_file.to_string_lossy().to_string());
+            bwrap_mask_secret_file(&mut args, cwd, &secret_file);
         }
     }
 
     // Never expose SSH/cloud/vault credential dirs even if cwd == $HOME
     let allowed_harness_paths = wrap_harness_home_paths(harness);
     for rel in HIDDEN_HOME_DIRS {
-        if allowed_harness_paths.contains(rel) {
+        if allowed_harness_paths.contains(rel) || *rel == ".config/agent-taint" {
             continue;
         }
         let p = home.join(rel);
@@ -605,6 +814,9 @@ pub fn build_wrap_bwrap_args(
         }
     }
     for rel in HIDDEN_HOME_FILES {
+        if allowed_harness_paths.contains(rel) {
+            continue;
+        }
         let p = home.join(rel);
         if p.exists() {
             args.push("--ro-bind".into());
@@ -634,16 +846,30 @@ pub fn build_wrap_seatbelt_profile(
     allow_net: bool,
     expose_env: bool,
 ) -> String {
-    fn escape_sb(s: &str) -> String {
-        s.replace('\\', "\\\\").replace('"', "\\\"")
-    }
+    build_wrap_seatbelt_profile_with_proxy(home, cwd, harness, allow_net, expose_env, None)
+}
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn build_wrap_seatbelt_profile_with_proxy(
+    home: &Path,
+    cwd: &Path,
+    harness: &str,
+    allow_net: bool,
+    expose_env: bool,
+    proxy_port: Option<u16>,
+) -> String {
     let home_str = escape_sb(&home.to_string_lossy());
     let cwd_str = escape_sb(&cwd.to_string_lossy());
     let allowed_harness_paths = wrap_harness_home_paths(harness);
     let mut lines = vec!["(version 1)".to_string(), "(allow default)".to_string()];
 
-    if !allow_net {
+    if let Some(port) = proxy_port {
+        lines.push("(deny network*)".to_string());
+        lines.push(format!(
+            "(allow network-outbound (remote ip \"localhost:{port}\"))"
+        ));
+        lines.push("(allow network-outbound (remote unix-socket))".to_string());
+    } else if !allow_net {
         lines.push("(deny network*)".to_string());
     }
 
@@ -651,43 +877,112 @@ pub fn build_wrap_seatbelt_profile(
     lines.push(format!("(allow file-read* (literal \"{home_str}\"))"));
     lines.push(format!("(allow file-read* (subpath \"{cwd_str}\"))"));
     for rel in SAFE_HOME_TOOLCHAINS {
-        let p = escape_sb(&home.join(rel).to_string_lossy());
+        let raw = home.join(rel);
+        let p = escape_sb(&raw.to_string_lossy());
         lines.push(format!("(allow file-read* (subpath \"{p}\"))"));
+        if let Some(canon) = canonical_extra_path(&raw) {
+            let cp = escape_sb(&canon.to_string_lossy());
+            lines.push(format!("(allow file-read* (subpath \"{cp}\"))"));
+        }
     }
 
     lines.push("(deny file-write*)".to_string());
     lines.push(format!("(allow file-write* (subpath \"{cwd_str}\"))"));
-    lines.push("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))".to_string());
+    lines.push("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\"))".to_string());
+    if let Some(tmpdir) =
+        std::env::var_os("TMPDIR").and_then(|v| resolved_macos_user_tmpdir(Path::new(&v)))
+    {
+        let t = escape_sb(&tmpdir.to_string_lossy());
+        lines.push(format!("(allow file-write* (subpath \"{t}\"))"));
+    }
     lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))".to_string());
 
-    let at_cfg = escape_sb(&home.join(".config/agent-taint").to_string_lossy());
+    let raw_at_cfg = home.join(".config/agent-taint");
+    let at_cfg = escape_sb(&raw_at_cfg.to_string_lossy());
     lines.push(format!("(allow file-read* (subpath \"{at_cfg}\"))"));
+    lines.push(format!("(deny file-write* (subpath \"{at_cfg}\"))"));
+    if let Some(canon) = canonical_extra_path(&raw_at_cfg) {
+        let cp = escape_sb(&canon.to_string_lossy());
+        lines.push(format!("(allow file-read* (subpath \"{cp}\"))"));
+        lines.push(format!("(deny file-write* (subpath \"{cp}\"))"));
+    }
 
     for rel in &allowed_harness_paths {
-        let p = escape_sb(&home.join(rel).to_string_lossy());
+        let raw = home.join(rel);
+        let p = escape_sb(&raw.to_string_lossy());
         lines.push(format!("(allow file-read* file-write* (subpath \"{p}\"))"));
+        if let Some(canon) = canonical_extra_path(&raw) {
+            let cp = escape_sb(&canon.to_string_lossy());
+            lines.push(format!("(allow file-read* file-write* (subpath \"{cp}\"))"));
+        }
     }
 
     if !expose_env {
         for secret_file in find_cwd_secret_files(cwd) {
             let p = escape_sb(&secret_file.to_string_lossy());
             lines.push(format!("(deny file-read* file-write* (literal \"{p}\"))"));
+            if let Some(canon) = canonical_extra_path(&secret_file) {
+                let cp = escape_sb(&canon.to_string_lossy());
+                lines.push(format!("(deny file-read* file-write* (literal \"{cp}\"))"));
+            }
         }
     }
 
     for rel in HIDDEN_HOME_DIRS {
+        if allowed_harness_paths.contains(rel) || *rel == ".config/agent-taint" {
+            continue;
+        }
+        let raw = home.join(rel);
+        let p = escape_sb(&raw.to_string_lossy());
+        lines.push(format!("(deny file-read* file-write* (subpath \"{p}\"))"));
+        if let Some(canon) = canonical_extra_path(&raw) {
+            let cp = escape_sb(&canon.to_string_lossy());
+            lines.push(format!("(deny file-read* file-write* (subpath \"{cp}\"))"));
+        }
+    }
+    for rel in HIDDEN_HOME_FILES {
         if allowed_harness_paths.contains(rel) {
             continue;
         }
-        let p = escape_sb(&home.join(rel).to_string_lossy());
-        lines.push(format!("(deny file-read* file-write* (subpath \"{p}\"))"));
-    }
-    for rel in HIDDEN_HOME_FILES {
-        let p = escape_sb(&home.join(rel).to_string_lossy());
+        let raw = home.join(rel);
+        let p = escape_sb(&raw.to_string_lossy());
         lines.push(format!("(deny file-read* file-write* (literal \"{p}\"))"));
+        if let Some(canon) = canonical_extra_path(&raw) {
+            let cp = escape_sb(&canon.to_string_lossy());
+            lines.push(format!("(deny file-read* file-write* (literal \"{cp}\"))"));
+        }
     }
 
     lines.join("\n")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn extract_proxy_port(proxy: &LocalEgressProxy) -> Option<u16> {
+    proxy
+        .proxy_url()
+        .rsplit_once(':')
+        .and_then(|(_, port_str)| port_str.parse::<u16>().ok())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn validate_landlock_fallback(
+    cwd: &Path,
+    effective_allow_net: bool,
+    has_ebpf: bool,
+    expose_env: bool,
+) -> Result<()> {
+    if !effective_allow_net && !has_ebpf {
+        bail!(
+            "`bwrap` is not installed and refusing Linux Landlock fallback without network isolation (Landlock does not block UDP/DNS/raw sockets, or TCP on kernels < 6.7); install `bubblewrap`"
+        );
+    }
+    if !expose_env && !find_cwd_secret_files(cwd).is_empty() {
+        bail!(
+            "`bwrap` is not installed and refusing Linux Landlock fallback because secret `.env*` / `.envrc` / `.dev.vars` files exist in workspace ({}) and Landlock cannot mask individual files inside a writable directory; install `bubblewrap`",
+            cwd.display()
+        );
+    }
+    Ok(())
 }
 
 pub fn run_wrap(
@@ -710,11 +1005,30 @@ pub fn run_wrap(
     let home = std::fs::canonicalize(&raw_home).unwrap_or(raw_home);
     let raw_cwd = std::env::current_dir().context("reading current directory")?;
     let cwd = std::fs::canonicalize(&raw_cwd).unwrap_or(raw_cwd);
-    if home.starts_with(&cwd) && cwd != home {
+    if home.starts_with(&cwd) {
         bail!(
-            "refusing to wrap from {}: it is an ancestor of $HOME ({})",
+            "refusing to wrap from {}: it is $HOME or an ancestor of $HOME ({}); run from a project subdirectory",
             cwd.display(),
             home.display()
+        );
+    }
+    let allowed_harness_paths = wrap_harness_home_paths(harness);
+    if let Some(masked) = HIDDEN_HOME_DIRS
+        .iter()
+        .filter(|rel| !allowed_harness_paths.contains(*rel))
+        .find_map(|rel| {
+            let p = home.join(rel);
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if cwd.starts_with(&p) || cwd.starts_with(&canon) {
+                Some(p)
+            } else {
+                None
+            }
+        })
+    {
+        bail!(
+            "refusing to wrap inside {}: it is a credential/agent-config directory the jail hides",
+            masked.display()
         );
     }
     let allow_net = !no_net;
@@ -738,14 +1052,26 @@ pub fn run_wrap(
 
     #[cfg(target_os = "macos")]
     {
-        let profile = build_wrap_seatbelt_profile(&home, &cwd, harness, allow_net, expose_env);
         if print_only {
+            let preview_proxy = if proxy_egress { Some(0) } else { None };
+            let profile = build_wrap_seatbelt_profile_with_proxy(
+                &home,
+                &cwd,
+                harness,
+                allow_net && !proxy_egress,
+                expose_env,
+                preview_proxy,
+            );
             if proxy_egress {
                 println!("# Local SNI/HTTP CONNECT egress proxy (hosts: {})", allow_hosts.join(", "));
             } else if let Some(al) = &ebpf_allowlist {
                 println!("{}", al.describe());
             }
-            println!("sandbox-exec -p '{profile}' {}", cmd.join(" "));
+            println!(
+                "sandbox-exec -p {} {}",
+                shell_quote_arg(&profile),
+                format_shell_words(&cmd)
+            );
             return Ok(ExitCode::SUCCESS);
         }
         if ebpf_allowlist.is_some() {
@@ -758,6 +1084,15 @@ pub fn run_wrap(
         } else {
             None
         };
+        let proxy_port = _proxy_guard.as_ref().and_then(extract_proxy_port);
+        let profile = build_wrap_seatbelt_profile_with_proxy(
+            &home,
+            &cwd,
+            harness,
+            allow_net && !proxy_egress,
+            expose_env,
+            proxy_port,
+        );
         let mut command = Command::new("sandbox-exec");
         command.arg("-p").arg(&profile).args(&cmd);
         for var in WRAP_SCRUBBED_ENV_VARS {
@@ -788,7 +1123,7 @@ pub fn run_wrap(
             } else if let Some(al) = &ebpf_allowlist {
                 println!("{}", al.describe());
             }
-            println!("bwrap {}", bwrap_args.join(" "));
+            println!("bwrap {}", format_shell_words(&bwrap_args));
             return Ok(ExitCode::SUCCESS);
         }
 
@@ -844,6 +1179,7 @@ pub fn run_wrap(
                             "`bwrap` is not installed and refusing Landlock fallback with cwd == $HOME (install bubblewrap or run from a project subdirectory)"
                         );
                     }
+                    validate_landlock_fallback(&cwd, allow_net, ebpf_procs_fd.is_some(), expose_env)?;
                     use std::os::unix::process::CommandExt;
                     let home_clone = home.clone();
                     let cwd_clone = cwd.clone();
@@ -862,6 +1198,7 @@ pub fn run_wrap(
                     }
                     unsafe {
                         command.pre_exec(move || {
+                            let _ = libc::setsid();
                             if let Some(procs_fd) = ebpf_procs_fd {
                                 crate::ebpf::linux::CgroupEgressGuard::enroll_self_fd(procs_fd)?;
                             }
@@ -905,18 +1242,22 @@ pub fn run_sandbox(
     let home = std::fs::canonicalize(&raw_home).unwrap_or(raw_home);
     let raw_cwd = std::env::current_dir().context("reading current directory")?;
     let cwd = std::fs::canonicalize(&raw_cwd).unwrap_or(raw_cwd);
-    if home.starts_with(&cwd) && cwd != home {
+    if home.starts_with(&cwd) {
         bail!(
-            "refusing to sandbox from {}: it is an ancestor of $HOME ({})",
+            "refusing to sandbox from {}: it is $HOME or an ancestor of $HOME ({}); run from a project subdirectory",
             cwd.display(),
             home.display()
         );
     }
-    if let Some(masked) = HIDDEN_HOME_DIRS
-        .iter()
-        .map(|rel| home.join(rel))
-        .find(|dir| cwd.starts_with(dir))
-    {
+    if let Some(masked) = HIDDEN_HOME_DIRS.iter().find_map(|rel| {
+        let p = home.join(rel);
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if cwd.starts_with(&p) || cwd.starts_with(&canon) {
+            Some(p)
+        } else {
+            None
+        }
+    }) {
         bail!(
             "refusing to sandbox inside {}: it is a credential/agent-config directory the sandbox hides",
             masked.display()
@@ -936,17 +1277,28 @@ pub fn run_sandbox(
         Some(al)
     };
     let effective_allow_net = allow_net || ebpf_allowlist.is_some() || proxy_egress;
+    let scrubbed_vars = collect_scrubbed_env_vars();
 
     #[cfg(target_os = "macos")]
     {
-        let profile = build_seatbelt_profile(&home, &cwd, effective_allow_net);
         if print_only {
+            let preview_proxy = if proxy_egress { Some(0) } else { None };
+            let profile = build_seatbelt_profile_with_proxy(
+                &home,
+                &cwd,
+                effective_allow_net && !proxy_egress,
+                preview_proxy,
+            );
             if proxy_egress {
                 println!("# Local SNI/HTTP CONNECT egress proxy (hosts: {})", allow_hosts.join(", "));
             } else if let Some(al) = &ebpf_allowlist {
                 println!("{}", al.describe());
             }
-            println!("sandbox-exec -p '{profile}' {}", cmd.join(" "));
+            println!(
+                "sandbox-exec -p {} {}",
+                shell_quote_arg(&profile),
+                format_shell_words(cmd)
+            );
             return Ok(ExitCode::SUCCESS);
         }
         if ebpf_allowlist.is_some() {
@@ -959,9 +1311,16 @@ pub fn run_sandbox(
         } else {
             None
         };
+        let proxy_port = _proxy_guard.as_ref().and_then(extract_proxy_port);
+        let profile = build_seatbelt_profile_with_proxy(
+            &home,
+            &cwd,
+            effective_allow_net && !proxy_egress,
+            proxy_port,
+        );
         let mut command = Command::new("sandbox-exec");
         command.arg("-p").arg(&profile).args(cmd);
-        for var in SCRUBBED_ENV_VARS {
+        for var in &scrubbed_vars {
             command.env_remove(var);
         }
         if let Some(p) = &_proxy_guard {
@@ -989,7 +1348,7 @@ pub fn run_sandbox(
             } else if let Some(al) = &ebpf_allowlist {
                 println!("{}", al.describe());
             }
-            println!("bwrap {}", bwrap_args.join(" "));
+            println!("bwrap {}", format_shell_words(&bwrap_args));
             return Ok(ExitCode::SUCCESS);
         }
 
@@ -1014,6 +1373,9 @@ pub fn run_sandbox(
 
         let mut bwrap_cmd = Command::new("bwrap");
         bwrap_cmd.args(&bwrap_args);
+        for var in &scrubbed_vars {
+            bwrap_cmd.env_remove(var);
+        }
         if let Some(p) = &_proxy_guard {
             let url = p.proxy_url();
             for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
@@ -1045,12 +1407,18 @@ pub fn run_sandbox(
                             "`bwrap` is not installed and refusing Landlock fallback with cwd == $HOME (install bubblewrap or run from a project subdirectory)"
                         );
                     }
+                    validate_landlock_fallback(
+                        &cwd,
+                        effective_allow_net,
+                        ebpf_procs_fd.is_some(),
+                        false,
+                    )?;
                     use std::os::unix::process::CommandExt;
                     let home_clone = home.clone();
                     let cwd_clone = cwd.clone();
                     let mut command = Command::new(&cmd[0]);
                     command.args(&cmd[1..]);
-                    for var in SCRUBBED_ENV_VARS {
+                    for var in &scrubbed_vars {
                         command.env_remove(var);
                     }
                     if let Some(p) = &_proxy_guard {
@@ -1063,6 +1431,7 @@ pub fn run_sandbox(
                     }
                     unsafe {
                         command.pre_exec(move || {
+                            let _ = libc::setsid();
                             if let Some(procs_fd) = ebpf_procs_fd {
                                 crate::ebpf::linux::CgroupEgressGuard::enroll_self_fd(procs_fd)?;
                             }
@@ -1229,5 +1598,139 @@ mod tests {
         assert!(sb.contains(&format!("(deny file-read* file-write* (subpath \"{ssh_dir}\"))")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seatbelt_proxy_egress_locks_network_to_local_proxy_and_scopes_tmpdir() {
+        let home = Path::new("/Users/alice");
+        let cwd = Path::new("/Users/alice/work/app");
+
+        let sb = build_seatbelt_profile_with_proxy(home, cwd, false, Some(54321));
+        assert!(sb.contains("(deny network*)"));
+        assert!(sb.contains("(allow network-outbound (remote ip \"localhost:54321\"))"));
+        assert!(sb.contains("(allow network-outbound (remote unix-socket))"));
+        assert!(!sb.contains("(subpath \"/var/folders\")"));
+        assert!(!sb.contains("(subpath \"/private/var/folders\")"));
+
+        let wrap_sb =
+            build_wrap_seatbelt_profile_with_proxy(home, cwd, "claude", true, false, Some(54322));
+        assert!(wrap_sb.contains("(deny network*)"));
+        assert!(wrap_sb.contains("(allow network-outbound (remote ip \"localhost:54322\"))"));
+        assert!(wrap_sb.contains("(allow network-outbound (remote unix-socket))"));
+        assert!(!wrap_sb.contains("(subpath \"/var/folders\")"));
+    }
+
+    #[test]
+    fn escape_sb_strips_control_chars_and_canonical_symlinks_are_emitted() {
+        let escaped = escape_sb("/Users/alice/bad\"\n)(allow network*)\r\0dir");
+        assert!(!escaped.contains('\n'));
+        assert!(!escaped.contains('\r'));
+        assert!(!escaped.contains('\0'));
+        assert!(escaped.contains("\\\""));
+
+        let base = std::env::temp_dir().join(format!("agent-taint-sb-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let dotfiles = base.join("dotfiles");
+        let proj = home.join("proj");
+        std::fs::create_dir_all(dotfiles.join("real-ssh")).unwrap();
+        std::fs::create_dir_all(dotfiles.join("real-nvm")).unwrap();
+        std::fs::write(dotfiles.join("real-netrc"), "secret").unwrap();
+        std::fs::write(dotfiles.join("real-env"), "TOKEN=1").unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        std::os::unix::fs::symlink(dotfiles.join("real-ssh"), home.join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(dotfiles.join("real-nvm"), home.join(".nvm")).unwrap();
+        std::os::unix::fs::symlink(dotfiles.join("real-netrc"), home.join(".netrc")).unwrap();
+        std::os::unix::fs::symlink(dotfiles.join("real-env"), proj.join(".env")).unwrap();
+
+        let sb = build_seatbelt_profile(&home, &proj, false);
+        let canon_ssh = std::fs::canonicalize(dotfiles.join("real-ssh")).unwrap();
+        let canon_nvm = std::fs::canonicalize(dotfiles.join("real-nvm")).unwrap();
+        let canon_netrc = std::fs::canonicalize(dotfiles.join("real-netrc")).unwrap();
+        let canon_env = std::fs::canonicalize(dotfiles.join("real-env")).unwrap();
+
+        assert!(sb.contains(&format!(
+            "(deny file-read* file-write* (subpath \"{}\"))",
+            canon_ssh.display()
+        )));
+        assert!(sb.contains(&format!(
+            "(allow file-read* (subpath \"{}\"))",
+            canon_nvm.display()
+        )));
+        assert!(sb.contains(&format!(
+            "(deny file-read* file-write* (literal \"{}\"))",
+            canon_netrc.display()
+        )));
+        assert!(sb.contains(&format!(
+            "(deny file-read* file-write* (literal \"{}\"))",
+            canon_env.display()
+        )));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn find_cwd_secret_files_walks_depth_4_and_skips_ignored_or_symlinked_dirs() {
+        let base = std::env::temp_dir().join(format!("agent-taint-depth4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws.join("a/b/c/d")).unwrap();
+        std::fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("target")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(ws.join(".envrc"), "export A=1").unwrap();
+        std::fs::write(ws.join(".dev.vars"), "CF=1").unwrap();
+        std::fs::write(ws.join("a/b/c/.env.production"), "PROD=1").unwrap(); // depth 4
+        std::fs::write(ws.join("a/b/c/d/.env"), "TOO_DEEP=1").unwrap(); // depth 5
+        std::fs::write(ws.join("node_modules/pkg/.env"), "NM=1").unwrap();
+        std::fs::write(ws.join(".git/.env"), "GIT=1").unwrap();
+        std::fs::write(ws.join("target/.env"), "TGT=1").unwrap();
+        std::fs::write(outside.join(".env"), "OUT=1").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("linked_dir")).unwrap();
+
+        let found = find_cwd_secret_files(&ws);
+        assert!(found.contains(&ws.join(".envrc")));
+        assert!(found.contains(&ws.join(".dev.vars")));
+        assert!(found.contains(&ws.join("a/b/c/.env.production")));
+        assert!(!found.contains(&ws.join("a/b/c/d/.env")));
+        assert!(!found.iter().any(|p| p.to_string_lossy().contains("node_modules")));
+        assert!(!found.iter().any(|p| p.to_string_lossy().contains("linked_dir")));
+
+        // Landlock validation refuses workspace with secret files unless expose_env is true,
+        // and refuses network-isolated mode when no eBPF filter is active.
+        assert!(validate_landlock_fallback(&ws, true, false, false).is_err());
+        assert!(validate_landlock_fallback(&ws, true, false, true).is_ok());
+        assert!(validate_landlock_fallback(&outside, false, false, true).is_err());
+        assert!(validate_landlock_fallback(&outside, false, true, true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dynamic_secret_env_var_detection_matches_suffixes_and_db_vars() {
+        for secret in [
+            "CLOUDFLARE_API_TOKEN",
+            "STRIPE_SECRET_KEY",
+            "CUSTOM_SECRET",
+            "SERVICE_API_KEY",
+            "LEGACY_APIKEY",
+            "ADMIN_PASSWORD",
+            "LDAP_PASSWD",
+            "JWT_PRIVATE_KEY",
+            "FIREBASE_CREDENTIALS",
+            "GOOGLE_API_KEY",
+            "PGPASSWORD",
+            "MYSQL_PWD",
+            "REDISCLI_AUTH",
+        ] {
+            assert!(is_secret_env_var_name(secret), "{secret} should be scrubbed");
+        }
+        for safe in ["PATH", "HOME", "TERM", "RUST_LOG", "CARGO_HOME"] {
+            assert!(!is_secret_env_var_name(safe), "{safe} must not be scrubbed");
+        }
     }
 }

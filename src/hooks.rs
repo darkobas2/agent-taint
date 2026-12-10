@@ -555,7 +555,15 @@ fn is_safe_already_sandboxed(cmd: &str) -> bool {
 
 /// Build a Claude Code `PreToolUse` JSON response with `updatedInput` that wraps an allowed
 /// `Bash` command inside `agent-taint sandbox -- sh -c '...'` when a session is tainted.
+#[cfg(test)]
 pub fn build_claude_sandbox_rewrite(inv: &ToolInvocation) -> Option<Value> {
+    build_claude_sandbox_rewrite_with_reason(inv, "tainted session")
+}
+
+pub fn build_claude_sandbox_rewrite_with_reason(
+    inv: &ToolInvocation,
+    trigger_reason: &str,
+) -> Option<Value> {
     if !inv.tool_name.eq_ignore_ascii_case("bash") {
         return None;
     }
@@ -568,10 +576,19 @@ pub fn build_claude_sandbox_rewrite(inv: &ToolInvocation) -> Option<Value> {
     let wrapped = format!("agent-taint sandbox -- sh -c {}", posix_single_quote(cmd));
     let mut updated = inv.args.as_object()?.clone();
     updated.insert("command".to_string(), json!(wrapped));
+    let sys_msg = format!(
+        "agent-taint: running Bash command inside OS sandbox ({trigger_reason}; no network, credentials masked)"
+    );
+    let ctx_msg = format!(
+        "agent-taint wrapped this Bash call in `agent-taint sandbox` ({trigger_reason}): network egress is disabled and host credentials/keyrings are masked for this command."
+    );
     Some(json!({
+        "systemMessage": sys_msg,
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "allow",
+            "permissionDecisionReason": sys_msg,
+            "additionalContext": ctx_msg,
             "updatedInput": Value::Object(updated)
         }
     }))
@@ -603,6 +620,34 @@ fn emit_post_ok(harness: HookHarness) -> ExitCode {
         println!("{{}}");
     }
     ExitCode::SUCCESS
+}
+
+fn emit_post_taint_notice(harness: HookHarness, tool_name: &str, reason: &str) -> ExitCode {
+    let sys_msg = format!("agent-taint: session tainted via `{tool_name}` ({reason})");
+    let ctx_msg = format!(
+        "agent-taint: session is now tainted via `{tool_name}` ({reason}). Untrusted network egress and sensitive credential reads are now restricted."
+    );
+    match harness {
+        HookHarness::Claude | HookHarness::Codex => {
+            println!(
+                "{}",
+                json!({
+                    "systemMessage": sys_msg,
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": ctx_msg,
+                    }
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        HookHarness::Gemini => {
+            println!("{}", json!({ "systemMessage": sys_msg }));
+            ExitCode::SUCCESS
+        }
+        // AGY parses PostToolUse stdout strictly with protojson (`{}` or `overwriteResult` only).
+        _ => emit_post_ok(harness),
+    }
 }
 
 /// Emit a fail-closed `PreToolUse` deny decision using the exact wire format expected by each harness.
@@ -722,6 +767,8 @@ pub fn run_hook(
     match phase {
         HookPhase::Post => {
             let mut dirty = false;
+            let was_tainted = state.tainted;
+            let mut newly_tainted_reason: Option<String> = None;
             if resolved.fleet_scoped && resolved.fleet_managed && !state.managed_zone {
                 state.managed_zone = true;
                 dirty = true;
@@ -732,6 +779,12 @@ pub fn run_hook(
             {
                 dirty = true;
             }
+
+            let eff_post = policy.effective_for_cwd_and_skills(
+                inv.cwd.as_deref(),
+                &state.active_skill_list(),
+            );
+            let post_mode = eff_post.effective_mode();
 
             if let Some(reason) = crate::policy::classify_taint_source_with_skills(
                 &inv,
@@ -756,6 +809,9 @@ pub fn run_hook(
                     Some(harness.as_str().to_string()),
                     fleet_managed_tag,
                 );
+                if !was_tainted {
+                    newly_tainted_reason = Some(reason.clone());
+                }
                 state.tainted = true;
                 state.taint_events.push(TaintEvent {
                     timestamp_unix: now_unix(),
@@ -782,6 +838,11 @@ pub fn run_hook(
                     state.last_cwd = Some(cwd.clone());
                 }
                 let _ = save_session(state_dir, &state);
+            }
+            if let Some(reason) = newly_tainted_reason
+                && matches!(post_mode, PolicyMode::Enforce | PolicyMode::Confirm)
+            {
+                return emit_post_taint_notice(harness, &inv.tool_name, &reason);
             }
             emit_post_ok(harness)
         }
@@ -924,14 +985,33 @@ pub fn run_hook(
                             inv.cwd.as_deref(),
                             &state.active_skill_list(),
                         );
+                        let eff_mode = eff.effective_mode();
+                        let is_guard_mode = eff_mode == PolicyMode::Guard;
+                        let is_eff_audit = eff_mode == PolicyMode::Audit;
                         let in_untrusted_repo =
                             cwd_is_untrusted_repo(inv.cwd.as_deref(), eff.as_ref()).is_some();
-                        if policy.auto_sandbox_on_taint
-                            && (state.tainted || state.secrets_accessed || in_untrusted_repo)
+                        let stateful_taint = !is_guard_mode && state.tainted;
+                        let stateful_secrets = !is_guard_mode && state.secrets_accessed;
+                        let should_sandbox = eff.auto_sandbox_on_taint
                             && !is_audit_only
-                            && let Some(out) = build_claude_sandbox_rewrite(&inv)
-                        {
-                            println!("{out}");
+                            && !is_eff_audit
+                            && (in_untrusted_repo
+                                || ((stateful_taint || stateful_secrets)
+                                    && !crate::policy::shell_requires_unsandboxed_host_access(
+                                        &inv,
+                                        eff.as_ref(),
+                                    )));
+                        if should_sandbox {
+                            let why = if in_untrusted_repo {
+                                "untrusted repository"
+                            } else if stateful_taint {
+                                "tainted session"
+                            } else {
+                                "session accessed credentials"
+                            };
+                            if let Some(out) = build_claude_sandbox_rewrite_with_reason(&inv, why) {
+                                println!("{out}");
+                            }
                         }
                         ExitCode::SUCCESS
                     }

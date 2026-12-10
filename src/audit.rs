@@ -152,10 +152,74 @@ fn shorten_home(path: &str) -> String {
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
         && let Some(rest) = path.strip_prefix(&home)
+        && (rest.is_empty() || rest.starts_with('/'))
     {
         return format!("~{rest}");
     }
     path.to_string()
+}
+
+fn expand_tilde_repo_key(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return format!("{}/{rest}", home.trim_end_matches('/'));
+    }
+    path.to_string()
+}
+
+/// Collapse deep working subdirectories (`~/datafund/swarm/infra/ansible/roles/fds/files/nginx-sites`)
+/// to their enclosing project root (`~/datafund/swarm`) when an ancestor directory on disk has a
+/// standard project/agent root marker (`.git`, `.claude`, `.agents`, `CLAUDE.md`, `AGENTS.md`).
+/// Stops strictly below `$HOME`, `/tmp`, `/var`, and `/` so `$HOME/.claude` never swallows projects.
+fn collapse_project_cwd(raw_cwd: &str) -> String {
+    let trimmed = raw_cwd.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let home_clean = home.trim_end_matches('/');
+    let p = Path::new(trimmed);
+    if p.is_absolute() && p.exists() {
+        let mut cur: Option<&Path> = Some(p);
+        while let Some(dir) = cur {
+            let ds = dir.to_string_lossy();
+            if dir.parent().is_none()
+                || (!home_clean.is_empty() && ds == home_clean)
+                || matches!(ds.as_ref(), "/tmp" | "/var" | "/home" | "/Users" | "/root")
+            {
+                break;
+            }
+            if dir.join(".git").exists()
+                || dir.join(".claude").exists()
+                || dir.join(".agents").exists()
+                || dir.join("CLAUDE.md").exists()
+                || dir.join("AGENTS.md").exists()
+            {
+                return shorten_home(&ds);
+            }
+            cur = dir.parent();
+        }
+    }
+    shorten_home(trimmed)
+}
+
+/// Drop child project paths when an ancestor project path is already present in the same set
+/// (e.g. `[~/datafund/swarm, ~/datafund/swarm/infra/mm-claude-bot]` -> `[~/datafund/swarm]`).
+fn dedup_ancestor_projects(projects: BTreeSet<String>) -> Vec<String> {
+    let all: Vec<String> = projects.into_iter().collect();
+    all.iter()
+        .filter(|cand| {
+            !all.iter().any(|other| {
+                other.len() < cand.len()
+                    && cand
+                        .strip_prefix(other.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -229,6 +293,35 @@ pub fn record_block(
     );
 }
 
+fn has_matching_outer_parens(s: &str) -> bool {
+    if !(s.starts_with('(') && s.ends_with(')') && s.len() >= 2) {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut in_backticks = false;
+    for (idx, ch) in s.char_indices() {
+        if ch == '`' {
+            in_backticks = !in_backticks;
+            continue;
+        }
+        if in_backticks {
+            continue;
+        }
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 && idx + ch.len_utf8() < s.len() {
+                return false;
+            }
+            if depth < 0 {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
 fn normalize_block_reason(reason: &str) -> String {
     let mut s = reason.trim();
     if let Some(rest) = s.strip_prefix("agent-taint: BLOCKED ") {
@@ -242,16 +335,23 @@ fn normalize_block_reason(reason: &str) -> String {
         " (session `",
         " (working inside untrusted repo `",
         " (clear with `",
+        " (guard mode",
+        " (confirm mode",
+        " (enforce mode",
+        " (audit mode",
     ] {
         if let Some(idx) = s.find(marker) {
             s = &s[..idx];
         }
     }
     s = s.trim();
-    if s.starts_with('(') && s.ends_with(')') && s.len() > 2 {
-        s = &s[1..s.len() - 1];
+    while has_matching_outer_parens(s) {
+        s = s[1..s.len() - 1].trim();
     }
-    s.trim().to_string()
+    if s.starts_with("shell write to persistence path `") && s.ends_with('`') {
+        return "shell write to persistence path".to_string();
+    }
+    s.to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -311,12 +411,18 @@ pub struct ReviewSummary {
 }
 
 fn format_example(cwd: Option<&str>, detail: Option<&str>) -> Option<String> {
-    match (cwd.filter(|s| !s.is_empty()), detail.filter(|s| !s.is_empty())) {
-        (Some(c), Some(d)) => Some(format!("[{}] {}", shorten_home(c), d)),
-        (None, Some(d)) => Some(d.to_string()),
-        (Some(c), None) => Some(format!("[{}]", shorten_home(c))),
-        (None, None) => None,
-    }
+    let proj = cwd
+        .filter(|s| !s.trim().is_empty())
+        .map(collapse_project_cwd)
+        .filter(|s| !s.is_empty());
+    let det = detail.map(str::trim).filter(|s| !s.is_empty());
+    let raw = match (proj, det) {
+        (Some(c), Some(d)) => format!("[{c}] {d}"),
+        (None, Some(d)) => d.to_string(),
+        (Some(c), None) => format!("[{c}]"),
+        (None, None) => return None,
+    };
+    Some(truncate_chars(&raw, 108))
 }
 
 fn push_unique_capped(list: &mut Vec<String>, sample: Option<String>, cap: usize) {
@@ -433,8 +539,9 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
         let short_cwd = e
             .cwd
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(shorten_home);
+            .filter(|s| !s.trim().is_empty())
+            .map(collapse_project_cwd)
+            .filter(|s| !s.is_empty());
         let example = format_example(e.cwd.as_deref(), e.detail.as_deref());
 
         if let Some(ref srv) = e.mcp_server {
@@ -502,79 +609,77 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
         }
     }
 
+    let to_sorted_counts = |map: BTreeMap<String, (usize, BTreeSet<String>)>| -> Vec<CountItem> {
+        let mut items: Vec<CountItem> = map
+            .into_iter()
+            .map(|(value, (count, projects))| CountItem {
+                value,
+                count,
+                projects: dedup_ancestor_projects(projects),
+            })
+            .collect();
+        items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+        items
+    };
+
+    let mut other_taint_items: Vec<TaintSourceItem> = other_taints
+        .into_iter()
+        .map(|((tool, reason), (count, examples))| TaintSourceItem {
+            tool,
+            reason,
+            count,
+            examples,
+        })
+        .collect();
+    other_taint_items.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.tool.cmp(&b.tool))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+
+    let mut other_block_items: Vec<BlockItem> = other_blocks
+        .into_iter()
+        .map(|((tool, action, reason), (count, examples))| BlockItem {
+            tool,
+            action,
+            reason,
+            count,
+            examples,
+        })
+        .collect();
+    other_block_items.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.action.cmp(&a.action))
+            .then_with(|| a.reason.cmp(&b.reason))
+            .then_with(|| a.tool.cmp(&b.tool))
+    });
+
+    let mut skill_items: Vec<SkillActivityItem> = skill_map
+        .into_iter()
+        .map(|(skill, agg)| SkillActivityItem {
+            skill,
+            events: agg.events,
+            taints: agg.taints,
+            blocks: agg.blocks,
+            tools: agg.tools.into_iter().collect(),
+            hosts: agg.hosts.into_iter().collect(),
+        })
+        .collect();
+    skill_items.sort_by(|a, b| b.events.cmp(&a.events).then_with(|| a.skill.cmp(&b.skill)));
+
     ReviewSummary {
         audit_log: path.display().to_string(),
         total_events: entries.len(),
-        mcp_servers: mcp_counts
-            .into_iter()
-            .map(|(value, (count, projects))| CountItem {
-                value,
-                count,
-                projects: projects.into_iter().collect(),
-            })
-            .collect(),
-        other_taints: other_taints
-            .into_iter()
-            .map(|((tool, reason), (count, examples))| TaintSourceItem {
-                tool,
-                reason,
-                count,
-                examples,
-            })
-            .collect(),
-        blocked_hosts: host_counts
-            .into_iter()
-            .map(|(value, (count, projects))| CountItem {
-                value,
-                count,
-                projects: projects.into_iter().collect(),
-            })
-            .collect(),
-        blocked_gh_api_prefixes: gh_api_counts
-            .into_iter()
-            .map(|(value, (count, projects))| CountItem {
-                value,
-                count,
-                projects: projects.into_iter().collect(),
-            })
-            .collect(),
-        asked_commands: asked_cmd_counts
-            .into_iter()
-            .map(|(value, (count, projects))| CountItem {
-                value,
-                count,
-                projects: projects.into_iter().collect(),
-            })
-            .collect(),
-        strict_shell_commands: strict_cmd_counts
-            .into_iter()
-            .map(|(value, (count, projects))| CountItem {
-                value,
-                count,
-                projects: projects.into_iter().collect(),
-            })
-            .collect(),
-        other_blocks: other_blocks
-            .into_iter()
-            .map(|((tool, action, reason), (count, examples))| BlockItem {
-                tool,
-                action,
-                reason,
-                count,
-                examples,
-            })
-            .collect(),
-        skill_activity: skill_map
-            .into_iter()
-            .map(|(skill, agg)| SkillActivityItem {
-                skill,
-                events: agg.events,
-                taints: agg.taints,
-                blocks: agg.blocks,
-                tools: agg.tools.into_iter().collect(),
-                hosts: agg.hosts.into_iter().collect(),
-            })
-            .collect(),
+        mcp_servers: to_sorted_counts(mcp_counts),
+        other_taints: other_taint_items,
+        blocked_hosts: to_sorted_counts(host_counts),
+        blocked_gh_api_prefixes: to_sorted_counts(gh_api_counts),
+        asked_commands: to_sorted_counts(asked_cmd_counts),
+        strict_shell_commands: to_sorted_counts(strict_cmd_counts),
+        other_blocks: other_block_items,
+        skill_activity: skill_items,
     }
 }
 
@@ -586,113 +691,252 @@ fn format_projects_tag(projects: &[String]) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
+    format_review_with_style(path, entries, None, crate::ui::Style::plain())
+}
+
+fn format_review_with_style(
+    path: &Path,
+    entries: &[AuditEntry],
+    policy: Option<&Policy>,
+    st: crate::ui::Style,
+) -> String {
     let summary = summarize_review(path, entries);
+    let mut taint_total = 0usize;
+    let mut ask_total = 0usize;
+    let mut deny_total = 0usize;
+    for e in entries {
+        if e.phase == "post" || e.action == "taint" {
+            taint_total += 1;
+        } else if e.action == "ask" {
+            ask_total += 1;
+        } else if e.action == "deny" {
+            deny_total += 1;
+        }
+    }
+
     let mut out = String::new();
+    let _ = writeln!(out, "{}", st.section("Audit Review"));
     let _ = writeln!(
         out,
-        "Audit log: {} ({} event(s))\n",
-        summary.audit_log, summary.total_events
+        "  {}   {}",
+        st.dim("Log:   "),
+        st.bold(&summary.audit_log)
+    );
+    let _ = writeln!(
+        out,
+        "  {}   {} total · {} · {} · {}\n",
+        st.dim("Events:"),
+        st.bold(&summary.total_events.to_string()),
+        st.cyan(&format!("{taint_total} taint")),
+        st.yellow(&format!("{ask_total} ask")),
+        if deny_total > 0 {
+            st.red(&format!("{deny_total} deny"))
+        } else {
+            st.dim("0 deny")
+        }
     );
 
-    if !summary.mcp_servers.is_empty() {
-        let _ = writeln!(out, "MCP servers that tainted sessions:");
-        for item in &summary.mcp_servers {
-            let proj = format_projects_tag(&item.projects);
-            let _ = writeln!(
-                out,
-                "  {} ({}x){}  ->  agent-taint trusted-mcp add {}",
-                item.value, item.count, proj, item.value
-            );
+    let has_candidates = !summary.mcp_servers.is_empty()
+        || !summary.blocked_hosts.is_empty()
+        || !summary.blocked_gh_api_prefixes.is_empty()
+        || !summary.asked_commands.is_empty()
+        || !summary.strict_shell_commands.is_empty();
+
+    if has_candidates {
+        let _ = writeln!(out, "{}", st.section("Allowlist Candidates"));
+        let write_candidate_group =
+            |out: &mut String,
+             heading: &str,
+             items: &[CountItem],
+             kind: ReviewKind,
+             suggest_cmd: &dyn Fn(&str) -> String| {
+                if items.is_empty() {
+                    return;
+                }
+                let _ = writeln!(
+                    out,
+                    "  {} {}",
+                    st.bold(heading),
+                    st.dim(&format!("({}):", items.len()))
+                );
+                let val_w = items
+                    .iter()
+                    .map(|i| i.value.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .min(40);
+                let proj_strings: Vec<String> = items
+                    .iter()
+                    .map(|i| {
+                        if i.projects.is_empty() {
+                            String::new()
+                        } else {
+                            format!("[{}]", i.projects.join(", "))
+                        }
+                    })
+                    .collect();
+                let proj_w = proj_strings
+                    .iter()
+                    .map(|p| p.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .min(38);
+
+                for (item, proj_str) in items.iter().zip(proj_strings.iter()) {
+                    let count_col = st.yellow(&format!("{:>4}", format!("{}x", item.count)));
+                    let val_pad = format!("{:<width$}", item.value, width = val_w);
+                    let val_col = st.cyan(&val_pad);
+                    let proj_col = if proj_w == 0 {
+                        String::new()
+                    } else {
+                        format!(
+                            "  {}",
+                            st.dim(&format!("{:<width$}", proj_str, width = proj_w))
+                        )
+                    };
+                    let already_configured = policy.is_some_and(|pol| {
+                        unconfigured_projects_for_item(
+                            pol,
+                            kind,
+                            &item.value,
+                            &item.projects,
+                            None,
+                        )
+                        .is_none()
+                    });
+                    let hint = if already_configured {
+                        st.green("[configured]")
+                    } else {
+                        format!("{}  {}", st.dim("->"), st.dim(&suggest_cmd(&item.value)))
+                    };
+                    let _ = writeln!(out, "    {count_col}  {val_col}{proj_col}  {hint}");
+                }
+                out.push('\n');
+            };
+
+        write_candidate_group(
+            &mut out,
+            "MCP servers that tainted sessions",
+            &summary.mcp_servers,
+            ReviewKind::Mcp,
+            &|v| format!("agent-taint trusted-mcp add {v}"),
+        );
+        write_candidate_group(
+            &mut out,
+            "Blocked destination hosts",
+            &summary.blocked_hosts,
+            ReviewKind::Host,
+            &|v| format!("agent-taint allow-host add {v}"),
+        );
+        write_candidate_group(
+            &mut out,
+            "Blocked read-only `gh api` prefixes",
+            &summary.blocked_gh_api_prefixes,
+            ReviewKind::GhApi,
+            &|v| format!("agent-taint allow-gh-api add {v}"),
+        );
+        write_candidate_group(
+            &mut out,
+            "Asked commands (`ask_commands` prompts)",
+            &summary.asked_commands,
+            ReviewKind::AskedCmd,
+            &|_| "agent-taint review -i".to_string(),
+        );
+        write_candidate_group(
+            &mut out,
+            "Strict-shell unallowed commands",
+            &summary.strict_shell_commands,
+            ReviewKind::StrictCmd,
+            &|v| format!("agent-taint allow-cmd add \"{v}\""),
+        );
+    }
+
+    if !summary.other_blocks.is_empty() {
+        #[derive(Default)]
+        struct GroupedBlock {
+            count: usize,
+            tools: BTreeSet<String>,
+            examples: Vec<String>,
+        }
+        let mut grouped: BTreeMap<(String, String), GroupedBlock> = BTreeMap::new();
+        for item in &summary.other_blocks {
+            let reason = if item.reason.is_empty() {
+                "(unspecified)".to_string()
+            } else {
+                item.reason.clone()
+            };
+            let slot = grouped
+                .entry((item.action.clone(), reason))
+                .or_default();
+            slot.count += item.count;
+            if !item.tool.is_empty() {
+                slot.tools.insert(item.tool.clone());
+            }
+            for ex in &item.examples {
+                push_unique_capped(&mut slot.examples, Some(ex.clone()), 2);
+            }
+        }
+        let mut rows: Vec<((String, String), GroupedBlock)> = grouped.into_iter().collect();
+        rows.sort_by(|a, b| {
+            b.1.count
+                .cmp(&a.1.count)
+                .then_with(|| b.0.0.cmp(&a.0.0))
+                .then_with(|| a.0.1.cmp(&b.0.1))
+        });
+
+        let _ = writeln!(out, "{}", st.section("Policy & Guard Blocks"));
+        for ((action, reason), grp) in rows {
+            let badge = match action.as_str() {
+                "deny" => st.red_bold("[DENY]"),
+                "ask" => st.yellow("[ASK ]"),
+                other => st.dim(&format!("[{:<4}]", other.to_ascii_uppercase())),
+            };
+            let count_col = st.yellow(&format!("{:>4}", format!("{}x", grp.count)));
+            let tools_vec: Vec<&str> = grp.tools.iter().map(String::as_str).collect();
+            let tools_tag = if tools_vec.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", st.dim(&format!("({})", tools_vec.join(", "))))
+            };
+            let _ = writeln!(out, "  {badge} {count_col}  {}{tools_tag}", st.bold(&reason));
+            for ex in &grp.examples {
+                let _ = writeln!(out, "               {}", st.dim(&format!("e.g. {ex}")));
+            }
         }
         out.push('\n');
     }
 
     if !summary.other_taints.is_empty() {
-        let _ = writeln!(out, "Other taint sources (non-MCP):");
+        let _ = writeln!(out, "{}", st.section("Other Taint Sources (Non-MCP)"));
         for item in &summary.other_taints {
-            let _ = writeln!(out, "  {} — {} ({}x)", item.tool, item.reason, item.count);
-            for ex in &item.examples {
-                let _ = writeln!(out, "      e.g. {ex}");
-            }
-        }
-        out.push('\n');
-    }
-
-    if !summary.blocked_hosts.is_empty() {
-        let _ = writeln!(out, "Blocked destination hosts:");
-        for item in &summary.blocked_hosts {
-            let proj = format_projects_tag(&item.projects);
+            let count_col = st.cyan(&format!("{:>4}", format!("{}x", item.count)));
             let _ = writeln!(
                 out,
-                "  {} ({}x){}  ->  agent-taint allow-host add {}",
-                item.value, item.count, proj, item.value
+                "  {count_col}  {} — {}",
+                st.bold(&item.tool),
+                item.reason
             );
-        }
-        out.push('\n');
-    }
-
-    if !summary.blocked_gh_api_prefixes.is_empty() {
-        let _ = writeln!(out, "Blocked read-only `gh api` prefixes:");
-        for item in &summary.blocked_gh_api_prefixes {
-            let proj = format_projects_tag(&item.projects);
-            let _ = writeln!(
-                out,
-                "  {} ({}x){}  ->  agent-taint allow-gh-api add {}",
-                item.value, item.count, proj, item.value
-            );
-        }
-        out.push('\n');
-    }
-
-    if !summary.asked_commands.is_empty() {
-        let _ = writeln!(out, "Asked commands (`ask_commands` prompts):");
-        for item in &summary.asked_commands {
-            let proj = format_projects_tag(&item.projects);
-            let _ = writeln!(
-                out,
-                "  {} ({}x){}  ->  agent-taint review -i",
-                item.value, item.count, proj
-            );
-        }
-        out.push('\n');
-    }
-
-    if !summary.strict_shell_commands.is_empty() {
-        let _ = writeln!(out, "Strict-shell unallowed commands:");
-        for item in &summary.strict_shell_commands {
-            let proj = format_projects_tag(&item.projects);
-            let _ = writeln!(
-                out,
-                "  {} ({}x){}  ->  agent-taint allow-cmd add \"{}\"",
-                item.value, item.count, proj, item.value
-            );
-        }
-        out.push('\n');
-    }
-
-    if !summary.other_blocks.is_empty() {
-        let _ = writeln!(out, "Other blocked/asked tool calls:");
-        for item in &summary.other_blocks {
-            if item.reason.is_empty() {
-                let _ = writeln!(out, "  {} ({}): {}x", item.tool, item.action, item.count);
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  {} ({}) — {} ({}x)",
-                    item.tool, item.action, item.reason, item.count
-                );
-            }
-            for ex in &item.examples {
-                let _ = writeln!(out, "      e.g. {ex}");
+            for ex in item.examples.iter().take(2) {
+                let _ = writeln!(out, "        {}", st.dim(&format!("e.g. {ex}")));
             }
         }
         out.push('\n');
     }
 
     if !summary.skill_activity.is_empty() {
-        let _ = writeln!(out, "Skill activity (observed):");
+        let _ = writeln!(out, "{}", st.section("Skill Activity"));
+        let name_w = summary
+            .skill_activity
+            .iter()
+            .map(|s| s.skill.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(28);
         for item in &summary.skill_activity {
+            let count_col = st.yellow(&format!("{:>4}", format!("{}x", item.events)));
+            let name_col = st.bold(&format!("{:<width$}", item.skill, width = name_w));
             let mut details = vec![format!("{} taint(s), {} block(s)", item.taints, item.blocks)];
             if !item.tools.is_empty() {
                 details.push(format!("tools: {}", item.tools.join(", ")));
@@ -700,7 +944,11 @@ pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
             if !item.hosts.is_empty() {
                 details.push(format!("hosts: {}", item.hosts.join(", ")));
             }
-            let _ = writeln!(out, "  {} ({}x) — {}", item.skill, item.events, details.join("; "));
+            let _ = writeln!(
+                out,
+                "  {count_col}  {name_col}  {}",
+                st.dim(&details.join("; "))
+            );
         }
         out.push('\n');
     }
@@ -1064,7 +1312,8 @@ pub fn run_interactive_review(
             (ReviewKind::AskedCmd, Some(repos)) => {
                 let mut changed = false;
                 for repo in repos {
-                    let prof = pol.repo_profiles.entry(repo.clone()).or_default();
+                    let key = expand_tilde_repo_key(repo);
+                    let prof = pol.repo_profiles.entry(key).or_default();
                     let prev_ask_len = prof.ask_commands.len();
                     prof.ask_commands
                         .retain(|x| !x.eq_ignore_ascii_case(&val));
@@ -1091,7 +1340,8 @@ pub fn run_interactive_review(
             (_, Some(repos)) => {
                 let mut changed = false;
                 for repo in repos {
-                    let prof = pol.repo_profiles.entry(repo.clone()).or_default();
+                    let key = expand_tilde_repo_key(repo);
+                    let prof = pol.repo_profiles.entry(key).or_default();
                     let list = match kind {
                         ReviewKind::Mcp => &mut prof.trusted_mcp_prefixes,
                         ReviewKind::Host => &mut prof.allowed_hosts,
@@ -1164,7 +1414,12 @@ pub fn run_interactive_review(
     Ok(())
 }
 
-pub fn print_review(state_dir: &Path, clear: bool, json_out: bool) -> Result<()> {
+pub fn print_review(
+    state_dir: &Path,
+    policy: Option<&Policy>,
+    clear: bool,
+    json_out: bool,
+) -> Result<()> {
     let (path, entries) = load_audit_entries(state_dir)?;
 
     if json_out {
@@ -1185,14 +1440,18 @@ pub fn print_review(state_dir: &Path, clear: bool, json_out: bool) -> Result<()>
         return Ok(());
     }
 
-    print!("{}", format_review(&path, &entries));
+    let st = crate::ui::Style::stdout();
+    print!("{}", format_review_with_style(&path, &entries, policy, st));
 
     if clear {
         fs::remove_file(&path)?;
-        println!("Cleared audit log {}", path.display());
+        println!("{} Cleared audit log {}", st.ok(), st.dim(&path.display().to_string()));
     } else {
         println!(
-            "Tip: run `agent-taint review -i` to approve interactively, or `agent-taint review --clear` after updating allowlists."
+            "{} run {} to approve interactively, or {} after updating allowlists.",
+            st.bold("Tip:"),
+            st.cyan("agent-taint review -i"),
+            st.cyan("agent-taint review --clear")
         );
     }
 
@@ -1273,19 +1532,19 @@ mod tests {
         ];
 
         let summary = format_review(Path::new("/tmp/audit.jsonl"), &entries);
-        assert!(summary.contains("Other taint sources (non-MCP):"));
-        assert!(summary.contains("Bash — shell command retrieves external git/GitHub content (1x)"));
+        assert!(summary.contains("Other Taint Sources (Non-MCP)"));
+        assert!(summary.contains("1x  Bash — shell command retrieves external git/GitHub content"));
         assert!(summary.contains("e.g. [/tmp/repo-a] gh pr view 123"));
-        assert!(summary.contains(
-            "198.51.100.10 (1x) [/tmp/repo-b]  ->  agent-taint allow-host add 198.51.100.10"
-        ));
+        assert!(summary.contains("198.51.100.10"));
+        assert!(summary.contains("[/tmp/repo-b]"));
+        assert!(summary.contains("->  agent-taint allow-host add 198.51.100.10"));
         assert!(!summary.contains("allow-host add ${levels"));
         assert!(summary.contains(
-            "Bash (deny) — outbound publish/API command blocked in tainted session (1x)"
+            "[DENY]   1x  outbound publish/API command blocked in tainted session  (Bash)"
         ));
         assert!(summary.contains("e.g. [/tmp/repo-a] cargo publish"));
-        assert!(summary.contains("Skill activity (observed):"));
-        assert!(summary.contains("pr-review (3x)"));
+        assert!(summary.contains("Skill Activity"));
+        assert!(summary.contains("3x  pr-review"));
         assert!(summary.contains("hosts: 198.51.100.10"));
     }
 
@@ -1381,10 +1640,167 @@ mod tests {
         assert!(summary.other_blocks.is_empty());
 
         let formatted = format_review(Path::new("/tmp/a.jsonl"), &entries);
-        assert!(formatted.contains("Asked commands (`ask_commands` prompts):"));
-        assert!(formatted.contains("ansible-playbook (1x)"));
-        assert!(formatted.contains("Strict-shell unallowed commands:"));
+        assert!(formatted.contains("Asked commands (`ask_commands` prompts) (1):"));
+        assert!(formatted.contains("1x  ansible-playbook"));
+        assert!(formatted.contains("Strict-shell unallowed commands (1):"));
         assert!(formatted.contains("agent-taint allow-cmd add \"jq\""));
+    }
+
+    #[test]
+    fn review_cleans_guard_mode_parens_persistence_blobs_semver_hosts_and_groups_tools() {
+        let entries = vec![
+            // Bogus semver target_host from legacy audit log must be filtered out
+            AuditEntry {
+                timestamp_unix: 1,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: Some("v0.3.18".into()),
+                reason: "agent-taint: BLOCKED (network egress (`git`) to untrusted host `v0.3.18` blocked in tainted session) (guard mode — disallowed action blocked; session remains untainted)".into(),
+                cwd: Some("/tmp/proj".into()),
+                detail: Some("git push origin v0.3.18".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+            // Guard-mode trailer previously produced broken `) (guard mode — ...` mismatched parens
+            AuditEntry {
+                timestamp_unix: 2,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint: BLOCKED (heredoc interpreter execution blocked by policy) (guard mode — stateless policy, applies even when untainted)".into(),
+                cwd: Some("/tmp/proj".into()),
+                detail: Some("git commit -F - <<'EOF'".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+            // Identical rule across Bash + run_command and different guard-mode trailers should merge cleanly
+            AuditEntry {
+                timestamp_unix: 3,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint: BLOCKED (shell command references sensitive credential path) (guard mode — disallowed action blocked; session remains untainted)".into(),
+                cwd: Some("/tmp/proj".into()),
+                detail: Some("cat ~/.aws/credentials".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+            AuditEntry {
+                timestamp_unix: 4,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "run_command".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint: BLOCKED (shell command references sensitive credential path) (guard mode — stateless policy, applies even when untainted)".into(),
+                cwd: Some("/tmp/proj/sub/nested".into()),
+                detail: Some("cat ~/.ssh/id_ed25519".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+            // Legacy 400-char persistence path blob collapses to clean `shell write to persistence path`
+            AuditEntry {
+                timestamp_unix: 5,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "run_command".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint: BLOCKED (shell write to persistence path `ls -la ~/taintd-cloud ~/src 2>&1 || true; cat ~/.config/systemd/user/taintd-cloud.service`) (guard mode — stateless policy, applies even when untainted)".into(),
+                cwd: Some("/tmp/proj".into()),
+                detail: Some("ssh darkllm \"ls -la ~/taintd-cloud\"".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+            // Asked commands sort by descending frequency and collapse ancestor/child projects
+            AuditEntry {
+                timestamp_unix: 6,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "ask".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint: command `ansible-playbook` requires confirmation".into(),
+                cwd: Some("/tmp/swarm".into()),
+                detail: Some("ansible-playbook a.yml".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+            AuditEntry {
+                timestamp_unix: 7,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "ask".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint: command `git push` requires confirmation".into(),
+                cwd: Some("/tmp/swarm".into()),
+                detail: Some("git push".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+            AuditEntry {
+                timestamp_unix: 8,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "ask".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint: command `git push` requires confirmation".into(),
+                cwd: Some("/tmp/swarm/infra/sub".into()),
+                detail: Some("git push origin main".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+        ];
+
+        let out = format_review(Path::new("/tmp/audit.jsonl"), &entries);
+        assert!(!out.contains("allow-host add v0.3.18"), "semver tag must not appear as blocked host:\n{out}");
+        assert!(!out.contains("guard mode"), "guard mode suffix must be stripped:\n{out}");
+        assert!(!out.contains("policy) ("), "mismatched parentheses must not appear:\n{out}");
+        assert!(
+            out.contains("[DENY]   2x  shell command references sensitive credential path  (Bash, run_command)"),
+            "expected merged credential block row:\n{out}"
+        );
+        assert!(
+            out.contains("[DENY]   1x  shell write to persistence path  (run_command)"),
+            "expected collapsed persistence write row:\n{out}"
+        );
+        // `git push` (2x) appears before `ansible-playbook` (1x), and `/tmp/swarm/infra/sub` collapses into `/tmp/swarm`
+        let push_pos = out.find("2x  git push").expect("git push row");
+        let ans_pos = out.find("1x  ansible-playbook").expect("ansible row");
+        assert!(push_pos < ans_pos, "higher count item must sort first:\n{out}");
+        assert!(!out.contains("/tmp/swarm/infra/sub"), "child path under /tmp/swarm should collapse:\n{out}");
     }
 
     #[test]

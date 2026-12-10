@@ -13,6 +13,11 @@ impl Style {
         Self { color }
     }
 
+    #[cfg(test)]
+    pub fn plain() -> Self {
+        Self { color: false }
+    }
+
     pub fn green(&self, s: &str) -> String {
         if self.color {
             format!("\x1b[32m{s}\x1b[0m")
@@ -24,6 +29,14 @@ impl Style {
     pub fn red(&self, s: &str) -> String {
         if self.color {
             format!("\x1b[31m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+
+    pub fn red_bold(&self, s: &str) -> String {
+        if self.color {
+            format!("\x1b[1;31m{s}\x1b[0m")
         } else {
             s.to_string()
         }
@@ -75,5 +88,18 @@ impl Style {
 
     pub fn opt(&self) -> String {
         self.dim("[ -- ]")
+    }
+
+    pub fn section(&self, title: &str) -> String {
+        let prefix = format!("── {title} ");
+        let char_len = prefix.chars().count();
+        let pad = 76usize.saturating_sub(char_len).max(4);
+        let rule = "─".repeat(pad);
+        format!(
+            "{} {}{}",
+            self.dim("──"),
+            self.bold(title),
+            self.dim(&format!(" {rule}"))
+        )
     }
 }

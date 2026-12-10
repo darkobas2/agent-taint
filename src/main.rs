@@ -1530,7 +1530,8 @@ fn real_main() -> Result<ExitCode> {
                 let scope = detect_project_scope(&pol, cwd.as_deref(), false, None);
                 run_interactive_review(&state_dir, &policy_path, scope.as_deref())?;
             } else {
-                print_review(&state_dir, clear, json)?;
+                let pol = load_policy(&policy_path).ok();
+                print_review(&state_dir, pol.as_ref(), clear, json)?;
             }
             Ok(ExitCode::SUCCESS)
         }

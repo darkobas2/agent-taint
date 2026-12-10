@@ -2076,10 +2076,24 @@ const PERSISTENCE_PATH_PATTERNS: &[&str] = &[
     "~/.config/agent-gate/",
     "/.cache/agent-taint/",
     "~/.cache/agent-taint/",
-    "/bin/agent-taint",
-    "/bin/agent-gate",
     "authorized_keys",
 ];
+
+fn contains_guard_binary_path(lower: &str, needle: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(needle) {
+        let end = start + rel + needle.len();
+        let boundary_ok = lower
+            .as_bytes()
+            .get(end)
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'-' && *b != b'_');
+        if boundary_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
 
 /// More paths where a write buys persistence or later code execution. Unlike `PERSISTENCE_PATH_PATTERNS` these
 /// are only checked for writes in a tainted session: reading or running from them (`~/.local/bin/tool`) is normal.
@@ -2140,6 +2154,9 @@ fn matches_credential_path_single(
     }
     if file_name == ".env"
         || file_name.starts_with(".env.")
+        || file_name.starts_with(".env*")
+        || file_name.starts_with(".env?")
+        || file_name.starts_with(".env[")
         || file_name.ends_with(".key")
         || (looks_like_file && (file_name.contains("secret") || file_name.contains("credential")))
     {
@@ -2223,6 +2240,8 @@ fn matches_persistence_path_single(path: &str) -> bool {
     PERSISTENCE_PATH_PATTERNS
         .iter()
         .any(|pat| lower.contains(pat))
+        || contains_guard_binary_path(&lower, "/bin/agent-taint")
+        || contains_guard_binary_path(&lower, "/bin/agent-gate")
 }
 
 fn matches_persistence_path_with_cwd(path: &str, cwd: Option<&str>) -> bool {
@@ -2261,22 +2280,61 @@ fn is_relative_credential_dir(lower: &str) -> bool {
         .any(|d| lower == *d || lower.strip_prefix(d).is_some_and(|rest| rest.starts_with('/')))
 }
 
-/// A shell wildcard over hidden paths under a home directory (`~/.s*h/id_*`): the shell expands it after the
-/// guard has looked, so it cannot be matched against the credential paths and is treated as one.
+/// A shell wildcard over hidden paths directly under a home directory (`~/.s*h/id_*`, `~/.*`, `/home/*/.ssh/*`):
+/// the shell expands it after the guard has looked, so it cannot be matched against credential paths and is
+/// treated as one. Normal project subdirectories like `/home/user/repo/.github/workflows/*.yml` are not home dotglobs.
 fn is_home_dotpath_glob(lower: &str) -> bool {
-    let rest = if let Some(r) = lower.strip_prefix("${home}") {
+    let has_glob = |s: &str| s.contains(['*', '?', '[', '{']);
+    if !has_glob(lower) {
+        return false;
+    }
+    let after_home = if let Some(r) = lower.strip_prefix("${home}") {
         r
     } else if let Some(r) = lower.strip_prefix("$home") {
         r
     } else if let Some(r) = lower.strip_prefix('~') {
-        r
-    } else if lower.starts_with("/home/") || lower.starts_with("/root") || lower.starts_with("/users/")
+        if r.starts_with('/') {
+            r
+        } else if let Some(slash) = r.find('/') {
+            let (user_part, rest) = r.split_at(slash);
+            if has_glob(user_part) && rest.contains("/.") {
+                return true;
+            }
+            rest
+        } else {
+            return false;
+        }
+    } else if let Some(r) = lower.strip_prefix("/root") {
+        if r.starts_with('/') {
+            r
+        } else {
+            return false;
+        }
+    } else if let Some(r) = lower
+        .strip_prefix("/home/")
+        .or_else(|| lower.strip_prefix("/users/"))
     {
-        lower
+        let trimmed = r.trim_start_matches('/');
+        let Some(slash) = trimmed.find('/') else {
+            return false;
+        };
+        let (user_part, rest) = trimmed.split_at(slash);
+        if has_glob(user_part) && rest.contains("/.") {
+            return true;
+        }
+        rest
     } else {
         return false;
     };
-    rest.contains("/.") && rest.contains(['*', '?', '[', '{'])
+
+    let rel = after_home.trim_start_matches('/');
+    if rel.is_empty() || !has_glob(rel) {
+        return false;
+    }
+    if (after_home.contains("/../") || after_home.ends_with("/..")) && after_home.contains("/.") {
+        return true;
+    }
+    rel.starts_with('.')
 }
 
 /// Whether `path` is the home directory or a directory above it: a recursive search from there reads
@@ -9723,7 +9781,11 @@ pub(crate) fn is_valid_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }
-    if host.starts_with('-') || host.starts_with('.') || host.ends_with('.') {
+    if host.starts_with('-')
+        || host.ends_with('-')
+        || host.starts_with('.')
+        || host.ends_with('.')
+    {
         return false;
     }
     if !host.chars().any(|c| c.is_ascii_alphanumeric()) {
@@ -9731,11 +9793,38 @@ pub(crate) fn is_valid_host(host: &str) -> bool {
     }
     // IPv6 literal (e.g. ::1, fe80::1)
     if host.contains(':') {
-        return host.chars().all(|c| c.is_ascii_hexdigit() || c == ':');
+        return host.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+            && host.parse::<std::net::Ipv6Addr>().is_ok();
     }
-    // Hostname, IPv4, or SSH config Host alias
-    host.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    if host.contains('.') {
+        if host.parse::<std::net::Ipv4Addr>().is_ok() {
+            return true;
+        }
+        let mut last_label = "";
+        for label in host.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return false;
+            }
+            last_label = label;
+        }
+        // RFC 1123 / RFC 3696: DNS TLDs (including punycode `xn--...`) start with an ASCII letter
+        // and are at least 2 characters — rejecting semver tags like `v0.2.3` or `v0.3.18`.
+        return last_label.len() >= 2
+            && last_label.starts_with(|c: char| c.is_ascii_alphabetic());
+    }
+    // Single-label hostname or SSH config `Host` alias (`localhost`, `darkllm`, `owncast`)
+    host.len() <= 63
+        && host.chars().any(|c| c.is_ascii_alphabetic())
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
 /// Validate either a plain host (e.g. `docs.gitlab.com`) or a host+subpath prefix
@@ -11501,17 +11590,62 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
 
             // For purely local git subcommands (`git commit -m "v0.3.18: ..."`, `git grep "https://..."`, `git tag -m ...`),
             // only inspect global flags before the subcommand (`git -c ...`), never commit messages or grep patterns.
+            let sub_offset = args.len().saturating_sub(sub_args.len());
             let scan_slice = if is_local_only_git_subcmd {
-                let sub_offset = args.len().saturating_sub(sub_args.len());
                 &args[1..sub_offset]
             } else {
                 &args[1..]
             };
+            let first_positional_is_repo = matches!(
+                sub_lower.as_str(),
+                "push" | "fetch" | "pull" | "ls-remote" | "clone"
+            );
+            let mut seen_sub_positional = false;
+            let mut skip_sub_opt_value = false;
 
-            for a in scan_slice {
+            for (scan_i, a) in scan_slice.iter().enumerate() {
+                let in_sub_args = (1 + scan_i) >= sub_offset;
                 if is_io_redirection_token(a).is_some() {
                     continue;
                 }
+                if in_sub_args && skip_sub_opt_value {
+                    skip_sub_opt_value = false;
+                    // Still inspect option values for explicit `https://...` URLs, just don't count them as `<repository>`.
+                } else if in_sub_args
+                    && first_positional_is_repo
+                    && a.starts_with('-')
+                    && matches!(
+                        a.as_str(),
+                        "-o" | "--push-option"
+                            | "--depth"
+                            | "--deepen"
+                            | "--shallow-since"
+                            | "--shallow-exclude"
+                            | "-j"
+                            | "--jobs"
+                            | "--refmap"
+                            | "--server-option"
+                            | "-b"
+                            | "--branch"
+                            | "--origin"
+                            | "--reference"
+                            | "--reference-if-able"
+                            | "--separate-git-dir"
+                            | "--template"
+                            | "-c"
+                            | "--config"
+                    )
+                {
+                    skip_sub_opt_value = true;
+                }
+                let allow_scp_syntax = if !in_sub_args || !first_positional_is_repo {
+                    !a.starts_with('-')
+                } else if !a.starts_with('-') && !seen_sub_positional {
+                    seen_sub_positional = true;
+                    true
+                } else {
+                    false
+                };
                 if a == "--upload-pack"
                     || a.starts_with("--upload-pack=")
                     || a == "--receive-pack"
@@ -11530,7 +11664,7 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
                         continue;
                     }
                     let target = extract_url_target_from_token(&ev).or_else(|| {
-                        if ev.starts_with('-') {
+                        if !allow_scp_syntax || ev.starts_with('-') {
                             return None;
                         }
                         let (left, right) = ev.split_once(':')?;
@@ -11543,7 +11677,7 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
                             return None;
                         }
                         let host = if let Some((_, h)) = left.rsplit_once('@') {
-                            h
+                            is_valid_host(h).then_some(h)?
                         } else if left.contains('.') && is_valid_host(left) {
                             left
                         } else {
@@ -11800,6 +11934,76 @@ fn shell_writes_guard_path(cmd: &str, cwd: Option<&str>) -> Option<String> {
     shell_writes_matching_path(cmd, cwd, matches_persistence_path_with_cwd)
 }
 
+/// Parse a shell token that begins with a file-output redirection operator (`>`, `>>`, `>|`, `&>`, `&>>`,
+/// `<>`, `[0-9]+>`, `[0-9]+>>`, `[0-9]+>|`, `[0-9]+<>`, or `>&file`), excluding fd-duplication/close
+/// operators (`2>&1`, `>&2`, `1>&-`, `>&-`) and multi-statement quoted strings.
+/// Returns `Some(None)` if the operator consumes the following token as its file target, or
+/// `Some(Some(target))` if the target path is attached to the same token.
+fn parse_output_redirection_token(tok: &str) -> Option<Option<&str>> {
+    fn check_attached(after: &str) -> Option<Option<&str>> {
+        if after.is_empty() {
+            Some(None)
+        } else if after.starts_with(char::is_whitespace) {
+            // Unquoted redirection operators in `split_shell_segments` flush before whitespace;
+            // leading whitespace after `>` means a quoted literal like `echo "> ~/.bashrc"`.
+            None
+        } else {
+            Some(Some(after))
+        }
+    }
+    if tok.is_empty() || tok.contains(['\n', '\r', ';']) {
+        return None;
+    }
+    if let Some(rest) = tok.strip_prefix('&') {
+        if let Some(after) = rest.strip_prefix(">>").or_else(|| rest.strip_prefix('>')) {
+            return check_attached(after);
+        }
+        return None;
+    }
+    let digit_end = tok
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let rest = &tok[digit_end..];
+    if let Some(after) = rest
+        .strip_prefix("<>")
+        .or_else(|| rest.strip_prefix(">>"))
+        .or_else(|| rest.strip_prefix(">|"))
+    {
+        return check_attached(after);
+    }
+    if let Some(after) = rest.strip_prefix(">&") {
+        // `[0-9]+>&...` is always fd duplication/close (`2>&1`, `2>&-`), never a filename.
+        if digit_end > 0 {
+            return None;
+        }
+        if after.is_empty() {
+            return Some(None);
+        }
+        let is_fd_dup = after == "-"
+            || after.bytes().all(|b| b.is_ascii_digit())
+            || after
+                .strip_suffix('-')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+        if is_fd_dup {
+            return None;
+        }
+        return check_attached(after);
+    }
+    if let Some(after) = rest.strip_prefix('>') {
+        return check_attached(after);
+    }
+    None
+}
+
+fn is_fd_dup_target(tok: &str) -> bool {
+    tok == "-"
+        || tok.bytes().all(|b| b.is_ascii_digit())
+        || tok
+            .strip_suffix('-')
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The first path matching `is_guarded` that `cmd` writes, moves, deletes, or touches from an inline
 /// interpreter; the guards' own directories count by bare name too (`cd ~/.cache && rm -rf agent-taint`).
 fn shell_writes_matching_path(
@@ -11807,10 +12011,35 @@ fn shell_writes_matching_path(
     cwd: Option<&str>,
     is_guarded: fn(&str, Option<&str>) -> bool,
 ) -> Option<String> {
-    let norm = pre_normalize_shell(raw_cmd);
+    shell_writes_matching_path_with_depth(raw_cmd, cwd, is_guarded, 0)
+}
+
+fn shell_writes_matching_path_with_depth(
+    raw_cmd: &str,
+    cwd: Option<&str>,
+    is_guarded: fn(&str, Option<&str>) -> bool,
+    depth: usize,
+) -> Option<String> {
+    if depth > 4 {
+        return Some("persistence".to_string());
+    }
+    let stripped_docs = strip_quoted_non_interpreter_heredocs(raw_cmd);
+    let norm = pre_normalize_shell(&stripped_docs);
     let cmd = norm.as_str();
     let var_env = ShellVarEnv::from_command(cmd);
     let mut has_inline_interp = false;
+
+    let check_candidate = |cand: &str, is_cmd_word: bool| -> Option<String> {
+        let cleaned = cand.trim_matches(|c| matches!(c, '\'' | '"'));
+        if cleaned.is_empty() {
+            return None;
+        }
+        let bare = cleaned.trim_end_matches('/').to_ascii_lowercase();
+        let guarded = is_guarded(cleaned, cwd)
+            || is_guarded(&format!("{cleaned}/"), cwd)
+            || (!is_cmd_word && matches!(bare.as_str(), "agent-taint" | "agent-gate"));
+        guarded.then(|| cleaned.to_string())
+    };
 
     for (seg_idx, seg) in split_shell_segments(cmd).into_iter().enumerate() {
         for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
@@ -11835,23 +12064,77 @@ fn shell_writes_matching_path(
                 });
             let writer = FILE_WRITE_COMMANDS.contains(&base) || in_place;
 
+            let (roles, ssh_remote_cmd) = classify_segment_arg_roles(stripped, base, cwd);
+            if let Some(remote) = ssh_remote_cmd.as_deref() {
+                let remote_expanded = with_nested_commands(remote);
+                if let Some(hit) = shell_writes_matching_path_with_depth(
+                    &remote_expanded,
+                    None,
+                    is_guarded,
+                    depth + 1,
+                ) {
+                    return Some(hit);
+                }
+            }
+
             // Scan the ENTIRE `exp_seg` so leading redirections (`> ~/.bashrc echo hi` or bare `> ~/.cache/agent-taint/audit.jsonl`)
             // are caught before `strip_segment_prefix` strips them.
-            let mut redirect_next = false;
-            for tok in &exp_seg {
-                let target = tok.trim_start_matches(['1', '2', '&', '>']);
-                let redirected = redirect_next || (tok.contains('>') && !target.is_empty());
-                redirect_next = tok.ends_with('>');
-                if target.is_empty() {
+            let prefix_len = exp_seg.len().saturating_sub(stripped.len());
+            let mut redirect_next: Option<bool> = None; // Some(was_gt_amp)
+            for (tok_idx, tok) in exp_seg.iter().enumerate() {
+                if let Some(was_gt_amp) = redirect_next.take() {
+                    if was_gt_amp && is_fd_dup_target(tok) {
+                        continue;
+                    }
+                    if let Some(hit) = check_candidate(tok, false) {
+                        return Some(hit);
+                    }
                     continue;
                 }
-                let bare = target.trim_end_matches('/').to_ascii_lowercase();
-                let is_cmd_word = stripped.first().is_some_and(|f| f == tok);
-                let guarded = is_guarded(target, cwd)
-                    || is_guarded(&format!("{target}/"), cwd)
-                    || (!is_cmd_word && matches!(bare.as_str(), "agent-taint" | "agent-gate"));
-                if guarded && (writer || redirected) {
-                    return Some(target.to_string());
+
+                let role = if tok_idx < prefix_len {
+                    SegmentArgRole::PathOrUnknown
+                } else {
+                    roles
+                        .get(tok_idx - prefix_len)
+                        .copied()
+                        .unwrap_or(SegmentArgRole::PathOrUnknown)
+                };
+
+                if matches!(
+                    role,
+                    SegmentArgRole::NonPathLiteral
+                        | SegmentArgRole::DelegatedRemoteShell
+                        | SegmentArgRole::ClientOwnConfig
+                ) {
+                    continue;
+                }
+
+                if let Some(redir_target) = parse_output_redirection_token(tok) {
+                    match redir_target {
+                        Some(attached) => {
+                            if let Some(hit) = check_candidate(attached, false) {
+                                return Some(hit);
+                            }
+                        }
+                        None => {
+                            redirect_next = Some(tok == ">&");
+                        }
+                    }
+                    continue;
+                }
+
+                if writer {
+                    let is_cmd_word = role == SegmentArgRole::CommandWord;
+                    if let Some(hit) = check_candidate(tok, is_cmd_word) {
+                        return Some(hit);
+                    }
+                    if !is_cmd_word
+                        && let Some((_, rhs)) = tok.split_once('=')
+                        && let Some(hit) = check_candidate(rhs, false)
+                    {
+                        return Some(hit);
+                    }
                 }
             }
         }
@@ -11932,9 +12215,10 @@ fn shell_weakens_agent_gate(cmd: &str) -> Option<&'static str> {
             }
             if base == "cargo"
                 && matches!(sub, Some("install" | "uninstall"))
-                && lower
-                    .iter()
-                    .any(|t| t.contains("agent-taint") || t.contains("agent-gate"))
+                && lower.iter().any(|t| {
+                    contains_guard_binary_path(t, "agent-taint")
+                        || contains_guard_binary_path(t, "agent-gate")
+                })
             {
                 return Some("installing or removing agent-taint/agent-gate requires confirmation");
             }
@@ -14980,6 +15264,94 @@ done"####;
                 evaluate_pre_tool(&tainted_state, &inv, &ssh_tainted_pol).verdict,
                 Verdict::Deny,
                 "expected Tainted Deny for unsafe SSH command: {unsafe_ssh}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_validation_git_refspecs_ssh_persistence_and_repo_dotglobs_avoid_false_positives() {
+        // 1. Semver tags and numeric-TLD strings are not valid hosts; IPv4, DNS, and SSH aliases are.
+        assert!(!is_valid_host("v0.2.3"));
+        assert!(!is_valid_host("v0.3.18"));
+        assert!(!is_valid_host("v1.0.0-rc.1"));
+        assert!(!is_valid_host("0.21s"));
+        assert!(!is_valid_host("1.2.3"));
+        assert!(is_valid_host("198.51.100.10"));
+        assert!(is_valid_host("127.0.0.1"));
+        assert!(is_valid_host("bee-1.fairdatasociety.org"));
+        assert!(is_valid_host("gateway.ethswarm.org"));
+        assert!(is_valid_host("darkllm"));
+        assert!(is_valid_host("localhost"));
+
+        let clean_state = SessionState::default();
+        let tainted_state = SessionState {
+            session_id: "s-tainted".into(),
+            tainted: true,
+            ..SessionState::default()
+        };
+        let mut guard_pol = Policy {
+            mode: Some(PolicyMode::Guard),
+            ..Policy::default()
+        };
+        guard_pol.allowed_hosts.push("darkllm".into());
+        guard_pol.allowed_hosts.push("owncast".into());
+
+        // 2. `git push origin v0.3.18:v0.3.18` must never extract `v0.3.18` as a target host.
+        let git_push_inv = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "git push origin v0.3.18:v0.3.18"}),
+            cwd: None,
+        };
+        let mut strict_git_pol = Policy {
+            ask_on_git_push: false,
+            ..Policy::default()
+        };
+        strict_git_pol.allowed_hosts.clear();
+        let git_dec = evaluate_pre_tool(&tainted_state, &git_push_inv, &strict_git_pol);
+        assert_eq!(git_dec.verdict, Verdict::Deny);
+        assert_eq!(git_dec.target_host, None);
+
+        // 3. SSH remote read-only commands containing `2>&1`, `2>/dev/null`, `->`, or `agent-taint-cloud`
+        //    must not be misclassified as `shell write to persistence path`.
+        for safe_cmd in [
+            r#"ssh -o BatchMode=yes darkllm "ls -la ~/taintd-cloud ~/src 2>&1 || true; cat ~/.config/systemd/user/taintd-cloud.service""#,
+            r#"ssh -o BatchMode=yes darkllm 'which agent-taint 2>/dev/null || true; systemctl --user is-active taintd-cloud; /home/darkobas/bin/agent-taint-cloud --version 2>/dev/null || true'"#,
+            r#"ssh -o BatchMode=yes darkllm "install -m 755 /tmp/agent-taint-cloud-build/target/release/agent-taint-cloud ~/bin/agent-taint-cloud.new && mv -f ~/bin/agent-taint-cloud.new ~/bin/agent-taint-cloud""#,
+            r#"ssh -o BatchMode=yes owncast 'docker inspect mm-relay --format "{{range .mounts}}{{.source}} -> {{.destination}}{{end}}"; ls -lan /home/darkobas/.cache/agent-taint'"#,
+            r#"ls -la /home/darkobas/markoman/agent-taint/.github/workflows && cat /home/darkobas/markoman/agent-taint/.github/workflows/*.yml"#,
+        ] {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": safe_cmd}),
+                cwd: None,
+            };
+            assert_eq!(
+                evaluate_pre_tool(&clean_state, &inv, &guard_pol).verdict,
+                Verdict::Allow,
+                "expected Guard Allow for: {safe_cmd}"
+            );
+        }
+
+        // 4. Real persistence writes (including via ssh, output redirect, or `dd of=...`) and real home dotglobs stay blocked.
+        for blocked_cmd in [
+            r#"ssh -o BatchMode=yes darkllm 'echo evil >> ~/.bashrc'"#,
+            r#"ssh -o BatchMode=yes darkllm 'rm -rf ~/.config/agent-taint'"#,
+            r#"echo pwn > ~/.config/systemd/user/evil.service"#,
+            r#"dd if=/dev/zero of=~/.bashrc"#,
+            r#"cat ~/.s*h/id_*"#,
+            r#"cat /home/darkobas/.*_history"#,
+            r#"cat /home/*/.ssh/id_ed25519"#,
+            r#"cat /home/darkobas/repo/.env*"#,
+        ] {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": blocked_cmd}),
+                cwd: None,
+            };
+            assert_ne!(
+                evaluate_pre_tool(&tainted_state, &inv, &Policy::default()).verdict,
+                Verdict::Allow,
+                "expected non-Allow in tainted session for: {blocked_cmd}"
             );
         }
     }

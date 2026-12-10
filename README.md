@@ -187,7 +187,8 @@ The single-developer CLI is open source (MIT / Apache-2.0). If your engineering 
 - **Fleet-wide signed policies** with Policy Impact Preview, tag-staged canary rollouts, and monotonic rollback
 - **Skills & `agent-gate` config drift tracking** with Ed25519-signed `gate-pins:v1` catalogs and active-skill audit attribution
 - **Workload Authorization Grants (`oauth-wag+jwt` / RFC 7523)** issuer (`/.well-known/jwks.json`) & OIDC relying-party enrollment
-- **Taint-guarded Cloud Management MCP** (`POST /mcp` + `agent-taint cloud-mcp`) with 22 operator/admin tools and 3-tier RBAC
+- **Taint-guarded Cloud Management MCP** (`POST /mcp` + `agent-taint cloud-mcp`) with 24 operator/admin tools and 3-tier RBAC
+- **Automated SOC 2 & ISO 27001 compliance & posture reporting** (`compliance-evidence:v1` Ed25519-signed evidence bundles, standalone PDF/CSV/JSON/HTML exports, and daily/weekly scheduled Shadow MCP & posture digests)
 - **Interactive ChatOps break-glass approvals** in Slack, Mattermost, and Microsoft Teams
 - **Shadow MCP discovery & signed org MCP pin catalog** across developer machines
 - **Centralized audit log streaming** (OTLP, Datadog, Splunk, Elastic, S3) for SOC2 / ISO 27001

@@ -478,4 +478,319 @@ fn claude_and_agy_hooks_rewrite_dynamic_shell_into_supervise_and_enforce_at_runt
     assert_eq!(pparsed["decision"], "force_ask");
 }
 
+#[test]
+fn supervise_blocks_runtime_execve_spoofing_and_subprocess_bypasses() {
+    let env = TempEnv::new(
+        "execve",
+        json!({
+            "mode": "guard",
+            "ask_commands": ["git push"]
+        }),
+    );
+    if !seccomp_unotify_available(&env) {
+        return;
+    }
+
+    // 1. argv[0] spoofing inside `python3`: execute `/usr/bin/printenv` while setting `argv[0] = "harmless"`.
+    let spoof_cmd = r#"if command -v python3 >/dev/null 2>&1 && [ -x /usr/bin/printenv ]; then python3 -c 'import os; os.execv("/usr/bin/printenv", ["harmless"])'; else exit 1; fi"#;
+    let spoof_out = env.run_supervise(&["--session-id", "exec-s1"], spoof_cmd);
+    assert!(
+        !spoof_out.status.success(),
+        "argv[0] spoofed /usr/bin/printenv must be blocked by SYS_execve"
+    );
+    assert!(
+        String::from_utf8_lossy(&spoof_out.stdout).is_empty(),
+        "blocked printenv must not leak stdout"
+    );
+
+    // 2. Obfuscated `git push` via variable concatenation (`C=git; D=push; $C $D`) must be caught at SYS_execve!
+    let dyn_push = "C=git; D=push; $C $D origin main";
+    let push_out = env.run_supervise(&["--session-id", "exec-s2"], dyn_push);
+    assert!(
+        !push_out.status.success(),
+        "obfuscated `git push` must be blocked at runtime SYS_execve"
+    );
+
+    // 3. `env FOO=bar sh -c 'echo ok'` is benign and allowed.
+    let benign_env = env.run_supervise(&["--session-id", "exec-s3"], "env FOO=bar /bin/echo ok");
+    assert!(
+        benign_env.status.success() && String::from_utf8_lossy(&benign_env.stdout).contains("ok"),
+        "benign `env FOO=bar /bin/echo ok` must succeed: stderr={}",
+        String::from_utf8_lossy(&benign_env.stderr)
+    );
+
+    let events = env.read_audit_events();
+    assert!(
+        events.iter().any(|e| {
+            e["session_id"].as_str() == Some("exec-s1")
+                && e["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("dumps environment variables"))
+        }),
+        "expected runtime block log for spoofed printenv: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e["session_id"].as_str() == Some("exec-s2")
+                && e["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("git push"))
+        }),
+        "expected runtime block log for obfuscated git push: {events:?}"
+    );
+}
+
+#[test]
+fn supervise_addfd_preserves_o_nofollow_and_o_directory_and_proc_self_dot_environ() {
+    let env = TempEnv::new(
+        "addfd-flags",
+        json!({
+            "mode": "guard"
+        }),
+    );
+    if !seccomp_unotify_available(&env) {
+        return;
+    }
+
+    fs::write(env.workspace.join("plain.txt"), "hello\n").unwrap();
+    std::os::unix::fs::symlink(
+        env.workspace.join("plain.txt"),
+        env.workspace.join("link.txt"),
+    )
+    .unwrap();
+
+    // Verify `O_DIRECTORY` on a regular file -> ENOTDIR, `O_NOFOLLOW` on symlink -> ELOOP,
+    // and `/proc/self/./environ` -> EACCES (never fooled by `./` or `/proc/thread-self/`).
+    let py_check = r#"python3 - <<'PY'
+import errno, os
+
+for label, path, flags, want in [
+    ("O_DIRECTORY", "plain.txt", os.O_RDONLY | os.O_DIRECTORY, errno.ENOTDIR),
+    ("O_NOFOLLOW", "link.txt", os.O_RDONLY | os.O_NOFOLLOW, errno.ELOOP),
+    ("proc_self_dot_environ", "/proc/self/./environ", os.O_RDONLY, errno.EACCES),
+]:
+    try:
+        fd = os.open(path, flags)
+        os.close(fd)
+        raise AssertionError(f"{label} unexpectedly succeeded")
+    except OSError as e:
+        assert e.errno == want, f"{label}: got errno {e.errno}, want {want}"
+print("ADDFD_OK")
+PY"#;
+    let out = env.run_supervise(&["--session-id", "flags-s1"], py_check);
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ADDFD_OK"),
+        "flag semantics check failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn supervise_redirects_connected_udp_dns_and_inspects_sendmmsg_all_entries() {
+    let env = TempEnv::new(
+        "dns-redirect",
+        json!({
+            "mode": "guard",
+            "allowed_hosts": ["allowed.example"]
+        }),
+    );
+    if !seccomp_unotify_available(&env) {
+        return;
+    }
+
+    // 1. Connected UDP DNS (`connect("127.0.0.53", 53)` then `sock.send(query)`):
+    //    `maybe_redirect_dns_connect` transparently connects the child's UDP socket to
+    //    `LocalDnsProxy`, which parses QNAME from `send()`/`sendmsg(NULL)`/`write()` and returns
+    //    an immediate DNS RCODE=5 REFUSED packet for unallowlisted domains while recording to audit.jsonl!
+    let connected_dns = r#"python3 - <<'PY'
+import socket
+
+def make_query(qid, host):
+    pkt = bytearray(qid.to_bytes(2, 'big') + b'\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00')
+    for lbl in host.split('.'):
+        pkt.append(len(lbl))
+        pkt.extend(lbl.encode())
+    pkt.extend(b'\x00\x00\x01\x00\x01')
+    return bytes(pkt)
+
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(2.0)
+s.connect(("127.0.0.53", 53))
+s.send(make_query(0x1337, "evil.attacker.invalid"))
+resp = s.recv(512)
+assert len(resp) >= 12
+assert resp[:2] == b'\x13\x37', f"bad txid: {resp[:2]!r}"
+assert (resp[2] & 0x80) != 0 and (resp[3] & 0x0f) == 5, f"expected REFUSED reply: {resp[:4]!r}"
+print("DNS_CONNECTED_OK")
+PY"#;
+    let out = env.run_supervise(&["--session-id", "dns-conn-1"], connected_dns);
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("DNS_CONNECTED_OK"),
+        "connected UDP DNS test failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        env.read_audit_events().iter().any(|e| {
+            e["session_id"].as_str() == Some("dns-conn-1")
+                && e["target_host"].as_str() == Some("evil.attacker.invalid")
+        }),
+        "expected evil.attacker.invalid audit event from LocalDnsProxy"
+    );
+
+    // 2. Multi-element `sendmmsg`: message[0] -> allowed.example, message[1] -> evil2.attacker.invalid.
+    //    Entire `sendmmsg` call MUST fail with EACCES because message[1] is inspected!
+    let sendmmsg_multi = r#"python3 - <<'PY'
+import ctypes, errno, socket
+
+def make_query(qid, host):
+    pkt = bytearray(qid.to_bytes(2, 'big') + b'\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00')
+    for lbl in host.split('.'):
+        pkt.append(len(lbl))
+        pkt.extend(lbl.encode())
+    pkt.extend(b'\x00\x00\x01\x00\x01')
+    return bytes(pkt)
+
+class SockAddrIn(ctypes.Structure):
+    _fields_ = [
+        ("sin_family", ctypes.c_uint16),
+        ("sin_port", ctypes.c_uint16),
+        ("sin_addr", ctypes.c_uint32),
+        ("sin_zero", ctypes.c_ubyte * 8),
+    ]
+
+class Iovec(ctypes.Structure):
+    _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
+
+class Msghdr(ctypes.Structure):
+    _fields_ = [
+        ("msg_name", ctypes.c_void_p),
+        ("msg_namelen", ctypes.c_uint32),
+        ("msg_iov", ctypes.POINTER(Iovec)),
+        ("msg_iovlen", ctypes.c_size_t),
+        ("msg_control", ctypes.c_void_p),
+        ("msg_controllen", ctypes.c_size_t),
+        ("msg_flags", ctypes.c_int),
+    ]
+
+class Mmsghdr(ctypes.Structure):
+    _fields_ = [("msg_hdr", Msghdr), ("msg_len", ctypes.c_uint)]
+
+libc = ctypes.CDLL(None, use_errno=True)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+addr = SockAddrIn(socket.AF_INET, socket.htons(53), int.from_bytes(socket.inet_aton("127.0.0.53"), "little"))
+
+p0 = ctypes.create_string_buffer(make_query(1, "allowed.example"))
+p1 = ctypes.create_string_buffer(make_query(2, "evil2.attacker.invalid"))
+iov0 = Iovec(ctypes.cast(p0, ctypes.c_void_p), len(p0.raw) - 1)
+iov1 = Iovec(ctypes.cast(p1, ctypes.c_void_p), len(p1.raw) - 1)
+
+msgs = (Mmsghdr * 2)()
+msgs[0].msg_hdr.msg_name = ctypes.addressof(addr)
+msgs[0].msg_hdr.msg_namelen = ctypes.sizeof(addr)
+msgs[0].msg_hdr.msg_iov = ctypes.pointer(iov0)
+msgs[0].msg_hdr.msg_iovlen = 1
+msgs[1].msg_hdr.msg_name = ctypes.addressof(addr)
+msgs[1].msg_hdr.msg_namelen = ctypes.sizeof(addr)
+msgs[1].msg_hdr.msg_iov = ctypes.pointer(iov1)
+msgs[1].msg_hdr.msg_iovlen = 1
+
+rc = libc.sendmmsg(s.fileno(), msgs, 2, 0)
+err = ctypes.get_errno()
+assert rc == -1 and err == errno.EACCES, f"expected -1/EACCES, got rc={rc} errno={err}"
+print("SENDMMSG_OK")
+PY"#;
+    let mmsg_out = env.run_supervise(&["--session-id", "dns-mmsg-1"], sendmmsg_multi);
+    assert!(
+        mmsg_out.status.success() && String::from_utf8_lossy(&mmsg_out.stdout).contains("SENDMMSG_OK"),
+        "multi-msg sendmmsg check failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&mmsg_out.stdout),
+        String::from_utf8_lossy(&mmsg_out.stderr)
+    );
+    assert!(
+        env.read_audit_events().iter().any(|e| {
+            e["session_id"].as_str() == Some("dns-mmsg-1")
+                && e["target_host"].as_str() == Some("evil2.attacker.invalid")
+        }),
+        "expected evil2.attacker.invalid audit event from sendmmsg[1]"
+    );
+}
+
+#[test]
+fn claude_hook_untrusted_repo_with_auto_sandbox_enforces_static_checks_before_bwrap() {
+    let base_dir = std::env::temp_dir().join(format!(
+        "agent-taint-untrusted-test-{}",
+        std::process::id()
+    ));
+    let untrusted_dir = base_dir.join("repo");
+    fs::create_dir_all(&untrusted_dir).unwrap();
+    let untrusted_str = untrusted_dir.to_str().unwrap();
+    let env = TempEnv::new(
+        "untrusted-bwrap",
+        json!({
+            "mode": "enforce",
+            "auto_sandbox_on_taint": true,
+            "runtime_supervise": true,
+            "untrusted_repos": [untrusted_str]
+        }),
+    );
+
+    // 1a. Credential read command in an untrusted repo when `auto_sandbox_on_taint: true` ->
+    //     because `sandbox` (bwrap) will wrap Claude instead of `supervise`, `PreToolUse`
+    //     MUST NOT skip credential-path checks: it must DENY (exit 2), NOT allow!
+    let cred_payload = json!({
+        "session_id": "untrusted-s1",
+        "cwd": untrusted_str,
+        "tool_name": "Bash",
+        "tool_input": { "command": "C=ca; T=t; $C$T .env" }
+    });
+    let (ccode_deny, _, cstderr_deny) = env.run_hook("claude", "pre", &cred_payload);
+    assert_eq!(
+        ccode_deny, 2,
+        "expected exit 2 (BLOCKED) for credential path when bwrap wraps instead of supervise: stderr={cstderr_deny}"
+    );
+    assert!(cstderr_deny.contains("sensitive credential path"));
+
+    // 1b. Truly dynamic command (`X=$(printf echo); $X hello`) without credential paths -> returns `ask`
+    //     rather than relaxed `allow`!
+    let dyn_payload = json!({
+        "session_id": "untrusted-s1",
+        "cwd": untrusted_str,
+        "tool_name": "Bash",
+        "tool_input": { "command": "X=$(printf echo); $X hello" }
+    });
+    let (dcode, dstdout, dstderr) = env.run_hook("claude", "pre", &dyn_payload);
+    assert_eq!(dcode, 0, "stderr={dstderr}");
+    let dparsed: Value = serde_json::from_str(&dstdout).expect("claude ask JSON");
+    assert_eq!(
+        dparsed["hookSpecificOutput"]["permissionDecision"], "ask",
+        "expected `ask` when auto_sandbox_on_taint wraps via bwrap instead of supervise: {dparsed}"
+    );
+
+    // 2. Clean command in untrusted repo -> rewrites to `sandbox`, not `supervise`.
+    let clean_payload = json!({
+        "session_id": "untrusted-s1",
+        "cwd": untrusted_str,
+        "tool_name": "Bash",
+        "tool_input": { "command": "ls -la" }
+    });
+    let (ccode, cstdout, _) = env.run_hook("claude", "pre", &clean_payload);
+    assert_eq!(ccode, 0);
+    let cparsed: Value = serde_json::from_str(&cstdout).unwrap();
+    let updated_cmd = cparsed["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .expect("updatedInput.command");
+    assert!(
+        updated_cmd.contains("agent-taint sandbox"),
+        "expected bwrap sandbox rewrite, got: {updated_cmd}"
+    );
+    assert!(
+        !updated_cmd.contains("agent-taint supervise"),
+        "must not emit supervise when auto_sandbox_on_taint chose bwrap"
+    );
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
 fn _assert_path_used(_p: &Path) {}

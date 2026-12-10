@@ -77,24 +77,27 @@ pub fn run_supervise(opts: SuperviseOptions<'_>) -> Result<ExitCode> {
 ))]
 mod linux {
     use super::*;
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet};
     use std::ffi::CString;
     use std::fs;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
     use std::os::fd::RawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
+    use std::time::Duration;
 
     use anyhow::Context;
 
     use crate::audit::record_block;
     use crate::ebpf::{EgressAllowlist, is_disallowed_resolved_hostname_ip, parse_resolv_conf};
     use crate::policy::{
-        host_is_allowed, matches_credential_path, matches_persistence_write_path_with_cwd,
+        evaluate_runtime_exec_argv, host_is_allowed, matches_credential_path,
+        matches_persistence_write_path_with_cwd,
     };
     use crate::proxy::{self, LocalEgressProxy};
+    use crate::state::load_session;
 
     // --- Linux seccomp & BPF UAPI definitions ---
     const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
@@ -240,6 +243,8 @@ mod linux {
             libc::SYS_renameat2 as u32,
             libc::SYS_symlinkat as u32,
             libc::SYS_linkat as u32,
+            libc::SYS_execve as u32,
+            libc::SYS_execveat as u32,
             libc::SYS_connect as u32,
             libc::SYS_sendmsg as u32,
             libc::SYS_sendmmsg as u32,
@@ -406,6 +411,8 @@ mod linux {
         allow_all_net: bool,
         allow_loopback: bool,
         proxy_addr: SocketAddr,
+        dns_proxy_v4: SocketAddr,
+        dns_proxy_v6: Option<SocketAddr>,
         allowed_patterns: Vec<String>,
         static_v4: BTreeSet<Ipv4Addr>,
         static_v6: BTreeSet<Ipv6Addr>,
@@ -415,6 +422,7 @@ mod linux {
         dns_v6: BTreeSet<Ipv6Addr>,
         dynamic_v4: HashSet<Ipv4Addr>,
         dynamic_v6: HashSet<Ipv6Addr>,
+        redirected_dns_peers: HashMap<SocketAddr, SocketAddr>,
         logged_blocks: HashSet<String>,
     }
 
@@ -521,6 +529,297 @@ mod linux {
         };
         unsafe {
             let _ = libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_SEND, &mut resp);
+        }
+    }
+
+    fn read_child_argv(pid: u32, argv_ptr: u64, max_args: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        if argv_ptr == 0 {
+            return out;
+        }
+        let mut ptr_buf = [0u8; std::mem::size_of::<usize>()];
+        for i in 0..max_args {
+            let Some(slot) = argv_ptr.checked_add((i * std::mem::size_of::<usize>()) as u64)
+            else {
+                break;
+            };
+            if read_child_bytes(pid, slot, &mut ptr_buf).is_err() {
+                break;
+            }
+            let ptr = usize::from_ne_bytes(ptr_buf) as u64;
+            if ptr == 0 {
+                break;
+            }
+            match read_child_cstring(pid, ptr, 4096) {
+                Ok(arg) => out.push(arg),
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    pub(super) fn normalize_lexical_path(path: &str) -> String {
+        let is_abs = path.starts_with('/');
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in path.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if !parts.is_empty() && parts.last().copied() != Some("..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            } else {
+                parts.push(seg);
+            }
+        }
+        if is_abs {
+            format!("/{}", parts.join("/"))
+        } else {
+            parts.join("/")
+        }
+    }
+
+    fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
+        for _ in 0..128 {
+            let len = *pkt.get(pos)? as usize;
+            if len == 0 {
+                return Some(pos + 1);
+            }
+            if (len & 0xc0) == 0xc0 {
+                let _next = *pkt.get(pos + 1)?;
+                return Some(pos + 2);
+            }
+            if (len & 0xc0) != 0 || len > 63 {
+                return None;
+            }
+            pos = pos.checked_add(1 + len)?;
+            if pos > pkt.len() {
+                return None;
+            }
+        }
+        None
+    }
+
+    pub(super) fn parse_dns_response_ips(pkt: &[u8]) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
+        let mut v4s = Vec::new();
+        let mut v6s = Vec::new();
+        if pkt.len() < 12 {
+            return (v4s, v6s);
+        }
+        let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+        if (flags & 0x8000) == 0 {
+            return (v4s, v6s);
+        }
+        let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]).min(8) as usize;
+        let ancount = u16::from_be_bytes([pkt[6], pkt[7]]).min(64) as usize;
+        let mut pos = 12usize;
+        for _ in 0..qdcount {
+            let Some(next) = skip_dns_name(pkt, pos) else {
+                return (v4s, v6s);
+            };
+            if next + 4 > pkt.len() {
+                return (v4s, v6s);
+            }
+            pos = next + 4;
+        }
+        for _ in 0..ancount {
+            let Some(next) = skip_dns_name(pkt, pos) else {
+                break;
+            };
+            if next + 10 > pkt.len() {
+                break;
+            }
+            let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+            let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+            let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
+            let rdata_start = next + 10;
+            if rdata_start + rdlen > pkt.len() {
+                break;
+            }
+            if rclass == 1 && rtype == 1 && rdlen == 4 {
+                v4s.push(Ipv4Addr::new(
+                    pkt[rdata_start],
+                    pkt[rdata_start + 1],
+                    pkt[rdata_start + 2],
+                    pkt[rdata_start + 3],
+                ));
+            } else if rclass == 1 && rtype == 28 && rdlen == 16 {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&pkt[rdata_start..rdata_start + 16]);
+                v6s.push(Ipv6Addr::from(octets));
+            }
+            pos = rdata_start + rdlen;
+        }
+        (v4s, v6s)
+    }
+
+    pub(super) fn build_dns_refused_reply(req: &[u8]) -> Option<Vec<u8>> {
+        if req.len() < 12 {
+            return None;
+        }
+        let mut out = req[..12].to_vec();
+        // Set QR=1, clear AA/TC, preserve RD, set RCODE=5 (REFUSED).
+        out[2] = (req[2] | 0x80) & !0x06;
+        out[3] = (req[3] & 0x70) | 5;
+        let qdcount = u16::from_be_bytes([req[4], req[5]]);
+        out[6..12].fill(0);
+        if qdcount > 0
+            && let Some(end_name) = skip_dns_name(req, 12)
+            && end_name + 4 <= req.len()
+        {
+            out[4..6].copy_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&req[12..end_name + 4]);
+        } else {
+            out[4..6].fill(0);
+        }
+        Some(out)
+    }
+
+    struct LocalDnsProxy {
+        v4_addr: SocketAddr,
+        v6_addr: Option<SocketAddr>,
+        ctx_slot: Arc<OnceLock<Arc<SupervisorCtx>>>,
+        stop: Arc<AtomicBool>,
+        handles: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl LocalDnsProxy {
+        fn start() -> std::io::Result<Self> {
+            let v4_sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+            v4_sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+            let v4_addr = v4_sock.local_addr()?;
+
+            let v6_sock = UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)).ok();
+            let v6_addr = match &v6_sock {
+                Some(s) => {
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                    s.local_addr().ok()
+                }
+                None => None,
+            };
+
+            let ctx_slot = Arc::new(OnceLock::new());
+            let stop = Arc::new(AtomicBool::new(false));
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::new();
+
+            handles.push(Self::spawn_listener(
+                v4_sock,
+                false,
+                Arc::clone(&ctx_slot),
+                Arc::clone(&stop),
+                Arc::clone(&in_flight),
+            ));
+            if let Some(s6) = v6_sock {
+                handles.push(Self::spawn_listener(
+                    s6,
+                    true,
+                    Arc::clone(&ctx_slot),
+                    Arc::clone(&stop),
+                    Arc::clone(&in_flight),
+                ));
+            }
+
+            Ok(Self {
+                v4_addr,
+                v6_addr,
+                ctx_slot,
+                stop,
+                handles,
+            })
+        }
+
+        fn spawn_listener(
+            sock: UdpSocket,
+            is_v6: bool,
+            ctx_slot: Arc<OnceLock<Arc<SupervisorCtx>>>,
+            stop: Arc<AtomicBool>,
+            in_flight: Arc<AtomicUsize>,
+        ) -> thread::JoinHandle<()> {
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (n, peer) = match sock.recv_from(&mut buf) {
+                        Ok(v) => v,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let Some(ctx) = ctx_slot.get() else {
+                        continue;
+                    };
+                    let pkt = buf[..n].to_vec();
+                    let upstream = ctx.resolve_dns_upstream(peer, is_v6);
+                    if ctx.check_udp_dns_packet(upstream, &pkt).is_err() {
+                        if let Some(refused) = build_dns_refused_reply(&pkt) {
+                            let _ = sock.send_to(&refused, peer);
+                        }
+                        continue;
+                    }
+                    if in_flight.load(Ordering::Acquire) >= 64 {
+                        if let Some(refused) = build_dns_refused_reply(&pkt) {
+                            let _ = sock.send_to(&refused, peer);
+                        }
+                        continue;
+                    }
+                    let Ok(reply_sock) = sock.try_clone() else {
+                        continue;
+                    };
+                    let ctx_w = Arc::clone(ctx);
+                    let inflight_w = Arc::clone(&in_flight);
+                    inflight_w.fetch_add(1, Ordering::AcqRel);
+                    thread::spawn(move || {
+                        let norm_upstream = match upstream.ip() {
+                            IpAddr::V6(v6) => v6
+                                .to_ipv4_mapped()
+                                .map(|v4| SocketAddr::new(IpAddr::V4(v4), upstream.port()))
+                                .unwrap_or(upstream),
+                            IpAddr::V4(_) => upstream,
+                        };
+                        let bind_addr = if norm_upstream.is_ipv6() {
+                            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                        } else {
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                        };
+                        if let Ok(up) = UdpSocket::bind(bind_addr) {
+                            let _ = up.set_read_timeout(Some(Duration::from_secs(3)));
+                            if up.send_to(&pkt, norm_upstream).is_ok() {
+                                let mut rbuf = [0u8; 4096];
+                                if let Ok((rn, _)) = up.recv_from(&mut rbuf) {
+                                    ctx_w.learn_dns_response_ips(&rbuf[..rn]);
+                                    let _ = reply_sock.send_to(&rbuf[..rn], peer);
+                                }
+                            }
+                        }
+                        inflight_w.fetch_sub(1, Ordering::AcqRel);
+                    });
+                }
+            })
+        }
+
+        fn attach_ctx(&self, ctx: &Arc<SupervisorCtx>) {
+            let _ = self.ctx_slot.set(Arc::clone(ctx));
+        }
+    }
+
+    impl Drop for LocalDnsProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
         }
     }
 
@@ -845,18 +1144,42 @@ mod linux {
                 }
             }
 
-            // Check `/proc/self/environ` -> resolve to `/proc/<pid>/environ`
-            let proc_normalized = if raw_path == "/proc/self/environ"
-                || raw_path == "/proc/thread-self/environ"
+            // Normalize `/proc/self/...` & `/proc/thread-self/...` paths (`//`, `/./`) so aliases
+            // like `/proc/self/./environ` or `/proc/self/task/<tid>/environ` resolve consistently.
+            let lex_raw = normalize_lexical_path(&raw_path);
+            let lex_resolved = normalize_lexical_path(&resolved_str);
+            let proc_normalized = if let Some(rest) = lex_raw
+                .strip_prefix("/proc/self/")
+                .or_else(|| lex_raw.strip_prefix("/proc/thread-self/"))
             {
-                format!("/proc/{}/environ", notif.pid)
+                format!("/proc/{}/{rest}", notif.pid)
             } else {
-                resolved_str.to_string()
+                lex_resolved.clone()
             };
+            let is_proc_environ = proc_normalized.starts_with("/proc/")
+                && (proc_normalized.ends_with("/environ")
+                    || lex_resolved.ends_with("/environ"));
+            let proc_env_blocked = is_proc_environ
+                && !matches!(
+                    exe_base.as_deref(),
+                    Some("ps" | "pgrep" | "pkill" | "pidof" | "htop" | "top")
+                );
 
-            if let Some(why) =
+            if proc_env_blocked {
+                let reason = format!(
+                    "agent-taint (runtime): BLOCKED read of `{raw_path}` (process environment)"
+                );
+                self.record_runtime_block(None, &reason, Some(raw_path.clone()));
+                if !self.audit_only {
+                    send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
+                    return;
+                }
+            } else if let Some(why) =
                 matches_credential_path(&proc_normalized, Some(&child_cwd), &self.policy)
-                    .or_else(|| matches_credential_path(&raw_path, Some(&child_cwd), &self.policy))
+                    .or_else(|| matches_credential_path(&lex_raw, Some(&child_cwd), &self.policy))
+                    .or_else(|| {
+                        matches_credential_path(&raw_path, Some(&child_cwd), &self.policy)
+                    })
                 && !client_allowed_own_config(exe_base.as_deref(), &proc_normalized, write_intent)
             {
                 let reason = format!(
@@ -869,17 +1192,25 @@ mod linux {
                 }
             }
 
-            // Zero-TOCTOU `SECCOMP_IOCTL_NOTIF_ADDFD` fast-path for read-only regular file opens
-            // outside `/proc`, `/dev`, `/sys` (avoids FIFO blocking and `/proc/self` aliasing).
+            // Zero-TOCTOU `SECCOMP_IOCTL_NOTIF_ADDFD` fast-path for plain read-only regular file
+            // opens outside `/proc`, `/dev`, `/sys` (avoids FIFO blocking & `/proc/self` aliasing).
+            // Never use `ADDFD` when `O_NOFOLLOW`, `O_DIRECTORY`, `O_PATH`, or `O_NOATIME` is set
+            // so kernel errno/inode semantics (`ELOOP`, `ENOTDIR`, `O_PATH`) stay exact.
             if can_addfd
                 && !write_intent
-                && (flags & libc::O_TMPFILE) == 0
-                && !raw_path.starts_with("/proc")
-                && !raw_path.starts_with("/dev")
-                && !raw_path.starts_with("/sys")
-                && !resolved_str.starts_with("/proc")
-                && !resolved_str.starts_with("/dev")
-                && !resolved_str.starts_with("/sys")
+                && (flags
+                    & (libc::O_TMPFILE
+                        | libc::O_NOFOLLOW
+                        | libc::O_DIRECTORY
+                        | libc::O_PATH
+                        | libc::O_NOATIME))
+                    == 0
+                && !lex_raw.starts_with("/proc")
+                && !lex_raw.starts_with("/dev")
+                && !lex_raw.starts_with("/sys")
+                && !lex_resolved.starts_with("/proc")
+                && !lex_resolved.starts_with("/dev")
+                && !lex_resolved.starts_with("/sys")
                 && let Ok(meta) = fs::symlink_metadata(&resolved)
                 && meta.file_type().is_file()
                 && let Ok(cpath) = CString::new(resolved.as_os_str().as_bytes())
@@ -926,6 +1257,249 @@ mod linux {
                     0,
                     SECCOMP_USER_NOTIF_FLAG_CONTINUE,
                 );
+            }
+        }
+
+        fn resolve_dns_upstream(&self, peer: SocketAddr, is_v6: bool) -> SocketAddr {
+            let Ok(n) = self.net.lock() else {
+                return if is_v6 {
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 53)
+                } else {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53)
+                };
+            };
+            if let Some(&dst) = n.redirected_dns_peers.get(&peer) {
+                return dst;
+            }
+            let unspec_peer = SocketAddr::new(
+                if peer.is_ipv6() {
+                    IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                } else {
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                },
+                peer.port(),
+            );
+            if let Some(&dst) = n.redirected_dns_peers.get(&unspec_peer) {
+                return dst;
+            }
+            if is_v6 && let Some(&v6) = n.dns_v6.iter().next() {
+                return SocketAddr::new(IpAddr::V6(v6), 53);
+            }
+            if let Some(&v4) = n.dns_v4.iter().next() {
+                return SocketAddr::new(IpAddr::V4(v4), 53);
+            }
+            if let Some(&v6) = n.dns_v6.iter().next() {
+                return SocketAddr::new(IpAddr::V6(v6), 53);
+            }
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)), 53)
+        }
+
+        fn learn_dns_response_ips(&self, resp: &[u8]) {
+            let (v4s, v6s) = parse_dns_response_ips(resp);
+            if v4s.is_empty() && v6s.is_empty() {
+                return;
+            }
+            if let Ok(mut n) = self.net.lock() {
+                for v4 in v4s {
+                    n.dynamic_v4.insert(v4);
+                }
+                for v6 in v6s {
+                    n.dynamic_v6.insert(v6);
+                }
+            }
+        }
+
+        fn maybe_redirect_dns_connect(
+            &self,
+            listener_fd: RawFd,
+            notif: &SeccompNotif,
+            child_fd: RawFd,
+            dst: SocketAddr,
+        ) -> Option<Result<(), i32>> {
+            if dst.port() != 53 {
+                return None;
+            }
+            let (allow_all, is_sys_dns, proxy_v4, proxy_v6) = {
+                let n = self.net.lock().ok()?;
+                (
+                    n.allow_all_net,
+                    n.is_system_dns_server(dst.ip()),
+                    n.dns_proxy_v4,
+                    n.dns_proxy_v6,
+                )
+            };
+            if allow_all || !is_sys_dns || dst == proxy_v4 || Some(dst) == proxy_v6 {
+                return None;
+            }
+            let dup_fd = dup_child_fd_via_pidfd(notif.pid as libc::pid_t, child_fd).ok()?;
+            let mut sock_type: libc::c_int = 0;
+            let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc_opt = unsafe {
+                libc::getsockopt(
+                    dup_fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_TYPE,
+                    &mut sock_type as *mut _ as *mut libc::c_void,
+                    &mut opt_len,
+                )
+            };
+            if rc_opt != 0 || sock_type != libc::SOCK_DGRAM {
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                return None;
+            }
+            // Match the child socket's address family (`getsockname`), not just `dst`.
+            let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let is_sock_v6 = unsafe {
+                libc::getsockname(dup_fd, &mut ss as *mut _ as *mut libc::sockaddr, &mut slen)
+            } == 0
+                && ss.ss_family as i32 == libc::AF_INET6;
+
+            let target = if is_sock_v6 {
+                let Some(p6) = proxy_v6 else {
+                    unsafe {
+                        libc::close(dup_fd);
+                    }
+                    return Some(Err(libc::EACCES));
+                };
+                p6
+            } else {
+                proxy_v4
+            };
+            if !notif_id_valid(listener_fd, notif.id) {
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                return Some(Err(libc::ESRCH));
+            }
+            let rc_conn = match target {
+                SocketAddr::V4(v4) => {
+                    let sin = libc::sockaddr_in {
+                        sin_family: libc::AF_INET as libc::sa_family_t,
+                        sin_port: v4.port().to_be(),
+                        sin_addr: libc::in_addr {
+                            s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                        },
+                        sin_zero: [0; 8],
+                    };
+                    unsafe {
+                        libc::connect(
+                            dup_fd,
+                            &sin as *const _ as *const libc::sockaddr,
+                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                        )
+                    }
+                }
+                SocketAddr::V6(v6) => {
+                    let sin6 = libc::sockaddr_in6 {
+                        sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                        sin6_port: v6.port().to_be(),
+                        sin6_flowinfo: 0,
+                        sin6_addr: libc::in6_addr {
+                            s6_addr: v6.ip().octets(),
+                        },
+                        sin6_scope_id: 0,
+                    };
+                    unsafe {
+                        libc::connect(
+                            dup_fd,
+                            &sin6 as *const _ as *const libc::sockaddr,
+                            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                        )
+                    }
+                }
+            };
+            if rc_conn != 0 {
+                let err = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EACCES);
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                return Some(Err(err));
+            }
+            let mut lss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut lslen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let rc_name = unsafe {
+                libc::getsockname(dup_fd, &mut lss as *mut _ as *mut libc::sockaddr, &mut lslen)
+            };
+            unsafe {
+                libc::close(dup_fd);
+            }
+            if rc_name == 0 {
+                let slice = unsafe {
+                    std::slice::from_raw_parts(
+                        &lss as *const _ as *const u8,
+                        (lslen as usize).min(std::mem::size_of::<libc::sockaddr_storage>()),
+                    )
+                };
+                if let Some(local_addr) = parse_sockaddr(slice)
+                    && let Ok(mut n) = self.net.lock()
+                {
+                    n.redirected_dns_peers.insert(local_addr, dst);
+                }
+            }
+            Some(Ok(()))
+        }
+
+        fn handle_exec_notif(
+            &self,
+            listener_fd: RawFd,
+            notif: &SeccompNotif,
+            dirfd: i32,
+            path_ptr: u64,
+            argv_ptr: u64,
+            at_flags: i32,
+        ) {
+            let raw_path = match read_child_cstring(notif.pid, path_ptr, 4096) {
+                Ok(s) => s,
+                Err(errno) => {
+                    send_resp(listener_fd, notif.id, 0, -errno, 0);
+                    return;
+                }
+            };
+            if !notif_id_valid(listener_fd, notif.id) {
+                return;
+            }
+            let (resolved, child_cwd) =
+                if (at_flags & libc::AT_EMPTY_PATH) != 0 && raw_path.is_empty() {
+                    resolve_child_path(notif.pid, dirfd, "")
+                } else {
+                    resolve_child_path(notif.pid, dirfd, &raw_path)
+                };
+            let resolved_str = resolved.to_string_lossy();
+            // Skip `execvp` probing non-existent `PATH` entries unless it targets a persistence path.
+            if fs::symlink_metadata(&resolved).is_err()
+                && !matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
+            {
+                if notif_id_valid(listener_fd, notif.id) {
+                    send_resp(listener_fd, notif.id, 0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE);
+                }
+                return;
+            }
+            let argv = read_child_argv(notif.pid, argv_ptr, 128);
+            if !notif_id_valid(listener_fd, notif.id) {
+                return;
+            }
+            if let Some(why) =
+                evaluate_runtime_exec_argv(&resolved_str, &argv, Some(&child_cwd), &self.policy)
+            {
+                let reason = format!("agent-taint (runtime): BLOCKED ({why})");
+                let detail = if argv.len() > 1 {
+                    Some(format!("{resolved_str} {}", argv[1..].join(" ")))
+                } else {
+                    Some(resolved_str.to_string())
+                };
+                self.record_runtime_block(None, &reason, detail);
+                if !self.audit_only {
+                    send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
+                    return;
+                }
+            }
+            if notif_id_valid(listener_fd, notif.id) {
+                send_resp(listener_fd, notif.id, 0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE);
             }
         }
 
@@ -1269,7 +1843,25 @@ mod linux {
                 return;
             }
 
+            if nr == libc::SYS_execve {
+                self.handle_exec_notif(listener_fd, notif, libc::AT_FDCWD, args[0], args[1], 0);
+                return;
+            }
+
+            if nr == libc::SYS_execveat {
+                self.handle_exec_notif(
+                    listener_fd,
+                    notif,
+                    args[0] as i32,
+                    args[1],
+                    args[2],
+                    args[4] as i32,
+                );
+                return;
+            }
+
             if nr == libc::SYS_connect {
+                let child_fd = args[0] as RawFd;
                 let addr_ptr = args[1];
                 let addr_len = (args[2] as usize).min(128);
                 if addr_len < 2 {
@@ -1285,11 +1877,24 @@ mod linux {
                     return;
                 }
                 // Non-IP socket families (`AF_UNIX`, `AF_NETLINK`, `AF_UNSPEC` UDP disconnect) proceed.
-                if let Some(dst) = parse_sockaddr(&sbuf[..addr_len])
-                    && let Err(e) = self.check_socket_dest(dst, None)
-                {
-                    send_resp(listener_fd, notif.id, 0, -e, 0);
-                    return;
+                if let Some(dst) = parse_sockaddr(&sbuf[..addr_len]) {
+                    if let Some(res) =
+                        self.maybe_redirect_dns_connect(listener_fd, notif, child_fd, dst)
+                    {
+                        match res {
+                            Ok(()) => {
+                                if notif_id_valid(listener_fd, notif.id) {
+                                    send_resp(listener_fd, notif.id, 0, 0, 0);
+                                }
+                            }
+                            Err(e) => send_resp(listener_fd, notif.id, 0, -e, 0),
+                        }
+                        return;
+                    }
+                    if let Err(e) = self.check_socket_dest(dst, None) {
+                        send_resp(listener_fd, notif.id, 0, -e, 0);
+                        return;
+                    }
                 }
                 if notif_id_valid(listener_fd, notif.id) {
                     send_resp(listener_fd, notif.id, 0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE);
@@ -1335,59 +1940,99 @@ mod linux {
             }
 
             if nr == libc::SYS_sendmsg || nr == libc::SYS_sendmmsg {
-                // `mmsghdr` starts with `msghdr msg_hdr` at offset 0.
-                let msghdr_ptr = args[1];
-                let mut mhdr_bytes = [0u8; std::mem::size_of::<libc::msghdr>()];
-                if msghdr_ptr != 0
-                    && read_child_bytes(notif.pid, msghdr_ptr, &mut mhdr_bytes).is_ok()
-                {
-                    let mhdr: libc::msghdr =
-                        unsafe { std::ptr::read_unaligned(mhdr_bytes.as_ptr() as *const _) };
-                    let name_ptr = mhdr.msg_name as usize as u64;
-                    let name_len = (mhdr.msg_namelen as usize).min(128);
-                    if name_ptr != 0 && name_len >= 2 {
+                let count = if nr == libc::SYS_sendmmsg {
+                    let vlen = args[2] as usize;
+                    if vlen > 64 {
+                        self.record_runtime_block(
+                            None,
+                            "agent-taint (runtime): BLOCKED sendmmsg batch exceeding 64 messages",
+                            None,
+                        );
+                        if !self.audit_only {
+                            send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
+                            return;
+                        }
+                        64
+                    } else {
+                        vlen
+                    }
+                } else {
+                    1usize
+                };
+                let stride = if nr == libc::SYS_sendmmsg {
+                    std::mem::size_of::<libc::mmsghdr>()
+                } else {
+                    std::mem::size_of::<libc::msghdr>()
+                };
+                let base_ptr = args[1];
+                if base_ptr != 0 {
+                    for idx in 0..count {
+                        let Some(entry_ptr) = base_ptr.checked_add((idx * stride) as u64) else {
+                            break;
+                        };
+                        let mut mhdr_bytes = [0u8; std::mem::size_of::<libc::msghdr>()];
+                        if read_child_bytes(notif.pid, entry_ptr, &mut mhdr_bytes).is_err() {
+                            break;
+                        }
+                        let mhdr: libc::msghdr =
+                            unsafe { std::ptr::read_unaligned(mhdr_bytes.as_ptr() as *const _) };
+                        let name_ptr = mhdr.msg_name as usize as u64;
+                        let name_len = (mhdr.msg_namelen as usize).min(128);
+                        if name_ptr == 0 || name_len < 2 {
+                            continue;
+                        }
                         let mut sbuf = [0u8; 128];
-                        if read_child_bytes(notif.pid, name_ptr, &mut sbuf[..name_len]).is_ok()
-                            && let Some(dst) = parse_sockaddr(&sbuf[..name_len])
-                        {
-                            let mut pkt = [0u8; 512];
-                            let mut pkt_len = 0usize;
-                            if (mhdr.msg_iovlen as usize) > 0 && !mhdr.msg_iov.is_null() {
+                        if read_child_bytes(notif.pid, name_ptr, &mut sbuf[..name_len]).is_err() {
+                            continue;
+                        }
+                        let Some(dst) = parse_sockaddr(&sbuf[..name_len]) else {
+                            continue;
+                        };
+                        let mut pkt = [0u8; 512];
+                        let mut pkt_len = 0usize;
+                        let iovcnt = (mhdr.msg_iovlen as usize).min(8);
+                        if iovcnt > 0 && !mhdr.msg_iov.is_null() {
+                            let iov_sz = std::mem::size_of::<libc::iovec>();
+                            for iov_i in 0..iovcnt {
+                                if pkt_len >= pkt.len() {
+                                    break;
+                                }
                                 let mut iov_bytes = [0u8; std::mem::size_of::<libc::iovec>()];
-                                if read_child_bytes(
-                                    notif.pid,
-                                    mhdr.msg_iov as usize as u64,
-                                    &mut iov_bytes,
-                                )
-                                .is_ok()
+                                let Some(iov_ptr) = (mhdr.msg_iov as usize as u64)
+                                    .checked_add((iov_i * iov_sz) as u64)
+                                else {
+                                    break;
+                                };
+                                if read_child_bytes(notif.pid, iov_ptr, &mut iov_bytes).is_err() {
+                                    break;
+                                };
+                                let iov: libc::iovec = unsafe {
+                                    std::ptr::read_unaligned(iov_bytes.as_ptr() as *const _)
+                                };
+                                let rem = pkt.len() - pkt_len;
+                                let want = iov.iov_len.min(rem);
+                                if want > 0
+                                    && let Ok(n) = read_child_bytes(
+                                        notif.pid,
+                                        iov.iov_base as usize as u64,
+                                        &mut pkt[pkt_len..pkt_len + want],
+                                    )
                                 {
-                                    let first_iov: libc::iovec = unsafe {
-                                        std::ptr::read_unaligned(iov_bytes.as_ptr() as *const _)
-                                    };
-                                    let want = first_iov.iov_len.min(512);
-                                    if want > 0
-                                        && let Ok(n) = read_child_bytes(
-                                            notif.pid,
-                                            first_iov.iov_base as usize as u64,
-                                            &mut pkt[..want],
-                                        )
-                                    {
-                                        pkt_len = n;
-                                    }
+                                    pkt_len += n;
                                 }
                             }
-                            if !notif_id_valid(listener_fd, notif.id) {
-                                return;
-                            }
-                            let payload = if pkt_len > 0 {
-                                Some(&pkt[..pkt_len])
-                            } else {
-                                None
-                            };
-                            if let Err(e) = self.check_socket_dest(dst, payload) {
-                                send_resp(listener_fd, notif.id, 0, -e, 0);
-                                return;
-                            }
+                        }
+                        if !notif_id_valid(listener_fd, notif.id) {
+                            return;
+                        }
+                        let payload = if pkt_len > 0 {
+                            Some(&pkt[..pkt_len])
+                        } else {
+                            None
+                        };
+                        if let Err(e) = self.check_socket_dest(dst, payload) {
+                            send_resp(listener_fd, notif.id, 0, -e, 0);
+                            return;
                         }
                     }
                 }
@@ -1408,9 +2053,13 @@ mod linux {
             bail!("kernel does not support `SECCOMP_RET_USER_NOTIF` (`seccomp_unotify`)");
         }
 
+        let active_skills: Vec<String> = opts
+            .session_id
+            .map(|sid| load_session(opts.state_dir, sid).active_skill_list())
+            .unwrap_or_default();
         let eff = opts
             .policy
-            .effective_for_cwd(opts.cwd.to_str());
+            .effective_for_cwd_and_skills(opts.cwd.to_str(), &active_skills);
         let audit_only = opts.audit_only || eff.effective_mode() == PolicyMode::Audit;
 
         let mut allowed_patterns = eff.allowed_hosts.clone();
@@ -1451,12 +2100,16 @@ mod linux {
             .map(|c| parse_resolv_conf(&c))
             .unwrap_or_default();
 
-        // Start `LocalEgressProxy` in the supervisor process BEFORE forking so the proxy threads
-        // never inherit the child's seccomp filter!
+        // Start `LocalEgressProxy` and `LocalDnsProxy` in the supervisor process BEFORE forking so
+        // their listener/forwarder threads never inherit the child's seccomp filter!
         let proxy = LocalEgressProxy::start(allowed_patterns.clone())
             .context("starting local egress proxy for runtime supervisor")?;
         let proxy_addr = proxy.local_addr();
         let proxy_url = proxy.proxy_url();
+        let dns_proxy = LocalDnsProxy::start()
+            .context("starting local UDP DNS proxy for runtime supervisor")?;
+        let dns_proxy_v4 = dns_proxy.v4_addr;
+        let dns_proxy_v6 = dns_proxy.v6_addr;
 
         let filter = build_seccomp_filter();
         let c_prog = CString::new(opts.cmd[0].as_str())
@@ -1616,14 +2269,7 @@ mod linux {
             );
         }
         let listener_fd = match dup_child_fd_via_pidfd(pid, child_val) {
-            Ok(fd) => {
-                let ack = [1u8];
-                unsafe {
-                    let _ = libc::write(p2c_pipe[1], ack.as_ptr() as *const libc::c_void, 1);
-                    libc::close(p2c_pipe[1]);
-                }
-                fd
-            }
+            Ok(fd) => fd,
             Err(e) => {
                 let nack = [0u8];
                 unsafe {
@@ -1646,6 +2292,8 @@ mod linux {
                 allow_all_net: opts.allow_all_net,
                 allow_loopback,
                 proxy_addr,
+                dns_proxy_v4,
+                dns_proxy_v6,
                 allowed_patterns,
                 static_v4: resolved_allow.ipv4,
                 static_v6: resolved_allow.ipv6,
@@ -1655,9 +2303,11 @@ mod linux {
                 dns_v6,
                 dynamic_v4: HashSet::new(),
                 dynamic_v6: HashSet::new(),
+                redirected_dns_peers: HashMap::new(),
                 logged_blocks: HashSet::new(),
             }),
         });
+        dns_proxy.attach_ctx(&ctx);
 
         let stop_bg = Arc::new(AtomicBool::new(false));
         let stop_bg_worker = Arc::clone(&stop_bg);
@@ -1711,6 +2361,13 @@ mod linux {
                 ctx_bg.handle_notif(listener_fd, &notif);
             }
         });
+
+        // Release child `execvp` now that `LocalDnsProxy` and the `seccomp_unotify` worker are ready.
+        let ack = [1u8];
+        unsafe {
+            let _ = libc::write(p2c_pipe[1], ack.as_ptr() as *const libc::c_void, 1);
+            libc::close(p2c_pipe[1]);
+        }
 
         let mut status: libc::c_int = 0;
         loop {
@@ -1792,5 +2449,61 @@ mod tests {
         let mut ptr_pkt = pkt[..12].to_vec();
         ptr_pkt.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
         assert!(super::linux::parse_dns_query_qname(&ptr_pkt).is_none());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn parse_dns_response_ips_and_refused_reply_and_lexical_path() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        // Query for `example.com` -> build REFUSED reply preserving ID and question.
+        let mut query = vec![0xaa, 0xbb, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        for lbl in ["example", "com"] {
+            query.push(lbl.len() as u8);
+            query.extend_from_slice(lbl.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+
+        let refused = super::linux::build_dns_refused_reply(&query).expect("refused pkt");
+        assert_eq!(&refused[..2], &[0xaa, 0xbb]);
+        assert_ne!(refused[2] & 0x80, 0, "QR=1 must be set");
+        assert_eq!(refused[3] & 0x0f, 5, "RCODE=5 (REFUSED)");
+
+        // Response containing one A answer (`93.184.216.34`) via compressed name pointer `0xc0 0x0c`
+        // and one AAAA answer (`2606:2800:220:1:248:1893:25c8:1946`).
+        let mut resp = query.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[7] = 2; // ANCOUNT=2
+        // Answer 1: pointer 0xc00c, TYPE=A(1), CLASS=IN(1), TTL=60, RDLEN=4
+        resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4]);
+        resp.extend_from_slice(&[93, 184, 216, 34]);
+        // Answer 2: pointer 0xc00c, TYPE=AAAA(28), CLASS=IN(1), TTL=60, RDLEN=16
+        resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0, 0, 0, 60, 0, 16]);
+        let v6_bytes: [u8; 16] = "2606:2800:220:1:248:1893:25c8:1946"
+            .parse::<Ipv6Addr>()
+            .unwrap()
+            .octets();
+        resp.extend_from_slice(&v6_bytes);
+
+        let (v4s, v6s) = super::linux::parse_dns_response_ips(&resp);
+        assert_eq!(v4s, vec![Ipv4Addr::new(93, 184, 216, 34)]);
+        assert_eq!(
+            v6s,
+            vec!["2606:2800:220:1:248:1893:25c8:1946".parse::<Ipv6Addr>().unwrap()]
+        );
+
+        assert_eq!(
+            super::linux::normalize_lexical_path("/proc/self//./environ"),
+            "/proc/self/environ"
+        );
+        assert_eq!(
+            super::linux::normalize_lexical_path("/proc/thread-self/task/../environ"),
+            "/proc/thread-self/environ"
+        );
     }
 }

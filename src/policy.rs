@@ -11955,6 +11955,7 @@ pub const READONLY_TAINTD_MCP_TOOLS: &[&str] = &[
     "taintd_learn_policy",
     "taintd_preview_policy_impact",
     "taintd_list_wag_issuers",
+    "taintd_get_compliance_report",
     "taintd_list_join_tokens",
 ];
 
@@ -14768,6 +14769,7 @@ done"####;
             "mcp__taintd__taintd_list_requests",
             "mcp__taintd__taintd_list_skills",
             "mcp__taintd__taintd_get_policy",
+            "mcp__taintd__taintd_get_compliance_report",
             "mcp__my_cloud__taintd_preview_policy_impact",
         ] {
             let inv = ToolInvocation {
@@ -14806,6 +14808,7 @@ done"####;
             "mcp__taintd__taintd_create_join_token",
             "mcp__taintd__taintd_revoke_machine",
             "mcp__taintd__taintd_manage_wag",
+            "mcp__taintd__taintd_manage_compliance",
             "mcp_custom_taintd_decide_request",
             "mcp__taintd__unknown_future_admin_action",
         ] {

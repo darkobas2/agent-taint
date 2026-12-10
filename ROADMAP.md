@@ -7,16 +7,28 @@ This roadmap tracks capabilities across OSS (`agent-taint`, `agent-gate`) and Co
 ### 1. Windows Support (Optional Mixed-OS Fleets)
 - PowerShell hook adapter + AppContainer / Job Object sandboxing for mixed-OS enterprise fleets.
 
+### 2. Auto-Suggest `permissions:` Manifests (`agent-gate suggest-permissions` / `agent-taint review --to-skill`)
+- Bootstrap narrow `permissions:` blocks (`tools`, `destinations`, `mcps`, `gh_api`) for existing multi-skill repositories automatically from `agent-gate` static skill profiles + observed `audit.jsonl` traffic instead of authoring YAML by hand.
+
+### 3. Grant Provenance Inspection (`agent-taint policy --explain`)
+- Show where every effective allowlist entry came from (`fleet-policy.json`, local `policy.json`, `repo_profile`, or `agent-gate` signed `SKILL.md` / `CLAUDE.md` + active `scope: skill` status).
+
+### 4. Per-Subagent / Child-Session Taint & Skill Scoping
+- Propagate parent taint while scoping `scope: skill` runtime grants cleanly across spawned subagents (`Task` / `Agent`) so each subagent receives only its own `.claude/agents/<name>.md` / skill manifest rather than inheriting every skill activated earlier in the parent session.
+
 ## Next Phase — Commercial Fleet Cloud (`taintd cloud`)
 
-### 1. Scale & Enterprise Storage (500+ Endpoints)
-- Optional PostgreSQL backend alongside SQLite for multi-replica HA, plus S3/GCS backend for `ZeroTrustBlobStore` E2EE audit blobs.
-- Scoped team RBAC (operators restricted to assigned profiles/tags) and configurable audit retention/pruning.
+### 1. Cloud UI Review of Skill `permissions:` Before Org-Pinning (`taintd cloud` + `agent-gate push`)
+- Include declared `permissions:` (`tools`, `destinations`, `mcps`, `gh_api`, `scope`) in `agent-gate push` and `agent-taint sync --push-discover` so the Cloud Skills UI surfaces requested runtime grants (and diffs on change) before an admin approves a skill's `gate-pins:v1` hash for the fleet.
 
-### 2. Compliance & Posture Reporting
-- Scheduled SOC2 / ISO 27001 fleet posture and Shadow MCP digests (CSV/JSON/PDF) with automated evidence bundles.
+## Deferred / Future Scale (500+ Endpoints)
+- **Scale & Enterprise Storage (Postponed until 500+ endpoints)**: optional PostgreSQL backend alongside SQLite for multi-replica HA, S3/GCS backend for `ZeroTrustBlobStore` E2EE audit blobs, scoped team RBAC (operators restricted to assigned profiles/tags), and configurable audit retention/pruning.
 
 ## Completed Milestones — OSS (`agent-taint` & `agent-gate`)
+- **Signed Skill & Instruction Permission Manifests (`agent-gate v0.3.0` → `agent-taint v0.4.0`)**: skills (`SKILL.md`), subagents (`.claude/agents/*.md`), and repo instructions (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) declare narrow `permissions:` (`tools`, `destinations`, `mcps`, `gh_api`, `scope: repo | skill`); `agent-gate approve` validates against wildcard/denylist/shell-metacharacter abuse and signs `approved.json`, and `agent-taint` verifies offline GPG/SSH/`org-pins.json` Ed25519 signatures plus live BLAKE3 disk hashes before auto-applying additive runtime grants (without weakening credential, obfuscated-exec, `deny_network`, `untrusted_repos`, or `taintd` control-plane blocks, and releasing GPG `scdaemon` immediately so YubiKey PIV SSH never locks).
+- **Unified Bash Argument-Role Rework (`agent-taint v0.3.21`)**: replaced substring/positional shell heuristics across all 19 `shell_*` detectors with unified command-vs-data argument-role classification (`ExecTarget`, `SourceScript`, `EvalCode`, `EnvAssignment`, `InlineCode`, `PathOrUrlOperand`, `FlagValue`, `DataLiteral`), eliminating false positives on `ssh -F ~/.ssh/config` and `grep`/`echo` literals while blocking evasions across 90 paired benign-vs-evasion matrix assertions.
+- **Taint-Guarded Cloud Management MCP (`agent-taint cloud-mcp`)**: local stdio-to-HTTPS JSON-RPC 2.0 bridge to `taintd cloud` (`POST /mcp`) storing tokens exclusively via `systemd-creds` (`~/.config/agent-taint/admin.token.cred`) or OS Keychain (zero plaintext tokens in files or MCP `"env"` blocks), with `--read-only` filtering and hard `PreToolUse` blocking of mutating `taintd_*` tools in tainted or `secrets_accessed` sessions.
+- **Workload Authorization Grants (`WAG`, `oauth-wag+jwt` / RFC 7523)**: short-lived EdDSA workload JWT minting (`agent-taint wag mint`), offline/JWKS verification (`agent-taint wag verify`), and inbound/outbound WAG authentication in `agent-taint mcp-proxy` with `jti` replay cache and per-`(iss, sub)` taint session isolation.
 - **Native Hook Support for Codex CLI & Gemini CLI**: added `codex` (`~/.codex/hooks.json` fail-closed `PreToolUse` / `PostToolUse`) and `gemini` (`~/.gemini/settings.json` `BeforeTool` / `AfterTool`) native hook adapters, `agent-taint install <codex|gemini>`, discovery in `agent-taint discover` / `doctor`, self-protection for hook configs, and 7-harness E2E test coverage.
 - **MCP Proxy v2 — Remote Streamable HTTP & SSE Transports (`agent-taint mcp-proxy --url <url>`)**: supports both stdio-to-Streamable-HTTP bridging and local HTTP reverse proxying (`--listen 127.0.0.1:8787`), preserving `Mcp-Session-Id`, forwarding custom `--header` auth, inspecting `tools/call` against taint/policy, and enforcing SHA-256 schema pins / org-signed pin catalogs across both JSON and `text/event-stream` (SSE) responses.
 - **Security Hardening & Supply-Chain Verification**: hardened default policy/state path resolution against untrusted repo `HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME` overrides via OS passwd DB lookup (`getpwuid`) and XDG path validation; pinned canonical absolute binary paths in installed hooks across all 5 harnesses (preventing repo `PATH` hijacking); added integration E2E tests covering all 5 harnesses, parallel `flock` session-lock stress, env-poisoning resistance, and macOS Seatbelt verification; expanded `run_cases.py` with `--harness all --check-parity`; and added `macos-15` CI, `rustsec/audit-check`, keyless Cosign `SHA256SUMS.bundle` signing, and SLSA build provenance attestations (`actions/attest-build-provenance`).
@@ -34,6 +46,10 @@ This roadmap tracks capabilities across OSS (`agent-taint`, `agent-gate`) and Co
 - **`agent-gate`**: GPG/SSH signed repo configs, static skill risk profiling, and automatic `agent-taint` binary/hook pinning.
 
 ## Completed Milestones — Commercial Fleet Cloud (`taintd cloud`)
+- **Compliance & Posture Reporting (`agent-taint-cloud v0.3.0`)**: automated 8-control SOC 2 Trust Services Criteria & ISO/IEC 27001:2022 Annex A evaluation (`GET /api/v1/compliance/report`) with domain-separated Ed25519-signed evidence bundles (`compliance-evidence:v1`), pure-Rust standalone multi-page `%PDF-1.4`, formula-safe CSV, JSON, and printable HTML exports (`/api/v1/compliance/export.{pdf,csv,json,html}`), SSRF-pinned daily/weekly scheduled posture & Shadow MCP webhook digests (`GET/PUT /api/v1/compliance/schedule`, `POST /api/v1/compliance/digest/send`), Cloud UI **Compliance & SOC2** tab, and `taintd_get_compliance_report` / `taintd_manage_compliance` MCP tools.
+- **Native Streamable HTTP Management MCP (`POST /mcp`)**: 24-tool JSON-RPC 2.0 fleet management MCP server enforcing per-tool 3-tier RBAC (`Viewer`, `Operator`, strict `Admin`).
+- **Workload Authorization Grants (`oauth-wag+jwt` / RFC 7523) Federation**: Ed25519 OIDC issuer (`/.well-known/jwks.json`, `POST /api/v1/wag/mint`) and SSRF-pinned relying-party enrollment (`POST /oauth/token`, `POST /api/v1/enroll/wag`, `/api/v1/wag/issuers`).
+- **Skills & `agent-gate` Config Drift Tracking (`/api/v1/skills` + `gate-pins:v1`)**: fleet-wide `SKILL.md` / `CLAUDE.md` / `.mcp.json` inventory, `added`/`modified`/`removed` hash change history, active-skill audit attribution, and Ed25519-signed `gate-pins:v1` distribution.
 - **Interactive ChatOps Break-Glass Approvals**: native Slack Block Kit (`X-Slack-Signature` HMAC-SHA256 verified), Mattermost Interactive Actions, and Microsoft Teams Adaptive Card (`HMAC` verified) Approve/Deny callbacks minting Ed25519-signed 5-minute `allow_once` / `clear_taint` grants directly from chat.
 - **Staged Canary Rollouts & Monotonic Rollback**: tag-staged policy rollouts (`POST /api/v1/policy/rollout`, `promote`, `abort`), per-machine tag-aware policy delivery, version history (`GET /api/v1/policy/history`), and one-click monotonic rollback (`POST /api/v1/policy/rollback`) with dashboard controls.
 - **Policy Impact Preview (`POST /api/v1/policy/preview`)**: dry-run replay of draft policies/overlays against recent fleet audit events for bound endpoints, surfacing audit→enforce / `strict_shell` transitions, newly blocked vs. newly allowed targets & event counts, and merged effective policy preview in the dashboard before signing.

@@ -2153,6 +2153,12 @@ fn matches_credential_path_single(
     if lower.starts_with("/proc/") && lower.ends_with("/environ") {
         return Some("process environment file (/proc/*/environ)");
     }
+    if matches!(
+        lower.as_str(),
+        "credential.helper" | "credential.usehttppath" | "credential.username"
+    ) {
+        return None;
+    }
     if file_name == ".env"
         || file_name.starts_with(".env.")
         || file_name.starts_with(".env*")
@@ -8352,6 +8358,29 @@ fn classify_segment_arg_roles(
                     }
                     i += 1;
                 }
+            } else if matches!(sub_l.as_str(), "check-ignore" | "ls-files" | "status") {
+                let mut i = sub_offset;
+                while i < args.len() {
+                    if is_redir[i] {
+                        i += 1;
+                        continue;
+                    }
+                    let a = args[i].as_str();
+                    if a == "-X" || a == "--exclude-from" {
+                        i = next_non_redir_arg(args, is_redir, i + 1)
+                            .map(|vi| vi + 1)
+                            .unwrap_or(args.len());
+                        continue;
+                    }
+                    if a.starts_with("--exclude-from=") {
+                        i += 1;
+                        continue;
+                    }
+                    if can_be_non_path_literal(a) {
+                        roles[i] = SegmentArgRole::NonPathLiteral;
+                    }
+                    i += 1;
+                }
             } else if matches!(
                 sub_l.as_str(),
                 "log" | "show" | "rev-list" | "shortlog" | "diff" | "blame"
@@ -9058,6 +9087,8 @@ fn check_token_for_credential_path(
                     )
             })
             .collect()
+    } else if stripped.contains('=') {
+        stripped.split(['=', ':', '<', '>']).collect()
     } else {
         stripped
             .split(['=', ':', '<', '>'])
@@ -11518,6 +11549,13 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
             base.as_str(),
             "curl" | "wget" | "ssh" | "scp" | "sftp" | "rsync" | "xh" | "http" | "https" | "lynx" | "w3m"
         ) {
+            if !args[1..].is_empty()
+                && args[1..]
+                    .iter()
+                    .all(|a| matches!(a.as_str(), "--version" | "-V" | "--help" | "-h"))
+            {
+                continue;
+            }
             let targets = extract_segment_egress_targets_at(&seg, args, &base, &var_env, seg_idx);
             if !targets.is_empty() && targets.iter().all(|t| target_is_allowed(t, policy)) {
                 continue;
@@ -11811,6 +11849,8 @@ fn token_matches_persistence_read_blocked(
                     )
             })
             .collect()
+    } else if stripped.contains('=') {
+        stripped.split(['=', ':', '<', '>']).collect()
     } else {
         stripped
             .split(['=', ':', '<', '>'])
@@ -12626,7 +12666,8 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
     let guard_mode = mode == PolicyMode::Guard;
     let confirm_mode = mode == PolicyMode::Confirm;
     let untrusted_repo = cwd_is_untrusted_repo(cwd, policy);
-    let effectively_tainted = state.tainted || untrusted_repo.is_some();
+    let effectively_tainted = (!guard_mode && state.tainted) || untrusted_repo.is_some();
+    let secrets_tainted = !guard_mode && state.secrets_accessed;
 
     // Fail closed if a shell tool invocation has no extractable command string or array.
     if is_shell_tool(&name_lower) && extract_command(&inv.args).is_none() {
@@ -12881,7 +12922,7 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
         );
     }
     if is_mutating_cloud_control_mcp_tool(&name_lower) {
-        if effectively_tainted || state.secrets_accessed {
+        if effectively_tainted || secrets_tainted {
             return Decision::deny(format!(
                 "agent-taint: BLOCKED mutating control-plane MCP tool `{}` in tainted session{suffix}",
                 inv.tool_name
@@ -12918,7 +12959,7 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
     if is_shell_tool(&name_lower) {
         let expanded = extract_command(&inv.args).map(|c| with_nested_commands(&c));
         if let Some(cmd) = expanded.as_deref() {
-            if (effectively_tainted || state.secrets_accessed) && shell_invokes_cloud_mcp(cmd) {
+            if (effectively_tainted || secrets_tainted) && shell_invokes_cloud_mcp(cmd) {
                 return Decision::deny(format!(
                     "agent-taint: BLOCKED (`agent-taint cloud-mcp` bridge execution blocked in tainted session){suffix}"
                 ));
@@ -12991,6 +13032,132 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
     }
 
     Decision::allow()
+}
+
+/// True when an already-allowed shell `ToolInvocation` consists solely of host-authenticated /
+/// network-allowlisted CLI calls (plus optional benign pipeline filters/formatters), so wrapping
+/// it in `agent-taint sandbox` (`--unshare-net` + masked `~/.config/gh`, keyring, `~/.ssh`,
+/// `~/.kube`, `~/.gnupg`) would break the exact capability `evaluate_pre_tool` just permitted.
+///
+/// If an untrusted/build command (`cargo`, `pytest`, `python3`, `./script`, etc.) is chained in
+/// the same shell call, this returns `false` so the call cannot piggyback out of the OS sandbox.
+pub fn shell_requires_unsandboxed_host_access(inv: &ToolInvocation, _policy: &Policy) -> bool {
+    if !is_shell_tool(&inv.tool_name.to_ascii_lowercase()) {
+        return false;
+    }
+    let Some(raw_cmd) = extract_command(&inv.args) else {
+        return false;
+    };
+    let expanded = with_nested_commands(&raw_cmd);
+    let norm = pre_normalize_shell(&expanded);
+    let cmd = norm.as_str();
+    let var_env = ShellVarEnv::from_command(cmd);
+
+    let mut saw_host_access_cli = false;
+
+    for (seg_idx, seg) in split_shell_segments(cmd).into_iter().enumerate() {
+        for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
+            if matches!(exp_seg.first().map(String::as_str), Some("for" | "select"))
+                && exp_seg.get(1).is_some_and(|v| is_valid_shell_var_name(v))
+                && (exp_seg.len() == 2 || exp_seg.get(2).map(String::as_str) == Some("in"))
+            {
+                continue;
+            }
+            if exp_seg.first().map(String::as_str) == Some("case")
+                && exp_seg.last().map(String::as_str) == Some("in")
+            {
+                continue;
+            }
+            let args = strip_segment_prefix(&exp_seg);
+            let Some(first) = args.first() else {
+                continue;
+            };
+            if args.len() == 1 && matches!(first.as_str(), "done" | "fi" | "esac") {
+                continue;
+            }
+            if first.contains('$') || first.contains('`') {
+                return false;
+            }
+            let base = Path::new(first)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(first)
+                .to_ascii_lowercase();
+
+            let is_version_only = !args[1..].is_empty()
+                && args[1..]
+                    .iter()
+                    .all(|a| matches!(a.as_str(), "--version" | "-V" | "--help" | "-h"));
+
+            let is_host_cli = match base.as_str() {
+                "gh" | "glab" | "ssh" | "scp" | "sftp" | "rsync" | "kubectl" | "helm" | "tsh"
+                | "ansible" | "ansible-playbook" | "docker" => !is_version_only,
+                "curl" | "wget" | "xh" | "http" | "https" | "lynx" | "w3m" => !is_version_only,
+                "git" => {
+                    let sub_l = find_git_subcommand_and_args(args)
+                        .map(|(s, _)| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    matches!(
+                        sub_l.as_str(),
+                        "clone"
+                            | "ls-remote"
+                            | "fetch"
+                            | "pull"
+                            | "push"
+                            | "submodule"
+                            | "commit"
+                            | "tag"
+                    )
+                }
+                _ => false,
+            };
+
+            if is_host_cli {
+                saw_host_access_cli = true;
+                continue;
+            }
+
+            let is_pure_filter_or_formatter = matches!(
+                base.as_str(),
+                "jq" | "yq"
+                    | "grep"
+                    | "egrep"
+                    | "fgrep"
+                    | "rg"
+                    | "head"
+                    | "tail"
+                    | "cut"
+                    | "sort"
+                    | "uniq"
+                    | "wc"
+                    | "tr"
+                    | "column"
+                    | "sed"
+                    | "gsed"
+                    | "cat"
+                    | "echo"
+                    | "printf"
+                    | "true"
+                    | "false"
+                    | "test"
+                    | "["
+                    | "sleep"
+                    | "date"
+                    | "basename"
+                    | "dirname"
+                    | "pwd"
+                    | "hostname"
+                    | "whoami"
+                    | "id"
+            );
+
+            if !is_pure_filter_or_formatter {
+                return false;
+            }
+        }
+    }
+
+    saw_host_access_cli
 }
 
 #[cfg(test)]

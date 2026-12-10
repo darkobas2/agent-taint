@@ -988,7 +988,14 @@ pub fn run_hook(
                 }
                 _ => false,
             };
+            let will_sandbox_untrusted_repo = harness == HookHarness::Claude
+                && is_shell_tool_name(&inv.tool_name)
+                && eff.auto_sandbox_on_taint
+                && !is_audit_only
+                && !is_eff_audit
+                && in_untrusted_repo;
             let should_supervise = harness_can_install_listener
+                && !will_sandbox_untrusted_repo
                 && is_shell_tool_name(&inv.tool_name)
                 && eff.runtime_supervise
                 && crate::supervise::is_supported()

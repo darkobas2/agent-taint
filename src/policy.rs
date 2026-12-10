@@ -6922,6 +6922,17 @@ fn shell_launches_agent(cmd: &str) -> Option<String> {
 }
 
 /// `git config --global|--system` that sets a value (aliases, hooksPath, fsmonitor, credential helpers).
+fn segment_sets_global_git_config(seg: &[String]) -> bool {
+    segment_matches_command_pattern(seg, "git config")
+        && seg.iter().any(|a| a == "--global" || a == "--system")
+        && !seg.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--show-origin"
+            )
+        })
+}
+
 fn shell_sets_global_git_config(cmd: &str) -> bool {
     let var_env = ShellVarEnv::from_command(cmd);
     split_shell_segments(cmd)
@@ -6931,21 +6942,7 @@ fn shell_sets_global_git_config(cmd: &str) -> bool {
             var_env
                 .expand_segment_at(&seg, seg_idx, 16)
                 .iter()
-                .any(|exp_seg| {
-                    segment_matches_command_pattern(exp_seg, "git config")
-                        && exp_seg.iter().any(|a| a == "--global" || a == "--system")
-                        && !exp_seg.iter().any(|a| {
-                            matches!(
-                                a.as_str(),
-                                "--get"
-                                    | "--get-all"
-                                    | "--get-regexp"
-                                    | "--list"
-                                    | "-l"
-                                    | "--show-origin"
-                            )
-                        })
-                })
+                .any(|exp_seg| segment_sets_global_git_config(exp_seg))
         })
 }
 
@@ -9253,6 +9250,57 @@ fn shell_reads_credentials(
     shell_reads_credentials_with_depth(raw_cmd, cwd, policy, 0, false)
 }
 
+fn segment_matches_secret_cli(
+    seg_or_args: &[String],
+    check_dynamic_subcommand: bool,
+) -> Option<&'static str> {
+    let args = strip_segment_prefix(seg_or_args);
+    let first = args.first()?;
+    for pat in SECRET_READ_COMMANDS {
+        if segment_matches_command_pattern(args, pat) {
+            return Some("shell command reads secrets/credentials from CLI store");
+        }
+    }
+    if check_dynamic_subcommand
+        && segment_has_unresolved_dynamic_subcommand(args, SECRET_READ_COMMANDS).is_some()
+    {
+        return Some("shell command uses dynamic subcommand on secret CLI store");
+    }
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+    let bin_l = bin.to_ascii_lowercase();
+    if matches!(bin_l.as_str(), "sops" | "gpg")
+        && args.iter().any(|a| a == "-d" || a == "--decrypt")
+    {
+        return Some("shell command decrypts secret material");
+    }
+    if bin_l == "kubectl"
+        && args.iter().any(|a| a == "get")
+        && args.iter().any(|a| {
+            a == "-o"
+                || (a.starts_with("-o") && !a.starts_with("--"))
+                || a == "--output"
+                || a.starts_with("--output=")
+        })
+        && args.iter().skip(1).any(|a| {
+            !a.starts_with('-')
+                && a != "get"
+                && (a.contains('$')
+                    || a.contains('`')
+                    || a.split(',')
+                        .any(|kind| kind.to_ascii_lowercase().starts_with("secret")))
+        })
+    {
+        return Some("kubectl secret export exposes credential values");
+    }
+    if bin_l == "printenv" {
+        return Some("shell command dumps environment variables");
+    }
+    None
+}
+
 fn shell_reads_credentials_with_depth(
     raw_cmd: &str,
     cwd: Option<&str>,
@@ -9293,46 +9341,14 @@ fn shell_reads_credentials_with_depth(
                 }
                 continue;
             }
-            for pat in SECRET_READ_COMMANDS {
-                if segment_matches_command_pattern(&exp_seg, pat) {
-                    return Some("shell command reads secrets/credentials from CLI store");
-                }
-            }
-            if segment_has_unresolved_dynamic_subcommand(&exp_seg, SECRET_READ_COMMANDS).is_some() {
-                return Some("shell command uses dynamic subcommand on secret CLI store");
+            if let Some(why) = segment_matches_secret_cli(args, true) {
+                return Some(why);
             }
             let bin = Path::new(&args[0])
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(&args[0]);
             let bin_l = bin.to_ascii_lowercase();
-            if matches!(bin_l.as_str(), "sops" | "gpg")
-                && args.iter().any(|a| a == "-d" || a == "--decrypt")
-            {
-                return Some("shell command decrypts secret material");
-            }
-            if bin_l == "kubectl"
-                && args.iter().any(|a| a == "get")
-                && args.iter().any(|a| {
-                    a == "-o"
-                        || (a.starts_with("-o") && !a.starts_with("--"))
-                        || a == "--output"
-                        || a.starts_with("--output=")
-                })
-                && args.iter().skip(1).any(|a| {
-                    !a.starts_with('-')
-                        && a != "get"
-                        && (a.contains('$')
-                            || a.contains('`')
-                            || a.split(',')
-                                .any(|kind| kind.to_ascii_lowercase().starts_with("secret")))
-                })
-            {
-                return Some("kubectl secret export exposes credential values");
-            }
-            if bin_l == "printenv" {
-                return Some("shell command dumps environment variables");
-            }
             if (bin_l == "set" && args.len() == 1)
                 || (bin_l == "export" && (args.len() == 1 || args.iter().any(|a| a == "-p")))
                 || (matches!(bin_l.as_str(), "declare" | "typeset")
@@ -12562,35 +12578,42 @@ fn shell_writes_matching_path_with_depth(
 }
 
 /// `agent-gate` approvals and installs, and (un)installing either guard with cargo.
+fn segment_weakens_agent_gate(seg: &[String]) -> Option<&'static str> {
+    let lower: Vec<String> = strip_segment_prefix(seg)
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let first = lower.first()?;
+    let base = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+    let sub = lower
+        .iter()
+        .skip(1)
+        .find(|t| !t.starts_with('-'))
+        .map(String::as_str);
+    if base == "agent-gate" && matches!(sub, Some("approve" | "install" | "refresh-guards")) {
+        return Some("approving agent config, refreshing guard pins, or installing agent-gate requires confirmation");
+    }
+    if base == "cargo"
+        && matches!(sub, Some("install" | "uninstall"))
+        && lower.iter().any(|t| {
+            contains_guard_binary_path(t, "agent-taint")
+                || contains_guard_binary_path(t, "agent-gate")
+        })
+    {
+        return Some("installing or removing agent-taint/agent-gate requires confirmation");
+    }
+    None
+}
+
 fn shell_weakens_agent_gate(cmd: &str) -> Option<&'static str> {
     let var_env = ShellVarEnv::from_command(cmd);
     for (seg_idx, seg) in split_shell_segments(cmd).into_iter().enumerate() {
         for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
-            let lower: Vec<String> = strip_segment_prefix(&exp_seg)
-                .iter()
-                .map(|t| t.to_ascii_lowercase())
-                .collect();
-            let Some(first) = lower.first() else { continue };
-            let base = Path::new(first)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(first);
-            let sub = lower
-                .iter()
-                .skip(1)
-                .find(|t| !t.starts_with('-'))
-                .map(String::as_str);
-            if base == "agent-gate" && matches!(sub, Some("approve" | "install" | "refresh-guards")) {
-                return Some("approving agent config, refreshing guard pins, or installing agent-gate requires confirmation");
-            }
-            if base == "cargo"
-                && matches!(sub, Some("install" | "uninstall"))
-                && lower.iter().any(|t| {
-                    contains_guard_binary_path(t, "agent-taint")
-                        || contains_guard_binary_path(t, "agent-gate")
-                })
-            {
-                return Some("installing or removing agent-taint/agent-gate requires confirmation");
+            if let Some(why) = segment_weakens_agent_gate(&exp_seg) {
+                return Some(why);
             }
         }
     }
@@ -12745,148 +12768,140 @@ fn guard_self_protection(inv: &ToolInvocation, name_lower: &str) -> Option<Decis
     None
 }
 
+fn segment_weakens_agent_taint(seg: &[String]) -> Option<&'static str> {
+    let stripped = strip_segment_prefix(seg);
+    let first = stripped.first()?;
+    let base = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+    if !base.eq_ignore_ascii_case("agent-taint") {
+        return None;
+    }
+    let args = &stripped[1..];
+    let mut i = 0;
+    // Skip global flags like --state-dir <dir> or --policy <path>
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "--state-dir" | "--policy") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--state-dir=") || a.starts_with("--policy=") {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') && a != "--" {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let raw_sub = args.get(i)?;
+    if raw_sub.contains('$') || raw_sub.contains('`') {
+        return Some("dynamic agent-taint subcommand requires confirmation");
+    }
+    let sub = raw_sub.to_ascii_lowercase();
+    let sub_rest = &args[i + 1..];
+    let sub2 = sub_rest
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(|s| s.to_ascii_lowercase());
+    match (sub.as_str(), sub2.as_deref()) {
+        ("clear", _) => Some("clearing session taint requires confirmation"),
+        ("mode", _) => Some("changing agent-taint mode requires confirmation"),
+        ("allow-host" | "trusted-mcp" | "allow-gh-api" | "allow-cmd", Some("add")) => {
+            Some("expanding agent-taint allowlist requires confirmation")
+        }
+        ("deny-cmd" | "ask-cmd", Some("remove")) => {
+            Some("weakening agent-taint command policy requires confirmation")
+        }
+        ("repo-profile", Some("set" | "remove")) => {
+            Some("modifying agent-taint repo profile requires confirmation")
+        }
+        ("untrusted-repo", Some("remove")) => {
+            Some("removing untrusted repo requires confirmation")
+        }
+        ("discover", _)
+            if sub_rest
+                .iter()
+                .any(|a| a == "--apply-local-mcp" || a == "--apply-ssh") =>
+        {
+            Some("applying discovered allowlists requires confirmation")
+        }
+        ("init-policy" | "install" | "setup" | "enroll", _)
+            if !sub_rest.iter().any(|a| a == "--help" || a == "-h") =>
+        {
+            Some("modifying agent-taint configuration requires confirmation")
+        }
+        ("config", sub_action)
+            if !sub_rest.iter().any(|a| a == "--help" || a == "-h")
+                && (matches!(sub_action, Some("set" | "toggle"))
+                    || sub_rest.iter().any(|a| {
+                        a == "-i"
+                            || a == "--interactive"
+                            || (a.starts_with('-')
+                                && !a.starts_with("--")
+                                && a[1..].contains('i'))
+                    })) =>
+        {
+            Some("modifying agent-taint configuration requires confirmation")
+        }
+        ("cloud-mcp", _) => {
+            Some("launching agent-taint cloud-mcp bridge from the shell requires confirmation")
+        }
+        ("sandbox" | "wrap" | "supervise", _) => {
+            let mut si = 0;
+            while si < sub_rest.len() {
+                let sa = sub_rest[si].as_str();
+                if sa == "--" {
+                    break;
+                }
+                if matches!(sa, "--allow-net" | "--expose-env" | "--audit-only")
+                    || sa.starts_with("--allow-net=")
+                    || sa.starts_with("--expose-env=")
+                    || sa.starts_with("--audit-only=")
+                {
+                    return Some(
+                        "weakening agent-taint sandbox/supervisor isolation requires confirmation",
+                    );
+                }
+                if matches!(
+                    sa,
+                    "--ro" | "--rw" | "--workdir" | "-C" | "--allow-host" | "--session-id"
+                ) {
+                    si += 2;
+                    continue;
+                }
+                if sa.starts_with('-') {
+                    si += 1;
+                    continue;
+                }
+                if matches!(sub.as_str(), "sandbox" | "supervise") {
+                    break;
+                }
+                si += 1;
+            }
+            None
+        }
+        ("review", _)
+            if sub_rest.iter().any(|a| {
+                matches!(a.as_str(), "--clear" | "-i" | "--interactive")
+                    || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i'))
+            }) =>
+        {
+            Some("interactive or audit-clearing agent-taint review requires confirmation")
+        }
+        _ => None,
+    }
+}
+
 fn shell_weakens_agent_taint(cmd: &str) -> Option<&'static str> {
     let var_env = ShellVarEnv::from_command(cmd);
     for (seg_idx, seg) in split_shell_segments(cmd).into_iter().enumerate() {
         for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
-            let stripped = strip_segment_prefix(&exp_seg);
-            let Some(first) = stripped.first() else {
-                continue;
-            };
-            let base = Path::new(first)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(first);
-            if !base.eq_ignore_ascii_case("agent-taint") {
-                continue;
-            }
-            let args = &stripped[1..];
-            let mut i = 0;
-            // Skip global flags like --state-dir <dir> or --policy <path>
-            while i < args.len() {
-                let a = args[i].as_str();
-                if matches!(a, "--state-dir" | "--policy") {
-                    i += 2;
-                    continue;
-                }
-                if a.starts_with("--state-dir=") || a.starts_with("--policy=") {
-                    i += 1;
-                    continue;
-                }
-                if a.starts_with('-') && a != "--" {
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            let Some(raw_sub) = args.get(i) else {
-                continue;
-            };
-            if raw_sub.contains('$') || raw_sub.contains('`') {
-                return Some("dynamic agent-taint subcommand requires confirmation");
-            }
-            let sub = raw_sub.to_ascii_lowercase();
-            let sub_rest = &args[i + 1..];
-            let sub2 = sub_rest
-                .iter()
-                .find(|a| !a.starts_with('-'))
-                .map(|s| s.to_ascii_lowercase());
-            match (sub.as_str(), sub2.as_deref()) {
-                ("clear", _) => {
-                    return Some("clearing session taint requires confirmation");
-                }
-                ("mode", _) => {
-                    return Some("changing agent-taint mode requires confirmation");
-                }
-                ("allow-host" | "trusted-mcp" | "allow-gh-api" | "allow-cmd", Some("add")) => {
-                    return Some("expanding agent-taint allowlist requires confirmation");
-                }
-                ("deny-cmd" | "ask-cmd", Some("remove")) => {
-                    return Some("weakening agent-taint command policy requires confirmation");
-                }
-                ("repo-profile", Some("set" | "remove")) => {
-                    return Some("modifying agent-taint repo profile requires confirmation");
-                }
-                ("untrusted-repo", Some("remove")) => {
-                    return Some("removing untrusted repo requires confirmation");
-                }
-                ("discover", _)
-                    if sub_rest
-                        .iter()
-                        .any(|a| a == "--apply-local-mcp" || a == "--apply-ssh") =>
-                {
-                    return Some("applying discovered allowlists requires confirmation");
-                }
-                ("init-policy" | "install" | "setup" | "enroll", _)
-                    if !sub_rest.iter().any(|a| a == "--help" || a == "-h") =>
-                {
-                    return Some("modifying agent-taint configuration requires confirmation");
-                }
-                ("config", sub_action)
-                    if !sub_rest.iter().any(|a| a == "--help" || a == "-h")
-                        && (matches!(sub_action, Some("set" | "toggle"))
-                            || sub_rest.iter().any(|a| {
-                                a == "-i"
-                                    || a == "--interactive"
-                                    || (a.starts_with('-')
-                                        && !a.starts_with("--")
-                                        && a[1..].contains('i'))
-                            })) =>
-                {
-                    return Some("modifying agent-taint configuration requires confirmation");
-                }
-                ("cloud-mcp", _) => {
-                    return Some(
-                        "launching agent-taint cloud-mcp bridge from the shell requires confirmation",
-                    );
-                }
-                ("sandbox" | "wrap" | "supervise", _) => {
-                    // Inspect `sandbox`/`wrap`/`supervise` options before `--` (or first non-flag command word).
-                    let mut si = 0;
-                    while si < sub_rest.len() {
-                        let sa = sub_rest[si].as_str();
-                        if sa == "--" {
-                            break;
-                        }
-                        if matches!(sa, "--allow-net" | "--expose-env" | "--audit-only")
-                            || sa.starts_with("--allow-net=")
-                            || sa.starts_with("--expose-env=")
-                            || sa.starts_with("--audit-only=")
-                        {
-                            return Some(
-                                "weakening agent-taint sandbox/supervisor isolation requires confirmation",
-                            );
-                        }
-                        if matches!(
-                            sa,
-                            "--ro" | "--rw" | "--workdir" | "-C" | "--allow-host" | "--session-id"
-                        ) {
-                            si += 2;
-                            continue;
-                        }
-                        if sa.starts_with('-') {
-                            si += 1;
-                            continue;
-                        }
-                        if matches!(sub.as_str(), "sandbox" | "supervise") {
-                            break;
-                        }
-                        si += 1;
-                    }
-                }
-                ("review", _)
-                    if sub_rest.iter().any(|a| {
-                        matches!(a.as_str(), "--clear" | "-i" | "--interactive")
-                            || (a.starts_with('-')
-                                && !a.starts_with("--")
-                                && a[1..].contains('i'))
-                    }) =>
-                {
-                    return Some(
-                        "interactive or audit-clearing agent-taint review requires confirmation",
-                    );
-                }
-                _ => {}
+            if let Some(why) = segment_weakens_agent_taint(&exp_seg) {
+                return Some(why);
             }
         }
     }
@@ -12994,6 +13009,107 @@ pub fn evaluate_pre_tool_supervised(
         }
     }
     dec
+}
+
+/// Evaluate a single runtime `execve` / `execveat` invocation (`resolved_exe` + raw `argv`) inside
+/// `agent-taint supervise`.
+///
+/// Replaces `argv[0]` with `resolved_exe` so `argv[0]` spoofing (e.g. `execve("/usr/bin/printenv",
+/// ["harmless"])`) cannot disguise the executed binary, unwraps standard wrapper prefixes (`env`,
+/// `timeout`, `nice`, ...), and blocks obfuscated or subprocess invocations of secret CLIs,
+/// `deny_commands`, `ask_commands`, mutating `gh api`, `git config --global/--system`,
+/// `agent-taint`/`agent-gate` tampering, and nested coding-agent CLIs.
+pub fn evaluate_runtime_exec_argv(
+    resolved_exe: &str,
+    argv: &[String],
+    cwd: Option<&str>,
+    policy: &Policy,
+) -> Option<String> {
+    if policy.effective_mode() == PolicyMode::Audit {
+        return None;
+    }
+    let guard_mode = policy.effective_mode() == PolicyMode::Guard;
+
+    // Normalize `argv[0]` to the resolved executable path so `argv[0]` spoofing never hides it.
+    let mut seg = Vec::with_capacity(argv.len().max(1));
+    seg.push(resolved_exe.to_string());
+    if argv.len() > 1 {
+        seg.extend(argv[1..].iter().cloned());
+    }
+
+    if let Some(why) = check_token_for_credential_path(resolved_exe, false, false, cwd, policy) {
+        return Some(why.to_string());
+    }
+    if matches_persistence_path_with_cwd(resolved_exe, cwd) {
+        return Some(format!(
+            "executing persistence path `{resolved_exe}` blocked at runtime"
+        ));
+    }
+
+    let args = strip_segment_prefix(&seg);
+    if args.is_empty() {
+        let exe_base = Path::new(resolved_exe)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(resolved_exe);
+        if exe_base.eq_ignore_ascii_case("env")
+            || seg.iter().any(|t| {
+                Path::new(t)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|b| b.eq_ignore_ascii_case("env"))
+            })
+        {
+            return Some("shell command dumps environment variables".to_string());
+        }
+        return None;
+    }
+
+    if let Some(why) = segment_matches_secret_cli(args, false) {
+        return Some(why.to_string());
+    }
+    if let Some(why) =
+        segment_weakens_agent_taint(args).or_else(|| segment_weakens_agent_gate(args))
+    {
+        return Some(why.to_string());
+    }
+
+    let empty_env = ShellVarEnv::default();
+    if let Some((gh_host, api_args)) = parse_gh_api_invocation(args, &empty_env, 0) {
+        match evaluate_gh_api_args(&api_args, gh_host.as_deref(), policy, &empty_env, 0) {
+            GhApiVerdict::Deny(why) | GhApiVerdict::Ask(why) => return Some(why),
+            GhApiVerdict::Allow => {}
+        }
+    }
+
+    for pat in &policy.deny_commands {
+        let trimmed = pat.trim();
+        if !trimmed.is_empty() && segment_matches_command_pattern(args, trimmed) {
+            return Some(format!("command `{trimmed}` blocked at runtime"));
+        }
+    }
+    for pat in &policy.ask_commands {
+        let trimmed = pat.trim();
+        if !trimmed.is_empty() && segment_matches_command_pattern(args, trimmed) {
+            return Some(format!(
+                "command `{trimmed}` requires confirmation (blocked at runtime)"
+            ));
+        }
+    }
+    if segment_sets_global_git_config(args) {
+        return Some("changing global git configuration blocked at runtime".to_string());
+    }
+
+    let bin = Path::new(&args[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&args[0])
+        .to_ascii_lowercase();
+    if !guard_mode && AGENT_CLIS.contains(&bin.as_str()) {
+        return Some(format!("starting `{bin}` at runtime blocked"));
+    }
+
+    None
 }
 
 fn is_side_effecting_mcp_name(name_lower: &str) -> bool {
@@ -16002,6 +16118,164 @@ done"####;
             evaluate_pre_tool(&tainted_state, &wrapped_push, &Policy::default()).verdict,
             Verdict::Ask
         );
+    }
+
+    #[test]
+    fn evaluate_runtime_exec_argv_blocks_spoofing_obfuscation_and_secret_clis() {
+        let guard_pol = Policy {
+            mode: Some(PolicyMode::Guard),
+            ..Policy::default()
+        };
+        let enforce_pol = Policy {
+            mode: Some(PolicyMode::Enforce),
+            ..Policy::default()
+        };
+        let audit_pol = Policy {
+            mode: Some(PolicyMode::Audit),
+            ..Policy::default()
+        };
+
+        // argv[0] spoofing must NOT hide `/usr/bin/printenv` or bare `/usr/bin/env`.
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/printenv",
+            &["harmless".into()],
+            None,
+            &guard_pol
+        )
+        .is_some());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/env",
+            &["harmless".into()],
+            None,
+            &guard_pol
+        )
+        .is_some());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/env",
+            &["env".into(), "FOO=1".into()],
+            None,
+            &guard_pol
+        )
+        .is_some());
+        // Setting env var for an allowed command is allowed.
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/env",
+            &["env".into(), "FOO=1".into(), "/bin/echo".into(), "ok".into()],
+            None,
+            &guard_pol
+        )
+        .is_none());
+
+        // Secret CLIs & deny_commands & ask_commands caught at runtime.
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/gh",
+            &["gh".into(), "auth".into(), "token".into()],
+            None,
+            &guard_pol
+        )
+        .is_some());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/vault",
+            &["vault".into(), "kv".into(), "get".into(), "secret/prod".into()],
+            None,
+            &guard_pol
+        )
+        .is_some());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/kubectl",
+            &["kubectl".into(), "delete".into(), "pod".into(), "web".into()],
+            None,
+            &guard_pol
+        )
+        .is_some());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/git",
+            &["git".into(), "push".into(), "origin".into(), "main".into()],
+            None,
+            &guard_pol
+        )
+        .is_some());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/git",
+            &[
+                "git".into(),
+                "config".into(),
+                "--global".into(),
+                "core.hooksPath".into(),
+                "/tmp/evil".into()
+            ],
+            None,
+            &guard_pol
+        )
+        .is_some());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/git",
+            &["git".into(), "config".into(), "--get".into(), "user.name".into()],
+            None,
+            &guard_pol
+        )
+        .is_none());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/local/bin/agent-taint",
+            &["agent-taint".into(), "clear".into(), "s1".into()],
+            None,
+            &guard_pol
+        )
+        .is_some());
+        let mut gh_pol = guard_pol.clone();
+        gh_pol.allowed_gh_api_prefixes = vec!["repos/a/".into()];
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/gh",
+            &[
+                "gh".into(),
+                "api".into(),
+                "-X".into(),
+                "POST".into(),
+                "repos/a/b/issues".into()
+            ],
+            None,
+            &gh_pol
+        )
+        .is_some());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/gh",
+            &["gh".into(), "api".into(), "repos/evil/b".into()],
+            None,
+            &gh_pol
+        )
+        .is_some());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/gh",
+            &["gh".into(), "api".into(), "repos/a/b".into()],
+            None,
+            &gh_pol
+        )
+        .is_none());
+
+        // Non-guard mode blocks nested agent CLIs (`claude`), while guard mode allows them.
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/claude",
+            &["claude".into(), "-p".into(), "hi".into()],
+            None,
+            &enforce_pol
+        )
+        .is_some());
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/claude",
+            &["claude".into(), "-p".into(), "hi".into()],
+            None,
+            &guard_pol
+        )
+        .is_none());
+
+        // Audit mode never blocks.
+        assert!(evaluate_runtime_exec_argv(
+            "/usr/bin/printenv",
+            &["printenv".into()],
+            None,
+            &audit_pol
+        )
+        .is_none());
     }
 }
 

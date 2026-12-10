@@ -884,6 +884,11 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         view_pol.strict_shell,
     )?;
 
+    let auto_sandbox = prompt_yes_no(
+        "  Enable auto_sandbox_on_taint (auto-wrap tainted Claude Code Bash commands in OS sandbox)?",
+        view_pol.auto_sandbox_on_taint,
+    )?;
+
     let ask_push = prompt_yes_no(
         "  Ask for confirmation on `git push` / `gh pr|issue` when tainted (No = hard deny)?",
         view_pol.ask_on_git_push,
@@ -986,6 +991,10 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         }
         if pol.strict_shell != strict_shell {
             pol.strict_shell = strict_shell;
+            changed = true;
+        }
+        if pol.auto_sandbox_on_taint != auto_sandbox {
+            pol.auto_sandbox_on_taint = auto_sandbox;
             changed = true;
         }
         if pol.ask_on_git_push != ask_push {

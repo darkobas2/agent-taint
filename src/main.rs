@@ -1,6 +1,7 @@
 mod audit;
 mod ci;
 mod cloud_mcp;
+mod config_cmd;
 mod discover;
 mod doctor;
 mod ebpf;
@@ -25,6 +26,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::audit::{print_nudge, print_review, run_interactive_review};
 use crate::cloud_mcp::{CloudMcpOptions, run_cloud_mcp};
+use crate::config_cmd::{
+    ConfigKey, apply_config_mutation, build_core_config_view, print_core_config,
+    run_interactive_config,
+};
 use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
 use crate::install::{Harness, install_harness, install_system_managed, run_interactive_setup};
@@ -305,6 +310,20 @@ enum Cmd {
         #[arg(value_enum)]
         mode: RunMode,
     },
+    /// Show or interactively toggle core enforcement & sandbox switches (without verbose command arrays)
+    Config {
+        /// Launch interactive numbered toggle menu (`[1]`..`[9]`)
+        #[arg(long, short = 'i')]
+        interactive: bool,
+        /// Output structured JSON summary of core switches and workspace overrides
+        #[arg(long)]
+        json: bool,
+        /// Explicit project directory for `repo.*` workspace overrides (default: auto-detect from $PWD)
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+    },
     /// Write a starter policy JSON file with the built-in defaults
     InitPolicy {
         /// Output path (default: ~/.config/agent-taint/policy.json)
@@ -421,6 +440,37 @@ enum Cmd {
         /// Print a ready-to-paste `mcpServers` JSON config snippet (with zero plaintext secrets) and exit
         #[arg(long)]
         print_config: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Show core switches, workspace overrides, sandbox readiness, and allowlist counts
+    Show {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+        /// Explicit project directory for workspace overrides
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Set a core switch (`mode`, `auto-sandbox`, `strict-shell`, `taint-all-mcp`, `ask-on-git-push`, `audit-omit-detail`, `repo.untrusted`, `repo.strict-shell`, `repo.deny-network`)
+    Set {
+        /// Option name or number (`1`..`9`, e.g. `auto-sandbox`, `mode`, `strict-shell`, `repo.deny-network`)
+        key: String,
+        /// Value (`on`/`off`, `true`/`false`, `toggle`, or `enforce`/`confirm`/`guard`/`audit` for `mode`)
+        value: String,
+        /// Explicit project directory for `repo.*` overrides
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Flip a core boolean switch (or cycle `mode` / `repo.strict-shell`) in one command
+    Toggle {
+        /// Option name or number (`1`..`9`, e.g. `auto-sandbox`, `2`, `strict-shell`)
+        key: String,
+        /// Explicit project directory for `repo.*` overrides
+        #[arg(long)]
+        project: Option<PathBuf>,
     },
 }
 
@@ -1564,6 +1614,130 @@ fn real_main() -> Result<ExitCode> {
                 st.ok(),
                 st.dim(&policy_path.display().to_string())
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Config {
+            interactive,
+            json,
+            project,
+            action,
+        } => {
+            let cwd = std::env::current_dir().ok();
+            let resolve_scope = |proj_override: Option<&Path>| -> Result<Option<String>> {
+                let pol = load_policy(&policy_path)?;
+                Ok(detect_project_scope(
+                    &pol,
+                    cwd.as_deref(),
+                    false,
+                    proj_override.or(project.as_deref()),
+                ))
+            };
+            match action {
+                None => {
+                    let scope = resolve_scope(None)?;
+                    if interactive {
+                        run_interactive_config(&policy_path, scope.as_deref())?;
+                    } else {
+                        print_core_config(&policy_path, scope.as_deref(), json)?;
+                    }
+                }
+                Some(ConfigAction::Show {
+                    json: sub_json,
+                    project: sub_proj,
+                }) => {
+                    let scope = resolve_scope(sub_proj.as_deref())?;
+                    print_core_config(&policy_path, scope.as_deref(), json || sub_json)?;
+                }
+                Some(ConfigAction::Set {
+                    key,
+                    value,
+                    project: sub_proj,
+                }) => {
+                    let Some(parsed_key) = ConfigKey::parse(&key) else {
+                        anyhow::bail!(
+                            "unknown config key `{key}` (valid keys: `mode`, `auto-sandbox`, `strict-shell`, `taint-all-mcp`, `ask-on-git-push`, `audit-omit-detail`, `repo.untrusted`, `repo.strict-shell`, `repo.deny-network`, or `1`..`9`)"
+                        );
+                    };
+                    let scope = resolve_scope(sub_proj.as_deref())?;
+                    let st = ui::Style::stdout();
+                    let new_val = apply_config_mutation(
+                        &policy_path,
+                        scope.as_deref(),
+                        parsed_key,
+                        &value,
+                    )?;
+                    let (view, _) = build_core_config_view(&policy_path, scope.as_deref())?;
+                    let floor_warn = match parsed_key {
+                        ConfigKey::Mode if view.mode != view.local_mode => {
+                            Some(view.mode.as_str())
+                        }
+                        ConfigKey::AutoSandbox
+                            if view.auto_sandbox_on_taint != view.local_auto_sandbox_on_taint =>
+                        {
+                            Some(if view.auto_sandbox_on_taint { "on" } else { "off" })
+                        }
+                        ConfigKey::StrictShell
+                            if view.strict_shell != view.local_strict_shell =>
+                        {
+                            Some(if view.strict_shell { "on" } else { "off" })
+                        }
+                        ConfigKey::TaintAllMcp
+                            if view.taint_all_mcp != view.local_taint_all_mcp =>
+                        {
+                            Some(if view.taint_all_mcp { "on" } else { "off" })
+                        }
+                        ConfigKey::AskOnGitPush
+                            if view.ask_on_git_push != view.local_ask_on_git_push =>
+                        {
+                            Some(if view.ask_on_git_push { "on" } else { "off" })
+                        }
+                        ConfigKey::AuditOmitDetail
+                            if view.audit_omit_detail != view.local_audit_omit_detail =>
+                        {
+                            Some(if view.audit_omit_detail { "on" } else { "off" })
+                        }
+                        _ => None,
+                    };
+                    println!(
+                        "{} {} -> {}  {}",
+                        st.ok(),
+                        st.bold(parsed_key.canonical_name()),
+                        st.cyan(&new_val),
+                        st.dim(&format!("({})", policy_path.display()))
+                    );
+                    if let Some(eff_str) = floor_warn {
+                        println!(
+                            "  {} fleet-policy.json floor currently keeps effective value at `{eff_str}`",
+                            st.warn()
+                        );
+                    }
+                }
+                Some(ConfigAction::Toggle {
+                    key,
+                    project: sub_proj,
+                }) => {
+                    let Some(parsed_key) = ConfigKey::parse(&key) else {
+                        anyhow::bail!(
+                            "unknown config key `{key}` (valid keys: `mode`, `auto-sandbox`, `strict-shell`, `taint-all-mcp`, `ask-on-git-push`, `audit-omit-detail`, `repo.untrusted`, `repo.strict-shell`, `repo.deny-network`, or `1`..`9`)"
+                        );
+                    };
+                    let scope = resolve_scope(sub_proj.as_deref())?;
+                    let st = ui::Style::stdout();
+                    let new_val = apply_config_mutation(
+                        &policy_path,
+                        scope.as_deref(),
+                        parsed_key,
+                        "toggle",
+                    )?;
+                    println!(
+                        "{} {} -> {}  {}",
+                        st.ok(),
+                        st.bold(parsed_key.canonical_name()),
+                        st.cyan(&new_val),
+                        st.dim(&format!("({})", policy_path.display()))
+                    );
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::InitPolicy { out } => {

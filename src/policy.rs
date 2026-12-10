@@ -351,6 +351,7 @@ fn default_allow_commands() -> Vec<String> {
         "agent-taint status",
         "agent-taint review",
         "agent-taint discover",
+        "agent-taint config",
     ]
     .into_iter()
     .map(String::from)
@@ -891,7 +892,7 @@ pub fn merge_policy_json(base: &Value, overlay: &Value) -> Value {
     }
 }
 
-fn load_policy_raw(path: &Path) -> Result<Policy> {
+pub(crate) fn load_policy_raw(path: &Path) -> Result<Policy> {
     if !path.exists() {
         return Ok(Policy::default());
     }
@@ -12447,7 +12448,22 @@ fn shell_weakens_agent_taint(cmd: &str) -> Option<&'static str> {
                 {
                     return Some("applying discovered allowlists requires confirmation");
                 }
-                ("init-policy" | "install" | "setup" | "enroll", _) => {
+                ("init-policy" | "install" | "setup" | "enroll", _)
+                    if !sub_rest.iter().any(|a| a == "--help" || a == "-h") =>
+                {
+                    return Some("modifying agent-taint configuration requires confirmation");
+                }
+                ("config", sub_action)
+                    if !sub_rest.iter().any(|a| a == "--help" || a == "-h")
+                        && (matches!(sub_action, Some("set" | "toggle"))
+                            || sub_rest.iter().any(|a| {
+                                a == "-i"
+                                    || a == "--interactive"
+                                    || (a.starts_with('-')
+                                        && !a.starts_with("--")
+                                        && a[1..].contains('i'))
+                            })) =>
+                {
                     return Some("modifying agent-taint configuration requires confirmation");
                 }
                 ("cloud-mcp", _) => {

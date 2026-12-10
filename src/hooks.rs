@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use crate::audit::{record_block, record_taint, summarize_invocation_detail};
 use crate::policy::{
     Policy, PolicyMode, ResolvedPolicy, ToolInvocation, Verdict, classify_secret_access,
-    cwd_is_untrusted_repo, evaluate_pre_tool, load_policy_for_context, mcp_server_name,
+    cwd_is_untrusted_repo, evaluate_pre_tool, evaluate_pre_tool_supervised, is_shell_tool_name,
+    load_policy_for_context, mcp_server_name,
 };
 use crate::state::{TaintEvent, load_session, lock_session, now_unix, save_session};
 
@@ -553,6 +554,102 @@ fn is_safe_already_sandboxed(cmd: &str) -> bool {
             .any(|c| matches!(c, ';' | '|' | '&' | '\n' | '\r' | '`' | '$' | '<' | '>' | '(' | ')'))
 }
 
+fn is_safe_already_supervised(cmd: &str) -> bool {
+    let Some(rest) = cmd.strip_prefix("agent-taint supervise -- ") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest
+            .chars()
+            .any(|c| matches!(c, ';' | '|' | '&' | '\n' | '\r' | '`' | '$' | '<' | '>' | '(' | ')'))
+}
+
+fn extract_shell_cmd_key_and_str(args: &Value) -> Option<(&'static str, &str)> {
+    for key in ["CommandLine", "command", "cmd"] {
+        if let Some(s) = args.get(key).and_then(Value::as_str) {
+            return Some((key, s.trim()));
+        }
+    }
+    None
+}
+
+fn build_supervise_wrapped_cmd(
+    raw_cmd: &str,
+    state_dir: &Path,
+    policy_path: &Path,
+    session_id: &str,
+) -> String {
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .unwrap_or_else(|| "agent-taint".to_string());
+    format!(
+        "{} --state-dir {} --policy {} supervise --session-id {} -- sh -c {}",
+        posix_single_quote(&bin),
+        posix_single_quote(&state_dir.to_string_lossy()),
+        posix_single_quote(&policy_path.to_string_lossy()),
+        posix_single_quote(session_id),
+        posix_single_quote(raw_cmd)
+    )
+}
+
+pub fn build_claude_supervise_rewrite(
+    inv: &ToolInvocation,
+    state_dir: &Path,
+    policy_path: &Path,
+    session_id: &str,
+    trigger_reason: &str,
+) -> Option<Value> {
+    if !is_shell_tool_name(&inv.tool_name) {
+        return None;
+    }
+    let (key, cmd) = extract_shell_cmd_key_and_str(&inv.args)?;
+    if cmd.is_empty() || is_safe_already_sandboxed(cmd) || is_safe_already_supervised(cmd) {
+        return None;
+    }
+    let wrapped = build_supervise_wrapped_cmd(cmd, state_dir, policy_path, session_id);
+    let mut updated = inv.args.as_object()?.clone();
+    updated.insert(key.to_string(), json!(wrapped));
+    let sys_msg = format!(
+        "agent-taint: running Bash command under seccomp_unotify runtime supervisor ({trigger_reason})"
+    );
+    let ctx_msg = format!(
+        "agent-taint wrapped this Bash call in `agent-taint supervise` ({trigger_reason}): file opens and network egress are enforced at syscall time."
+    );
+    Some(json!({
+        "systemMessage": sys_msg,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "permissionDecisionReason": sys_msg,
+            "additionalContext": ctx_msg,
+            "updatedInput": Value::Object(updated)
+        }
+    }))
+}
+
+pub fn build_agy_supervise_rewrite(
+    inv: &ToolInvocation,
+    state_dir: &Path,
+    policy_path: &Path,
+    session_id: &str,
+) -> Option<Value> {
+    if !is_shell_tool_name(&inv.tool_name) {
+        return None;
+    }
+    let (key, cmd) = extract_shell_cmd_key_and_str(&inv.args)?;
+    if cmd.is_empty() || is_safe_already_sandboxed(cmd) || is_safe_already_supervised(cmd) {
+        return None;
+    }
+    let wrapped = build_supervise_wrapped_cmd(cmd, state_dir, policy_path, session_id);
+    let mut overwrite = serde_json::Map::new();
+    overwrite.insert(key.to_string(), json!(wrapped));
+    Some(json!({
+        "decision": "allow",
+        "overwrite": Value::Object(overwrite)
+    }))
+}
+
 /// Build a Claude Code `PreToolUse` JSON response with `updatedInput` that wraps an allowed
 /// `Bash` command inside `agent-taint sandbox -- sh -c '...'` when a session is tainted.
 #[cfg(test)]
@@ -867,7 +964,43 @@ pub fn run_hook(
                 }
                 let _ = save_session(state_dir, &state);
             }
-            let mut decision = evaluate_pre_tool(&state, &inv, policy);
+            let eff = policy.effective_for_cwd_and_skills(
+                inv.cwd.as_deref(),
+                &state.active_skill_list(),
+            );
+            let eff_mode = eff.effective_mode();
+            let is_guard_mode = eff_mode == PolicyMode::Guard;
+            let is_eff_audit = eff_mode == PolicyMode::Audit;
+            let in_untrusted_repo =
+                cwd_is_untrusted_repo(inv.cwd.as_deref(), eff.as_ref()).is_some();
+            let stateful_taint = !is_guard_mode && state.tainted;
+            let stateful_secrets = !is_guard_mode && state.secrets_accessed;
+            // Note: Antigravity's standard sandbox (`BypassSandbox: false`/omitted) already installs
+            // an outer `seccomp_unotify` listener (Linux allows one listener per process tree; nested
+            // `NEW_LISTENER` returns `EBUSY`), whereas `BypassSandbox: true` runs unsandboxed on the host.
+            let harness_can_install_listener = match harness {
+                HookHarness::Claude => true,
+                HookHarness::Agy => {
+                    inv.args
+                        .get("BypassSandbox")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                }
+                _ => false,
+            };
+            let should_supervise = harness_can_install_listener
+                && is_shell_tool_name(&inv.tool_name)
+                && eff.runtime_supervise
+                && crate::supervise::is_supported()
+                && !is_audit_only
+                && !is_eff_audit
+                && (in_untrusted_repo || is_guard_mode || stateful_taint || stateful_secrets);
+
+            let mut decision = if should_supervise {
+                evaluate_pre_tool_supervised(&state, &inv, policy, true)
+            } else {
+                evaluate_pre_tool(&state, &inv, policy)
+            };
 
             if decision.verdict != Verdict::Allow
                 && state.consume_matching_grant(
@@ -961,7 +1094,18 @@ pub fn run_hook(
                 },
                 HookHarness::Agy => match decision.verdict {
                     Verdict::Allow => {
-                        println!("{}", json!({ "decision": "allow" }));
+                        if should_supervise
+                            && let Some(out) = build_agy_supervise_rewrite(
+                                &inv,
+                                state_dir,
+                                policy_path,
+                                &session_id,
+                            )
+                        {
+                            println!("{out}");
+                        } else {
+                            println!("{}", json!({ "decision": "allow" }));
+                        }
                         ExitCode::SUCCESS
                     }
                     Verdict::Ask => {
@@ -981,37 +1125,39 @@ pub fn run_hook(
                 },
                 HookHarness::Claude => match decision.verdict {
                     Verdict::Allow => {
-                        let eff = policy.effective_for_cwd_and_skills(
-                            inv.cwd.as_deref(),
-                            &state.active_skill_list(),
-                        );
-                        let eff_mode = eff.effective_mode();
-                        let is_guard_mode = eff_mode == PolicyMode::Guard;
-                        let is_eff_audit = eff_mode == PolicyMode::Audit;
-                        let in_untrusted_repo =
-                            cwd_is_untrusted_repo(inv.cwd.as_deref(), eff.as_ref()).is_some();
-                        let stateful_taint = !is_guard_mode && state.tainted;
-                        let stateful_secrets = !is_guard_mode && state.secrets_accessed;
                         let should_sandbox = eff.auto_sandbox_on_taint
                             && !is_audit_only
                             && !is_eff_audit
                             && (in_untrusted_repo
-                                || ((stateful_taint || stateful_secrets)
+                                || (!should_supervise
+                                    && (stateful_taint || stateful_secrets)
                                     && !crate::policy::shell_requires_unsandboxed_host_access(
                                         &inv,
                                         eff.as_ref(),
                                     )));
+                        let why = if in_untrusted_repo {
+                            "untrusted repository"
+                        } else if stateful_taint {
+                            "tainted session"
+                        } else if stateful_secrets {
+                            "session accessed credentials"
+                        } else {
+                            "guard mode"
+                        };
                         if should_sandbox {
-                            let why = if in_untrusted_repo {
-                                "untrusted repository"
-                            } else if stateful_taint {
-                                "tainted session"
-                            } else {
-                                "session accessed credentials"
-                            };
                             if let Some(out) = build_claude_sandbox_rewrite_with_reason(&inv, why) {
                                 println!("{out}");
                             }
+                        } else if should_supervise
+                            && let Some(out) = build_claude_supervise_rewrite(
+                                &inv,
+                                state_dir,
+                                policy_path,
+                                &session_id,
+                                why,
+                            )
+                        {
+                            println!("{out}");
                         }
                         ExitCode::SUCCESS
                     }

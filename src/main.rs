@@ -13,6 +13,7 @@ mod policy;
 mod proxy;
 mod sandbox;
 mod state;
+mod supervise;
 mod sync;
 mod ui;
 mod wag;
@@ -43,6 +44,7 @@ use crate::state::{
     default_state_dir, list_sessions_with_mtime, load_session, now_unix, prune_stale_sessions,
     save_session,
 };
+use crate::supervise::{SuperviseOptions, run_supervise};
 use crate::sync::{run_enroll, run_sync};
 
 #[derive(Parser)]
@@ -188,6 +190,27 @@ enum Cmd {
         /// Extra arguments passed to the wrapped harness (pass after `--`)
         #[arg(last = true)]
         args: Vec<String>,
+    },
+    /// Run a command under the Linux unprivileged `seccomp_unotify` runtime syscall & network supervisor
+    Supervise {
+        /// Extra destination host/wildcard/IP/CIDR to allow in addition to `policy.json` `allowed_hosts` (repeatable)
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+        /// Allow unrestricted network egress while still enforcing credential-read & persistence-write rules
+        #[arg(long)]
+        allow_net: bool,
+        /// Log policy violations to `audit.jsonl` without returning `EACCES`
+        #[arg(long)]
+        audit_only: bool,
+        /// Session ID recorded in `audit.jsonl` when runtime blocks occur
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Working directory for the supervised command (default: current directory)
+        #[arg(long, short = 'C')]
+        workdir: Option<PathBuf>,
+        /// Command and arguments to execute under supervision (pass after `--`)
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
     },
     /// Transparent stdio MCP security proxy: pins tool schemas against rug-pull poisoning and enforces taint/policy on unhooked harnesses
     #[command(name = "mcp-proxy")]
@@ -1357,6 +1380,35 @@ fn real_main() -> Result<ExitCode> {
             }
             run_wrap(&harness, no_net, expose_env, &allow_hosts, proxy_egress, print, &args)
         }
+        Cmd::Supervise {
+            allow_hosts,
+            allow_net,
+            audit_only,
+            session_id,
+            workdir,
+            cmd,
+        } => {
+            let cwd = match workdir {
+                Some(w) => fs::canonicalize(&w).unwrap_or(w),
+                None => std::env::current_dir()?,
+            };
+            let resolved = policy::load_policy_for_context(
+                &policy_path,
+                cwd.to_str(),
+                None,
+                false,
+            )?;
+            run_supervise(SuperviseOptions {
+                state_dir: &state_dir,
+                policy: &resolved.policy,
+                cwd: &cwd,
+                session_id: session_id.as_deref(),
+                extra_allow_hosts: &allow_hosts,
+                allow_all_net: allow_net,
+                audit_only,
+                cmd: &cmd,
+            })
+        }
         Cmd::McpProxy {
             server_name,
             url,
@@ -1655,7 +1707,7 @@ fn real_main() -> Result<ExitCode> {
                 }) => {
                     let Some(parsed_key) = ConfigKey::parse(&key) else {
                         anyhow::bail!(
-                            "unknown config key `{key}` (valid keys: `mode`, `auto-sandbox`, `strict-shell`, `taint-all-mcp`, `ask-on-git-push`, `audit-omit-detail`, `repo.untrusted`, `repo.strict-shell`, `repo.deny-network`, or `1`..`9`)"
+                            "unknown config key `{key}` (valid keys: `mode`, `auto-sandbox`, `strict-shell`, `taint-all-mcp`, `ask-on-git-push`, `audit-omit-detail`, `runtime-supervise`, `repo.untrusted`, `repo.strict-shell`, `repo.deny-network`, or `1`..`10`)"
                         );
                     };
                     let scope = resolve_scope(sub_proj.as_deref())?;
@@ -1696,6 +1748,11 @@ fn real_main() -> Result<ExitCode> {
                         {
                             Some(if view.audit_omit_detail { "on" } else { "off" })
                         }
+                        ConfigKey::RuntimeSupervise
+                            if view.runtime_supervise != view.local_runtime_supervise =>
+                        {
+                            Some(if view.runtime_supervise { "on" } else { "off" })
+                        }
                         _ => None,
                     };
                     println!(
@@ -1718,7 +1775,7 @@ fn real_main() -> Result<ExitCode> {
                 }) => {
                     let Some(parsed_key) = ConfigKey::parse(&key) else {
                         anyhow::bail!(
-                            "unknown config key `{key}` (valid keys: `mode`, `auto-sandbox`, `strict-shell`, `taint-all-mcp`, `ask-on-git-push`, `audit-omit-detail`, `repo.untrusted`, `repo.strict-shell`, `repo.deny-network`, or `1`..`9`)"
+                            "unknown config key `{key}` (valid keys: `mode`, `auto-sandbox`, `strict-shell`, `taint-all-mcp`, `ask-on-git-push`, `audit-omit-detail`, `runtime-supervise`, `repo.untrusted`, `repo.strict-shell`, `repo.deny-network`, or `1`..`10`)"
                         );
                     };
                     let scope = resolve_scope(sub_proj.as_deref())?;

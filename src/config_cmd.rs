@@ -20,6 +20,7 @@ pub enum ConfigKey {
     TaintAllMcp,
     AskOnGitPush,
     AuditOmitDetail,
+    RuntimeSupervise,
     RepoUntrusted,
     RepoStrictShell,
     RepoDenyNetwork,
@@ -39,13 +40,16 @@ impl ConfigKey {
             "6" | "audit-omit-detail" | "omit-detail" | "audit-privacy" => {
                 Some(Self::AuditOmitDetail)
             }
-            "7" | "repo.untrusted" | "repo-untrusted" | "project.untrusted" => {
+            "7" | "runtime-supervise" | "supervise" | "seccomp" | "seccomp-unotify" => {
+                Some(Self::RuntimeSupervise)
+            }
+            "8" | "repo.untrusted" | "repo-untrusted" | "project.untrusted" => {
                 Some(Self::RepoUntrusted)
             }
-            "8" | "repo.strict-shell" | "repo-strict-shell" | "project.strict-shell" => {
+            "9" | "repo.strict-shell" | "repo-strict-shell" | "project.strict-shell" => {
                 Some(Self::RepoStrictShell)
             }
-            "9" | "repo.deny-network" | "repo-deny-network" | "project.deny-network" => {
+            "10" | "repo.deny-network" | "repo-deny-network" | "project.deny-network" => {
                 Some(Self::RepoDenyNetwork)
             }
             _ => None,
@@ -60,6 +64,7 @@ impl ConfigKey {
             Self::TaintAllMcp => "taint-all-mcp",
             Self::AskOnGitPush => "ask-on-git-push",
             Self::AuditOmitDetail => "audit-omit-detail",
+            Self::RuntimeSupervise => "runtime-supervise",
             Self::RepoUntrusted => "repo.untrusted",
             Self::RepoStrictShell => "repo.strict-shell",
             Self::RepoDenyNetwork => "repo.deny-network",
@@ -92,6 +97,9 @@ pub struct CoreConfigView {
     pub local_ask_on_git_push: bool,
     pub audit_omit_detail: bool,
     pub local_audit_omit_detail: bool,
+    pub runtime_supervise: bool,
+    pub local_runtime_supervise: bool,
+    pub supervise_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceConfigView>,
     pub sandbox_backend: String,
@@ -286,6 +294,9 @@ pub fn build_core_config_view(
         local_ask_on_git_push: local_pol.ask_on_git_push,
         audit_omit_detail: eff_pol.audit_omit_detail,
         local_audit_omit_detail: local_pol.audit_omit_detail,
+        runtime_supervise: eff_pol.runtime_supervise,
+        local_runtime_supervise: local_pol.runtime_supervise,
+        supervise_supported: crate::supervise::is_supported(),
         workspace,
         sandbox_backend,
         egress_backend,
@@ -432,6 +443,15 @@ pub fn format_core_config(view: &CoreConfigView, eff_pol: &Policy, st: Style) ->
         st.dim("Omit command/arg snippets from local audit.jsonl"),
         floor_note(view.audit_omit_detail, view.local_audit_omit_detail)
     );
+    let _ = writeln!(
+        out,
+        "  {} {} {}  {}{}",
+        st.cyan("[7]"),
+        key_col("runtime-supervise"),
+        fmt_bool(view.runtime_supervise, Some(true)),
+        st.dim("Enforce shell file opens & egress at syscall time (seccomp_unotify)"),
+        floor_note(view.runtime_supervise, view.local_runtime_supervise)
+    );
     out.push('\n');
 
     if let Some(ref ws) = view.workspace {
@@ -446,7 +466,7 @@ pub fn format_core_config(view: &CoreConfigView, eff_pol: &Policy, st: Style) ->
         let _ = writeln!(
             out,
             "  {} {} {}  {}",
-            st.cyan("[7]"),
+            st.cyan("[8]"),
             key_col("repo.untrusted"),
             fmt_bool(ws.untrusted, Some(false)),
             st.dim("Start every session in this workspace tainted")
@@ -454,7 +474,7 @@ pub fn format_core_config(view: &CoreConfigView, eff_pol: &Policy, st: Style) ->
         let _ = writeln!(
             out,
             "  {} {} {}  {}",
-            st.cyan("[8]"),
+            st.cyan("[9]"),
             key_col("repo.strict-shell"),
             strict_str,
             st.dim(&format!(
@@ -464,7 +484,7 @@ pub fn format_core_config(view: &CoreConfigView, eff_pol: &Policy, st: Style) ->
         let _ = writeln!(
             out,
             "  {} {} {}  {}\n",
-            st.cyan("[9]"),
+            st.cyan("[10]"),
             key_col("repo.deny-network"),
             fmt_bool(ws.deny_network, None),
             st.dim("Block all network egress when tainted in this workspace")
@@ -479,6 +499,12 @@ pub fn format_core_config(view: &CoreConfigView, eff_pol: &Policy, st: Style) ->
         st.yellow(&view.sandbox_backend)
     };
     let _ = writeln!(out, "  {}   {sb_val}", st.dim("OS sandbox:  "));
+    let sup_val = if view.supervise_supported {
+        st.green("Linux seccomp_unotify + LocalEgressProxy + UDP DNS QNAME ready")
+    } else {
+        st.dim("unavailable (requires Linux x86_64/aarch64 >= 5.5)")
+    };
+    let _ = writeln!(out, "  {}   {sup_val}", st.dim("Syscall sup: "));
     let _ = writeln!(
         out,
         "  {}   {}",
@@ -596,6 +622,12 @@ pub fn apply_config_mutation(
             pol.audit_omit_detail = next;
             Ok((changed, if next { "on" } else { "off" }.to_string()))
         }
+        ConfigKey::RuntimeSupervise => {
+            let next = parse_bool_toggle(value_or_toggle, pol.runtime_supervise)?;
+            let changed = pol.runtime_supervise != next;
+            pol.runtime_supervise = next;
+            Ok((changed, if next { "on" } else { "off" }.to_string()))
+        }
         ConfigKey::RepoUntrusted => {
             let repo = project_scope.expect("checked above");
             let in_list = pol.untrusted_repos.iter().any(|r| r == repo);
@@ -692,7 +724,7 @@ pub fn run_interactive_config_with_io<R: BufRead, W: Write>(
             bail!("local policy changes are locked by fleet-policy.json (`lock_local_policy: true`)");
         }
         write!(writer, "\n{}", format_core_config(&view, &eff_pol, st))?;
-        let max_num = if project_scope.is_some() { 9 } else { 6 };
+        let max_num = if project_scope.is_some() { 10 } else { 7 };
         write!(
             writer,
             "{} [1-{max_num}] to toggle/cycle, {} (e.g. {}), or {} [Enter]: ",
@@ -823,11 +855,12 @@ mod tests {
 
         // 2. Interactive loop:
         //    - `3` toggles strict-shell -> on
+        //    - `7` toggles runtime-supervise -> on
         //    - `1 confirm` sets mode -> confirm
-        //    - `8` cycles repo.strict-shell -> on, then `8` again -> off
+        //    - `9` cycles repo.strict-shell -> on, then `9` again -> off
         //    - `4 off` sets local taint_all_mcp -> off (while fleet floor keeps effective true!)
         //    - `q` quits
-        let mut input = io::Cursor::new(b"3\n1 confirm\n8\n8\n4 off\nq\n".to_vec());
+        let mut input = io::Cursor::new(b"3\n7\n1 confirm\n9\n9\n4 off\nq\n".to_vec());
         let mut output = Vec::new();
         run_interactive_config_with_io(
             &policy_path,
@@ -842,6 +875,7 @@ mod tests {
         assert_eq!(view.mode, "confirm");
         assert!(view.auto_sandbox_on_taint);
         assert!(view.strict_shell);
+        assert!(view.runtime_supervise);
         // Local taint_all_mcp was set to false, while fleet floor keeps effective true
         assert!(!view.local_taint_all_mcp);
         assert!(view.taint_all_mcp);

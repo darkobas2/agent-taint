@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -592,6 +592,7 @@ fn write_http_error(client: &mut TcpStream, status: &str, extra_headers: &str, b
 pub struct LocalEgressProxy {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    blocked_hosts: Arc<Mutex<Vec<String>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -606,14 +607,17 @@ impl LocalEgressProxy {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let patterns = Arc::new(allowed_patterns);
+        let blocked_hosts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let blocked_bg = Arc::clone(&blocked_hosts);
 
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let pats = Arc::clone(&patterns);
+                        let blk = Arc::clone(&blocked_bg);
                         thread::spawn(move || {
-                            let _ = handle_client(stream, &pats);
+                            let _ = handle_client(stream, &pats, &blk);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -627,12 +631,24 @@ impl LocalEgressProxy {
         Ok(Self {
             addr,
             stop,
+            blocked_hosts,
             handle: Some(handle),
         })
     }
 
     pub fn proxy_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn drain_blocked_hosts(&self) -> Vec<String> {
+        match self.blocked_hosts.lock() {
+            Ok(mut g) => std::mem::take(&mut *g),
+            Err(_) => Vec::new(),
+        }
     }
 }
 
@@ -669,7 +685,11 @@ fn is_valid_http_token(s: &str) -> bool {
         })
 }
 
-fn handle_client(mut client: TcpStream, patterns: &[String]) -> Result<()> {
+fn handle_client(
+    mut client: TcpStream,
+    patterns: &[String],
+    blocked_hosts: &Mutex<Vec<String>>,
+) -> Result<()> {
     client.set_nonblocking(false)?;
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
     client.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -791,6 +811,11 @@ fn handle_client(mut client: TcpStream, patterns: &[String]) -> Result<()> {
     }
 
     if !host_is_allowed(&host, patterns) {
+        if let Ok(mut g) = blocked_hosts.lock()
+            && !g.contains(&host)
+        {
+            g.push(host.clone());
+        }
         let body = format!("Blocked by agent-taint egress proxy: host `{host}` is not allowlisted\n");
         write_http_error(&mut client, "403 Forbidden", "X-Agent-Taint-Blocked: 1\r\n", &body);
         return Ok(());

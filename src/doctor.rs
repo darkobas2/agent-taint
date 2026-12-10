@@ -135,7 +135,8 @@ fn check_policy(policy_path: &Path) -> DoctorCheck {
                 String::new()
             };
             let detail = format!(
-                "mode={mode_str}, strict_shell={}, taint_all_mcp={}, allowed_hosts={}{fleet_note}",
+                "mode={mode_str}, runtime_supervise={}, strict_shell={}, taint_all_mcp={}, allowed_hosts={}{fleet_note}",
+                pol.runtime_supervise,
                 pol.strict_shell,
                 pol.taint_all_mcp,
                 pol.allowed_hosts.len()
@@ -401,6 +402,24 @@ fn check_sessions(state_dir: &Path) -> DoctorCheck {
     }
 }
 
+fn check_supervise() -> DoctorCheck {
+    if crate::supervise::is_supported() {
+        DoctorCheck {
+            name: "supervise".into(),
+            status: CheckStatus::Ok,
+            detail: "Linux seccomp_unotify runtime syscall & network supervisor ready".into(),
+            hint: None,
+        }
+    } else {
+        DoctorCheck {
+            name: "supervise".into(),
+            status: CheckStatus::Ok,
+            detail: "seccomp_unotify unavailable on this platform (static policy active)".into(),
+            hint: None,
+        }
+    }
+}
+
 pub fn build_report(policy_path: &Path, state_dir: &Path) -> DoctorReport {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let checks = vec![
@@ -409,6 +428,7 @@ pub fn build_report(policy_path: &Path, state_dir: &Path) -> DoctorReport {
         check_harnesses(home.as_deref()),
         check_agent_gate(home.as_deref()),
         check_sandbox(),
+        check_supervise(),
         check_egress(),
         check_sessions(state_dir),
     ];

@@ -142,6 +142,10 @@ pub struct Policy {
     /// via `PreToolUse` `updatedInput` to execute inside `agent-taint sandbox` (bwrap / Landlock / Seatbelt)
     #[serde(default)]
     pub auto_sandbox_on_taint: bool,
+    /// On Linux, enforce file credential/persistence rules and `allowed_hosts` network egress at runtime
+    /// via `agent-taint supervise` (`seccomp_unotify` + `LocalEgressProxy`) instead of static Bash guessing
+    #[serde(default)]
+    pub runtime_supervise: bool,
     /// When tainted, downgrade `git push` / `gh pr|issue` to `Ask` (force_ask) instead of hard `Deny`
     #[serde(default = "default_true")]
     pub ask_on_git_push: bool,
@@ -367,6 +371,7 @@ impl Default for Policy {
             taint_all_mcp: true,
             strict_shell: false,
             auto_sandbox_on_taint: false,
+            runtime_supervise: false,
             ask_on_git_push: true,
             untrusted_repos: Vec::new(),
             repo_profiles: BTreeMap::new(),
@@ -991,6 +996,7 @@ fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
     }
     merged.strict_shell = merged.strict_shell || fleet.strict_shell;
     merged.auto_sandbox_on_taint = merged.auto_sandbox_on_taint || fleet.auto_sandbox_on_taint;
+    merged.runtime_supervise = merged.runtime_supervise || fleet.runtime_supervise;
     merged.taint_all_mcp = merged.taint_all_mcp || fleet.taint_all_mcp;
     merged.audit_omit_detail = merged.audit_omit_detail || fleet.audit_omit_detail;
     // `false` here means "deny instead of ask", the stricter of the two.
@@ -2208,7 +2214,11 @@ fn matches_credential_path_impl(
     None
 }
 
-fn matches_credential_path(path: &str, cwd: Option<&str>, policy: &Policy) -> Option<&'static str> {
+pub(crate) fn matches_credential_path(
+    path: &str,
+    cwd: Option<&str>,
+    policy: &Policy,
+) -> Option<&'static str> {
     matches_credential_path_impl(path, cwd, policy, false)
 }
 
@@ -2270,7 +2280,7 @@ fn matches_persistence_write_path_single(path: &str) -> bool {
         .any(|pat| lower.contains(pat))
 }
 
-fn matches_persistence_write_path_with_cwd(path: &str, cwd: Option<&str>) -> bool {
+pub(crate) fn matches_persistence_write_path_with_cwd(path: &str, cwd: Option<&str>) -> bool {
     if matches_persistence_write_path_single(path) {
         return true;
     }
@@ -4286,11 +4296,42 @@ fn collect_referenced_var_names(tok: &str, out: &mut HashSet<String>) {
     let bytes = tok.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        // Skip `$(...)` command substitutions inside double-quoted tokens (`with_nested_commands`
+        // appends them as their own trailing segments where inner local definitions apply in order).
+        if bytes[i] == b'$'
+            && bytes.get(i + 1) == Some(&b'(')
+            && bytes.get(i + 2) != Some(&b'(')
+            && let DollarParenScan::CommandSub { after_idx, .. } = scan_dollar_paren(tok, i)
+        {
+            i = after_idx.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let mut k = i + 1;
+            while k < bytes.len() {
+                if bytes[k] == b'\\' {
+                    k += 2;
+                    continue;
+                }
+                if bytes[k] == b'`' {
+                    k += 1;
+                    break;
+                }
+                k += 1;
+            }
+            i = k.max(i + 1);
+            continue;
+        }
         if bytes[i] == b'$' {
             let mut j = i + 1;
             if j < bytes.len() && bytes[j] == b'{' {
                 j += 1;
-                if j < bytes.len() && bytes[j] == b'#' && bytes.get(j + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
+                if j < bytes.len()
+                    && bytes[j] == b'#'
+                    && bytes
+                        .get(j + 1)
+                        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                {
                     j += 1;
                 }
             }
@@ -4565,6 +4606,7 @@ impl ShellVarEnv {
         let mut candidates: HashMap<String, (usize, Vec<String>)> = HashMap::new();
         let mut poisoned: HashSet<String> = HashSet::new();
         let mut referenced_before: HashSet<String> = HashSet::new();
+        let mut deps: HashMap<String, Vec<String>> = HashMap::new();
 
         // Scan any `$(( ... ))` arithmetic expansions for variable assignments (`x=1`, `x++`).
         let norm_cmd = pre_normalize_shell(cmd);
@@ -4632,21 +4674,40 @@ impl ShellVarEnv {
                 continue;
             }
 
-            // Handle `for <var> in <v1> <v2> ...`
+            // Handle `for <var> in <v1> <v2> ...` (including multi-hop expansion from earlier safe vars)
             if seg.len() >= idx + 4
                 && seg[idx] == "for"
                 && seg[idx + 2] == "in"
                 && Self::is_valid_ident(&seg[idx + 1])
             {
                 let var = seg[idx + 1].clone();
+                let mut rhs_refs = HashSet::new();
                 for v in &seg[idx + 3..] {
+                    collect_referenced_var_names(v, &mut rhs_refs);
                     collect_referenced_var_names(v, &mut referenced_before);
                 }
-                let vals: Vec<String> = seg[idx + 3..]
-                    .iter()
-                    .map(|v| Self::strip_outer_quotes(v).to_string())
-                    .collect();
-                let all_safe = !vals.is_empty()
+                let partial = Self {
+                    values: candidates.clone(),
+                    poisoned: poisoned.clone(),
+                };
+                let mut vals: Vec<String> = Vec::new();
+                let mut overflow = false;
+                for v in &seg[idx + 3..] {
+                    let stripped = Self::strip_outer_quotes(v);
+                    for exp in partial.expand_token_at(stripped, seg_idx, 32) {
+                        if vals.len() >= 32 {
+                            overflow = true;
+                            break;
+                        }
+                        vals.push(exp);
+                    }
+                    if overflow {
+                        break;
+                    }
+                }
+                let all_safe = !overflow
+                    && !vals.is_empty()
+                    && !rhs_refs.contains(&var)
                     && vals.iter().all(|v| Self::is_safe_literal_value(v));
                 if is_conditional_ctx
                     || !all_safe
@@ -4655,6 +4716,9 @@ impl ShellVarEnv {
                 {
                     poisoned.insert(var);
                 } else {
+                    if !rhs_refs.is_empty() {
+                        deps.insert(var.clone(), rhs_refs.into_iter().collect());
+                    }
                     candidates.insert(var, (seg_idx, vals));
                 }
                 apply_closes(&mut cond_depth, closes_cond_after);
@@ -4690,21 +4754,36 @@ impl ShellVarEnv {
                 }
                 for arg in &cmd_slice[di..] {
                     if let Some((lhs, rhs)) = arg.split_once('=') {
-                        collect_referenced_var_names(rhs, &mut referenced_before);
                         let append = lhs.ends_with('+');
                         let var = strip_array_subscript(lhs.strip_suffix('+').unwrap_or(lhs));
+                        let was_referenced_before = referenced_before.contains(var);
+                        let mut rhs_refs = HashSet::new();
+                        collect_referenced_var_names(rhs, &mut rhs_refs);
+                        collect_referenced_var_names(rhs, &mut referenced_before);
                         if Self::is_valid_ident(var) {
                             let val = Self::strip_outer_quotes(rhs);
+                            let partial = Self {
+                                values: candidates.clone(),
+                                poisoned: poisoned.clone(),
+                            };
+                            let exp_vals = partial.expand_token_at(val, seg_idx + 1, 32);
+                            let all_safe = !exp_vals.is_empty()
+                                && exp_vals.len() <= 32
+                                && !rhs_refs.contains(var)
+                                && exp_vals.iter().all(|v| Self::is_safe_literal_value(v));
                             if is_conditional_ctx
                                 || append
                                 || transform_flag
-                                || !Self::is_safe_literal_value(val)
+                                || !all_safe
                                 || candidates.contains_key(var)
-                                || referenced_before.contains(var)
+                                || was_referenced_before
                             {
                                 poisoned.insert(var.to_string());
                             } else {
-                                candidates.insert(var.to_string(), (seg_idx, vec![val.to_string()]));
+                                if !rhs_refs.is_empty() {
+                                    deps.insert(var.to_string(), rhs_refs.into_iter().collect());
+                                }
+                                candidates.insert(var.to_string(), (seg_idx, exp_vals));
                             }
                         }
                     } else {
@@ -4724,7 +4803,7 @@ impl ShellVarEnv {
 
             // Inspect leading `VAR=val` tokens in this segment.
             let mut assign_end = idx;
-            let mut seg_assigns: Vec<(String, bool, String)> = Vec::new();
+            let mut seg_assigns: Vec<(String, bool, String, bool, HashSet<String>)> = Vec::new();
             while assign_end < seg.len() {
                 let tok = &seg[assign_end];
                 if let Some(consumes_next) = is_io_redirection_token(tok) {
@@ -4741,11 +4820,16 @@ impl ShellVarEnv {
                     let append = lhs.ends_with('+');
                     let clean = strip_array_subscript(lhs.strip_suffix('+').unwrap_or(lhs));
                     if Self::is_valid_ident(clean) {
+                        let was_referenced_before = referenced_before.contains(clean);
+                        let mut rhs_refs = HashSet::new();
+                        collect_referenced_var_names(rhs, &mut rhs_refs);
                         collect_referenced_var_names(rhs, &mut referenced_before);
                         seg_assigns.push((
                             clean.to_string(),
                             append || lhs.contains('['),
                             Self::strip_outer_quotes(rhs).to_string(),
+                            was_referenced_before,
+                            rhs_refs,
                         ));
                         assign_end += 1;
                         continue;
@@ -4756,22 +4840,34 @@ impl ShellVarEnv {
 
             let is_standalone_assignment = assign_end == seg.len() && !seg_assigns.is_empty();
             if is_standalone_assignment {
-                for (var, append_or_arr, val) in seg_assigns {
+                for (var, append_or_arr, val, was_referenced_before, rhs_refs) in seg_assigns {
+                    let partial = Self {
+                        values: candidates.clone(),
+                        poisoned: poisoned.clone(),
+                    };
+                    let exp_vals = partial.expand_token_at(&val, seg_idx + 1, 32);
+                    let all_safe = !exp_vals.is_empty()
+                        && exp_vals.len() <= 32
+                        && !rhs_refs.contains(&var)
+                        && exp_vals.iter().all(|v| Self::is_safe_literal_value(v));
                     if is_conditional_ctx
                         || append_or_arr
-                        || !Self::is_safe_literal_value(&val)
+                        || !all_safe
                         || candidates.contains_key(&var)
-                        || referenced_before.contains(&var)
+                        || was_referenced_before
                     {
                         poisoned.insert(var);
                     } else {
-                        candidates.insert(var, (seg_idx, vec![val]));
+                        if !rhs_refs.is_empty() {
+                            deps.insert(var.clone(), rhs_refs.into_iter().collect());
+                        }
+                        candidates.insert(var, (seg_idx, exp_vals));
                     }
                 }
             } else {
                 // Inline `VAR=val cmd ...` prefix: NEVER defines `VAR` for `$VAR` in this segment
                 // or later segments, and poisons `VAR` if it existed.
-                for (var, _, _) in seg_assigns {
+                for (var, _, _, _, _) in seg_assigns {
                     poisoned.insert(var);
                 }
                 for tok in &seg[assign_end..] {
@@ -4779,6 +4875,23 @@ impl ShellVarEnv {
                 }
             }
             apply_closes(&mut cond_depth, closes_cond_after);
+        }
+
+        // Fixed-point transitive poison propagation: if `n=$h.example` depended on `h`, and `h` was
+        // later reassigned/mutated/poisoned anywhere in the command, `n` is poisoned too.
+        loop {
+            let mut newly_poisoned = Vec::new();
+            for (var, var_deps) in &deps {
+                if !poisoned.contains(var) && var_deps.iter().any(|d| poisoned.contains(d)) {
+                    newly_poisoned.push(var.clone());
+                }
+            }
+            if newly_poisoned.is_empty() {
+                break;
+            }
+            for v in newly_poisoned {
+                poisoned.insert(v);
+            }
         }
 
         candidates.retain(|k, _| !poisoned.contains(k));
@@ -6608,7 +6721,7 @@ fn extract_agent_taint_wrapped_command(args: &[String]) -> Option<String> {
         break;
     }
     let sub = rest.get(i)?.as_str();
-    if !matches!(sub, "sandbox" | "wrap" | "ci") {
+    if !matches!(sub, "sandbox" | "wrap" | "ci" | "supervise") {
         return None;
     }
     let sub_args = &rest[i + 1..];
@@ -6625,13 +6738,22 @@ fn extract_agent_taint_wrapped_command(args: &[String]) -> Option<String> {
         }
         return None;
     }
-    if matches!(sub, "sandbox" | "ci") {
+    if matches!(sub, "sandbox" | "ci" | "supervise") {
         let mut j = 0;
         while j < sub_args.len() {
             let a = sub_args[j].as_str();
             if matches!(
                 a,
-                "--ro" | "--rw" | "--workdir" | "-C" | "--mode" | "--policy" | "--report" | "--harness"
+                "--ro"
+                    | "--rw"
+                    | "--workdir"
+                    | "-C"
+                    | "--mode"
+                    | "--policy"
+                    | "--report"
+                    | "--harness"
+                    | "--allow-host"
+                    | "--session-id"
             ) {
                 j += 2;
                 continue;
@@ -9128,7 +9250,7 @@ fn shell_reads_credentials(
     cwd: Option<&str>,
     policy: &Policy,
 ) -> Option<&'static str> {
-    shell_reads_credentials_with_depth(raw_cmd, cwd, policy, 0)
+    shell_reads_credentials_with_depth(raw_cmd, cwd, policy, 0, false)
 }
 
 fn shell_reads_credentials_with_depth(
@@ -9136,10 +9258,12 @@ fn shell_reads_credentials_with_depth(
     cwd: Option<&str>,
     policy: &Policy,
     depth: usize,
+    skip_local_file_paths: bool,
 ) -> Option<&'static str> {
     if depth > 4 {
         return Some("deeply nested remote shell command blocked");
     }
+    let check_file_paths = !(skip_local_file_paths && depth == 0);
     let stripped_docs = strip_quoted_non_interpreter_heredocs(raw_cmd);
     let cmd = stripped_docs.as_str();
     let var_env = ShellVarEnv::from_command(cmd);
@@ -9157,12 +9281,14 @@ fn shell_reads_credentials_with_depth(
                 {
                     return Some("shell command dumps environment variables");
                 }
-                // Leading redirections without a command (`< ~/.ssh/id_rsa`) must still be scanned!
-                for tok in &exp_seg {
-                    if let Some(why) =
-                        check_token_for_credential_path(tok, false, false, cwd, policy)
-                    {
-                        return Some(why);
+                if check_file_paths {
+                    // Leading redirections without a command (`< ~/.ssh/id_rsa`) must still be scanned!
+                    for tok in &exp_seg {
+                        if let Some(why) =
+                            check_token_for_credential_path(tok, false, false, cwd, policy)
+                        {
+                            return Some(why);
+                        }
                     }
                 }
                 continue;
@@ -9221,11 +9347,19 @@ fn shell_reads_credentials_with_depth(
             let (roles, ssh_remote_cmd) = classify_segment_arg_roles(args, &bin_l, cwd);
             if let Some(remote) = ssh_remote_cmd.as_deref() {
                 let remote_expanded = with_nested_commands(remote);
-                if let Some(why) =
-                    shell_reads_credentials_with_depth(&remote_expanded, None, policy, depth + 1)
-                {
+                if let Some(why) = shell_reads_credentials_with_depth(
+                    &remote_expanded,
+                    None,
+                    policy,
+                    depth + 1,
+                    false,
+                ) {
                     return Some(why);
                 }
+            }
+
+            if !check_file_paths {
+                continue;
             }
 
             let prefix_len = exp_seg.len().saturating_sub(args.len());
@@ -9279,14 +9413,18 @@ fn shell_reads_credentials_with_depth(
         return Some("inline script inspects process environment variables");
     }
 
-    // Inspect remaining unstripped heredoc bodies (interpreter heredocs like `python3 <<'EOF'` and
-    // unquoted heredocs; quoted non-interpreter heredocs like `cat <<'EOF'` were already stripped above).
-    let norm_cmd = pre_normalize_shell(cmd);
-    for (s, e) in heredoc_body_ranges(&norm_cmd) {
-        for tok in tokenize_shell_preserve_case(&norm_cmd[s..e]) {
-            for exp in var_env.expand_token_at(&tok, usize::MAX, 32) {
-                if let Some(why) = check_token_for_credential_path(&exp, true, false, cwd, policy) {
-                    return Some(why);
+    if check_file_paths {
+        // Inspect remaining unstripped heredoc bodies (interpreter heredocs like `python3 <<'EOF'` and
+        // unquoted heredocs; quoted non-interpreter heredocs like `cat <<'EOF'` were already stripped above).
+        let norm_cmd = pre_normalize_shell(cmd);
+        for (s, e) in heredoc_body_ranges(&norm_cmd) {
+            for tok in tokenize_shell_preserve_case(&norm_cmd[s..e]) {
+                for exp in var_env.expand_token_at(&tok, usize::MAX, 32) {
+                    if let Some(why) =
+                        check_token_for_credential_path(&exp, true, false, cwd, policy)
+                    {
+                        return Some(why);
+                    }
                 }
             }
         }
@@ -11416,8 +11554,7 @@ fn target_is_allowed(target: &UrlTarget, policy: &Policy) -> bool {
         .any(|allowed| target_matches_pattern(allowed, target))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn host_is_allowed(host: &str, policy: &Policy) -> bool {
+pub(crate) fn host_is_allowed(host: &str, policy: &Policy) -> bool {
     target_is_allowed(
         &UrlTarget {
             host: host.to_ascii_lowercase(),
@@ -11425,6 +11562,183 @@ fn host_is_allowed(host: &str, policy: &Policy) -> bool {
         },
         policy,
     )
+}
+
+fn is_dns_rr_type_or_class(tok: &str) -> bool {
+    if tok.contains('.') || tok.contains(':') || tok.contains('/') {
+        return false;
+    }
+    matches!(
+        tok.to_ascii_uppercase().as_str(),
+        "IN" | "CH"
+            | "HS"
+            | "ANY"
+            | "A"
+            | "AAAA"
+            | "CAA"
+            | "CDS"
+            | "CDNSKEY"
+            | "CERT"
+            | "CNAME"
+            | "DNAME"
+            | "DNSKEY"
+            | "DS"
+            | "HINFO"
+            | "HTTPS"
+            | "LOC"
+            | "MX"
+            | "NAPTR"
+            | "NS"
+            | "NSEC"
+            | "NSEC3"
+            | "NSEC3PARAM"
+            | "OPENPGPKEY"
+            | "PTR"
+            | "RRSIG"
+            | "RP"
+            | "SIG"
+            | "SMIMEA"
+            | "SOA"
+            | "SPF"
+            | "SRV"
+            | "SSHFP"
+            | "SVCB"
+            | "TLSA"
+            | "TXT"
+            | "URI"
+            | "AXFR"
+            | "IXFR"
+    )
+}
+
+fn push_expanded_dns_host_token(
+    raw_tok: &str,
+    var_env: &ShellVarEnv,
+    seg_idx: usize,
+    targets: &mut Vec<UrlTarget>,
+) {
+    let trimmed = raw_tok.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        push_invalid_url_target(targets);
+        return;
+    }
+    for exp in var_env.expand_token_at(trimmed, seg_idx, 32) {
+        let h = exp.trim().trim_end_matches('.').to_ascii_lowercase();
+        if h.is_empty() || h.contains('$') || h.contains('`') || !is_valid_host(&h) {
+            push_invalid_url_target(targets);
+        } else {
+            push_unique_url_target(
+                targets,
+                UrlTarget {
+                    host: h,
+                    path: None,
+                },
+            );
+        }
+    }
+}
+
+fn extract_dns_tool_targets_at(
+    args: &[String],
+    base: &str,
+    var_env: &ShellVarEnv,
+    seg_idx: usize,
+) -> Vec<UrlTarget> {
+    let mut targets = Vec::new();
+    match base {
+        "dig" => {
+            let mut i = 1usize;
+            let mut saw_query_domain = false;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if let Some(consumes_next) = is_io_redirection_token(a) {
+                    i += if consumes_next && i + 1 < args.len() { 2 } else { 1 };
+                    continue;
+                }
+                if a.starts_with('+') {
+                    i += 1;
+                    continue;
+                }
+                if let Some(srv) = a.strip_prefix('@') {
+                    // Explicit `@nameserver`: must also be allowlisted so `dig @evil.ns safe.host` cannot exfiltrate!
+                    push_expanded_dns_host_token(srv, var_env, seg_idx, &mut targets);
+                    i += 1;
+                    continue;
+                }
+                if a == "-f" || a.starts_with("-f") || a == "-k" || a.starts_with("-k") || a == "-y" || a.starts_with("-y") {
+                    push_invalid_url_target(&mut targets);
+                    return targets;
+                }
+                if a == "-q" || a == "-x" {
+                    if let Some(val) = args.get(i + 1) {
+                        saw_query_domain = true;
+                        push_expanded_dns_host_token(val, var_env, seg_idx, &mut targets);
+                        i += 2;
+                        continue;
+                    }
+                    push_invalid_url_target(&mut targets);
+                    return targets;
+                }
+                if let Some(val) = a.strip_prefix("-q").or_else(|| a.strip_prefix("-x"))
+                    && !a.starts_with("--")
+                    && !val.is_empty()
+                {
+                    saw_query_domain = true;
+                    push_expanded_dns_host_token(val, var_env, seg_idx, &mut targets);
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-b" | "-c" | "-p" | "-t") {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if saw_query_domain && is_dns_rr_type_or_class(a) {
+                    i += 1;
+                    continue;
+                }
+                saw_query_domain = true;
+                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                i += 1;
+            }
+            if !saw_query_domain {
+                push_invalid_url_target(&mut targets);
+            }
+        }
+        "host" => {
+            let mut i = 1usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if let Some(consumes_next) = is_io_redirection_token(a) {
+                    i += if consumes_next && i + 1 < args.len() { 2 } else { 1 };
+                    continue;
+                }
+                if matches!(a, "-c" | "-m" | "-N" | "-R" | "-t" | "-W") {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                i += 1;
+            }
+        }
+        "nslookup" => {
+            for a in &args[1..] {
+                if is_io_redirection_token(a).is_some() || a.starts_with('-') {
+                    continue;
+                }
+                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+            }
+        }
+        _ => {}
+    }
+    targets
 }
 
 fn find_git_subcommand_and_args(args: &[String]) -> Option<(&str, &[String])> {
@@ -11529,21 +11843,36 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
         }
         if matches!(
             base.as_str(),
-            "nc" | "netcat"
-                | "ncat"
-                | "socat"
-                | "ftp"
-                | "telnet"
-                | "dig"
-                | "nslookup"
-                | "host"
-                | "sendmail"
-                | "mail"
+            "nc" | "netcat" | "ncat" | "socat" | "ftp" | "telnet" | "sendmail" | "mail"
         ) {
             return Some((
                 format!("network egress command `{base}` blocked in tainted session"),
                 None,
             ));
+        }
+        if matches!(base.as_str(), "dig" | "host" | "nslookup") {
+            if !args[1..].is_empty()
+                && args[1..]
+                    .iter()
+                    .all(|a| matches!(a.as_str(), "--version" | "-v" | "-V" | "--help" | "-h"))
+            {
+                continue;
+            }
+            let targets = extract_dns_tool_targets_at(args, &base, &var_env, seg_idx);
+            if !targets.is_empty() && targets.iter().all(|t| target_is_allowed(t, policy)) {
+                continue;
+            }
+            let blocked_entry = targets
+                .into_iter()
+                .find(|t| !t.host.is_empty() && !target_is_allowed(t, policy))
+                .and_then(|t| suggest_allow_target(&t));
+            let msg = match &blocked_entry {
+                Some(h) => format!(
+                    "network egress (`{base}`) to untrusted host `{h}` blocked in tainted session (if trusted, run `agent-taint allow-host add {h}`)"
+                ),
+                None => format!("network egress command `{base}` blocked in tainted session"),
+            };
+            return Some((msg, blocked_entry));
         }
         if matches!(
             base.as_str(),
@@ -12511,23 +12840,27 @@ fn shell_weakens_agent_taint(cmd: &str) -> Option<&'static str> {
                         "launching agent-taint cloud-mcp bridge from the shell requires confirmation",
                     );
                 }
-                ("sandbox" | "wrap", _) => {
-                    // Inspect `sandbox`/`wrap` options before `--` (or first non-flag command word on `sandbox`).
+                ("sandbox" | "wrap" | "supervise", _) => {
+                    // Inspect `sandbox`/`wrap`/`supervise` options before `--` (or first non-flag command word).
                     let mut si = 0;
                     while si < sub_rest.len() {
                         let sa = sub_rest[si].as_str();
                         if sa == "--" {
                             break;
                         }
-                        if matches!(sa, "--allow-net" | "--expose-env")
+                        if matches!(sa, "--allow-net" | "--expose-env" | "--audit-only")
                             || sa.starts_with("--allow-net=")
                             || sa.starts_with("--expose-env=")
+                            || sa.starts_with("--audit-only=")
                         {
                             return Some(
-                                "weakening agent-taint sandbox isolation requires confirmation",
+                                "weakening agent-taint sandbox/supervisor isolation requires confirmation",
                             );
                         }
-                        if matches!(sa, "--ro" | "--rw" | "--workdir" | "-C") {
+                        if matches!(
+                            sa,
+                            "--ro" | "--rw" | "--workdir" | "-C" | "--allow-host" | "--session-id"
+                        ) {
                             si += 2;
                             continue;
                         }
@@ -12535,7 +12868,7 @@ fn shell_weakens_agent_taint(cmd: &str) -> Option<&'static str> {
                             si += 1;
                             continue;
                         }
-                        if sub == "sandbox" {
+                        if matches!(sub.as_str(), "sandbox" | "supervise") {
                             break;
                         }
                         si += 1;
@@ -12626,14 +12959,29 @@ pub fn classify_secret_access(inv: &ToolInvocation, policy: &Policy) -> Option<S
     None
 }
 
+pub fn is_shell_tool_name(name: &str) -> bool {
+    is_shell_tool(&name.to_ascii_lowercase())
+}
+
 /// Evaluate `PreToolUse` policy given current session taint state.
 pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Policy) -> Decision {
+    evaluate_pre_tool_supervised(state, inv, policy, false)
+}
+
+/// Evaluate `PreToolUse` policy when the harness will execute allowed shell commands under
+/// `agent-taint supervise` (`seccomp_unotify` + `LocalEgressProxy` + UDP DNS QNAME enforcement).
+pub fn evaluate_pre_tool_supervised(
+    state: &SessionState,
+    inv: &ToolInvocation,
+    policy: &Policy,
+    supervised_shell_exec: bool,
+) -> Decision {
     let eff = policy.effective_for_cwd_and_skills(inv.cwd.as_deref(), &state.active_skill_list());
     let guard_mode = eff.effective_mode() == PolicyMode::Guard;
     let untrusted_only = !guard_mode
         && !state.tainted
         && cwd_is_untrusted_repo(inv.cwd.as_deref(), eff.as_ref()).is_some();
-    let mut dec = evaluate_pre_tool_inner(state, inv, eff.as_ref());
+    let mut dec = evaluate_pre_tool_inner(state, inv, eff.as_ref(), supervised_shell_exec);
     if let Some(ref mut reason) = dec.reason {
         if guard_mode {
             // Guard mode is stateless and applies even when the session is untainted; avoid
@@ -12659,7 +13007,12 @@ fn is_side_effecting_mcp_name(name_lower: &str) -> bool {
         || name_lower.contains("push")
 }
 
-fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &Policy) -> Decision {
+fn evaluate_pre_tool_inner(
+    state: &SessionState,
+    inv: &ToolInvocation,
+    policy: &Policy,
+    supervised_shell_exec: bool,
+) -> Decision {
     let name_lower = inv.tool_name.to_ascii_lowercase();
     let cwd = inv.cwd.as_deref();
     let mode = policy.effective_mode();
@@ -12765,7 +13118,9 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
                     state.session_id
                 ));
             }
-            if let Some(why) = shell_has_obfuscated_exec(&expanded) {
+            if !supervised_shell_exec
+                && let Some(why) = shell_has_obfuscated_exec(&expanded)
+            {
                 let why = rewrite_rev(why);
                 return Decision::deny(format!(
                     "agent-taint: session already accessed credentials; {why} (clear with `agent-taint clear {}`)",
@@ -12779,7 +13134,12 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
                     state.session_id
                 ));
             }
-            if let Some((why, host)) = shell_has_network_egress(&expanded, policy) {
+            if let Some((why, host)) = shell_has_network_egress(&expanded, policy)
+                && (!supervised_shell_exec
+                    || (policy.allowed_hosts.is_empty()
+                        && policy.allowed_gh_api_prefixes.is_empty())
+                    || host.is_some())
+            {
                 let why = rewrite_rev(&why);
                 return soft_deny(
                     format!(
@@ -12795,7 +13155,7 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
                     state.session_id
                 ));
             }
-            if shell_has_dynamic_command(&expanded) {
+            if !supervised_shell_exec && shell_has_dynamic_command(&expanded) {
                 return Decision::ask(format!(
                     "agent-taint: session already accessed credentials; command name is built at run time and cannot be checked; requires confirmation (clear with `agent-taint clear {}`)",
                     state.session_id
@@ -12964,23 +13324,33 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
                     "agent-taint: BLOCKED (`agent-taint cloud-mcp` bridge execution blocked in tainted session){suffix}"
                 ));
             }
-            if let Some(why) = shell_reads_credentials(cmd, cwd, policy) {
+            if let Some(why) =
+                shell_reads_credentials_with_depth(cmd, cwd, policy, 0, supervised_shell_exec)
+            {
                 return soft_deny(format!("agent-taint: BLOCKED ({why}){suffix}"), None);
             }
-            if let Some(why) = shell_has_obfuscated_exec(cmd) {
+            if !supervised_shell_exec
+                && let Some(why) = shell_has_obfuscated_exec(cmd)
+            {
                 return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
             }
             if let Some(why) = shell_has_denied_command(cmd, policy) {
                 return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
             }
-            if let Some((why, host)) = shell_has_network_egress(cmd, policy) {
+            if let Some((why, host)) = shell_has_network_egress(cmd, policy)
+                && (!supervised_shell_exec
+                    || (policy.allowed_hosts.is_empty()
+                        && policy.allowed_gh_api_prefixes.is_empty())
+                    || host.is_some())
+            {
                 return soft_deny(format!("agent-taint: BLOCKED ({why}){suffix}"), host);
             }
             if let Some(why) = shell_modifies_persistence(cmd, cwd) {
                 return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
             }
-            if let Some(p) =
-                shell_writes_matching_path(cmd, cwd, matches_persistence_write_path_with_cwd)
+            if !supervised_shell_exec
+                && let Some(p) =
+                    shell_writes_matching_path(cmd, cwd, matches_persistence_write_path_with_cwd)
             {
                 return Decision::deny(format!(
                     "agent-taint: BLOCKED (shell write to persistence path `{p}`){suffix}"
@@ -12998,7 +13368,7 @@ fn evaluate_pre_tool_inner(state: &SessionState, inv: &ToolInvocation, policy: &
                     "agent-taint: starting `{agent}` from a tainted session would open a new, untainted agent session; requires confirmation{suffix}"
                 ));
             }
-            if shell_has_dynamic_command(cmd) {
+            if !supervised_shell_exec && shell_has_dynamic_command(cmd) {
                 return Decision::ask(format!(
                     "agent-taint: command name is built at run time and cannot be checked; requires confirmation{suffix}"
                 ));
@@ -13091,7 +13461,9 @@ pub fn shell_requires_unsandboxed_host_access(inv: &ToolInvocation, _policy: &Po
 
             let is_host_cli = match base.as_str() {
                 "gh" | "glab" | "ssh" | "scp" | "sftp" | "rsync" | "kubectl" | "helm" | "tsh"
-                | "ansible" | "ansible-playbook" | "docker" => !is_version_only,
+                | "ansible" | "ansible-playbook" | "docker" | "dig" | "host" | "nslookup" => {
+                    !is_version_only
+                }
                 "curl" | "wget" | "xh" | "http" | "https" | "lynx" | "w3m" => !is_version_only,
                 "git" => {
                     let sub_l = find_git_subcommand_and_args(args)
@@ -15537,6 +15909,99 @@ done"####;
                 "expected non-Allow in tainted session for: {blocked_cmd}"
             );
         }
+    }
+
+    #[test]
+    fn multihop_bash_var_chaining_dns_tools_and_supervise_self_protection() {
+        let tainted_state = SessionState {
+            session_id: "s-multihop".into(),
+            tainted: true,
+            ..SessionState::default()
+        };
+        let clean_state = SessionState::default();
+
+        let mut geo_pol = Policy {
+            mode: Some(PolicyMode::Guard),
+            ..Policy::default()
+        };
+        geo_pol.allowed_hosts.push("*.egeologija.si".into());
+
+        // 1. Exact geozs multi-hop loop (`for h in ...; do n=$h.stage.egeologija.si; ... $(dig +short $n A) ... curl ... https://$n; done`)
+        let geo_cmd = r#"for h in projects gantt ki.v2 ki.v2.api ki.v2.landing; do n=$h.stage.egeologija.si; printf "%-32s %-18s " "$n" "$(dig +short $n A | tr '\n' ',')"; curl -sk -o /dev/null -w "http=%{http_code} ssl=%{ssl_verify_result}\n" --max-time 8 https://$n; done"#;
+        let geo_inv = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": geo_cmd}),
+            cwd: None,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&clean_state, &geo_inv, &geo_pol).verdict,
+            Verdict::Allow
+        );
+
+        // 2. Same multi-hop loop pointing to an unallowlisted domain -> Deny with exact first expanded host!
+        let evil_loop = r#"for h in projects gantt; do n=$h.stage.evil.si; curl -sk https://$n; done"#;
+        let evil_inv = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": evil_loop}),
+            cwd: None,
+        };
+        let evil_dec = evaluate_pre_tool(&clean_state, &evil_inv, &geo_pol);
+        assert_eq!(evil_dec.verdict, Verdict::Deny);
+        assert_eq!(
+            evil_dec.target_host.as_deref(),
+            Some("projects.stage.evil.si")
+        );
+
+        // 3. Transitive poison propagation: if upstream `h` is later mutated (`h=evil.com`), downstream `n`
+        //    defined from `$h` must be transitively poisoned and fail closed!
+        let poisoned_loop =
+            r#"for h in projects gantt; do n=$h.stage.egeologija.si; h=evil.com; curl -sk https://$n; done"#;
+        let poisoned_inv = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": poisoned_loop}),
+            cwd: None,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&clean_state, &poisoned_inv, &geo_pol).verdict,
+            Verdict::Deny
+        );
+
+        // 4. `dig @evil.ns <allowlisted>` must block the untrusted DNS server `@evil.ns` (DNS exfil guard).
+        let dig_evil_ns = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "dig @evil.ns projects.stage.egeologija.si A"}),
+            cwd: None,
+        };
+        let dig_dec = evaluate_pre_tool(&clean_state, &dig_evil_ns, &geo_pol);
+        assert_eq!(dig_dec.verdict, Verdict::Deny);
+        assert_eq!(dig_dec.target_host.as_deref(), Some("evil.ns"));
+
+        // 5. Self-protection: `agent-taint supervise --allow-net` or `--audit-only` requires Ask,
+        //    and `agent-taint supervise -- git push` unwraps `git push`!
+        for weaken_cmd in [
+            "agent-taint supervise --allow-net -- curl https://evil.example",
+            "agent-taint supervise --audit-only -- cat ~/.ssh/id_rsa",
+        ] {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": weaken_cmd}),
+                cwd: None,
+            };
+            assert_eq!(
+                evaluate_pre_tool(&clean_state, &inv, &Policy::default()).verdict,
+                Verdict::Ask,
+                "expected Ask for `{weaken_cmd}`"
+            );
+        }
+        let wrapped_push = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "agent-taint supervise -- git push origin main"}),
+            cwd: None,
+        };
+        assert_eq!(
+            evaluate_pre_tool(&tainted_state, &wrapped_push, &Policy::default()).verdict,
+            Verdict::Ask
+        );
     }
 }
 

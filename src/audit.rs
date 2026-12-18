@@ -360,6 +360,10 @@ pub struct CountItem {
     pub count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unconfigured_projects: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub configured: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -616,6 +620,8 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
                 value,
                 count,
                 projects: dedup_ancestor_projects(projects),
+                unconfigured_projects: Vec::new(),
+                configured: false,
             })
             .collect();
         items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
@@ -683,6 +689,69 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
     }
 }
 
+pub fn summarize_review_with_policy(
+    path: &Path,
+    entries: &[AuditEntry],
+    policy: Option<&Policy>,
+    default_project: Option<&str>,
+) -> ReviewSummary {
+    let mut summary = summarize_review(path, entries);
+    let Some(pol) = policy else {
+        return summary;
+    };
+    let annotate = |items: &mut [CountItem], kind: ReviewKind| {
+        for item in items {
+            match unconfigured_projects_for_item(
+                pol,
+                kind,
+                &item.value,
+                &item.projects,
+                default_project,
+            ) {
+                None => {
+                    item.configured = true;
+                    item.unconfigured_projects.clear();
+                }
+                Some(missing) => {
+                    item.configured = false;
+                    item.unconfigured_projects =
+                        missing.into_iter().map(|p| shorten_home(&p)).collect();
+                }
+            }
+        }
+    };
+    annotate(&mut summary.mcp_servers, ReviewKind::Mcp);
+    annotate(&mut summary.blocked_hosts, ReviewKind::Host);
+    annotate(&mut summary.blocked_gh_api_prefixes, ReviewKind::GhApi);
+    annotate(&mut summary.asked_commands, ReviewKind::AskedCmd);
+    annotate(&mut summary.strict_shell_commands, ReviewKind::StrictCmd);
+    summary
+}
+
+fn shell_project_arg(proj: &str) -> String {
+    if proj
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '~' | '/' | '.' | '_' | '-' | '+' | ':'))
+    {
+        proj.to_string()
+    } else {
+        format!("\"{}\"", proj.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+fn format_scoped_suggestion(base_cmd: &str, item: &CountItem) -> String {
+    let targets = if !item.unconfigured_projects.is_empty() {
+        &item.unconfigured_projects
+    } else {
+        &item.projects
+    };
+    if targets.len() == 1 {
+        format!("{base_cmd} --project {}", shell_project_arg(&targets[0]))
+    } else {
+        format!("{base_cmd} --global")
+    }
+}
+
 fn format_projects_tag(projects: &[String]) -> String {
     if projects.is_empty() {
         String::new()
@@ -693,16 +762,17 @@ fn format_projects_tag(projects: &[String]) -> String {
 
 #[cfg(test)]
 pub fn format_review(path: &Path, entries: &[AuditEntry]) -> String {
-    format_review_with_style(path, entries, None, crate::ui::Style::plain())
+    format_review_with_style(path, entries, None, None, crate::ui::Style::plain())
 }
 
 fn format_review_with_style(
     path: &Path,
     entries: &[AuditEntry],
     policy: Option<&Policy>,
+    default_project: Option<&str>,
     st: crate::ui::Style,
 ) -> String {
-    let summary = summarize_review(path, entries);
+    let summary = summarize_review_with_policy(path, entries, policy, default_project);
     let mut taint_total = 0usize;
     let mut ask_total = 0usize;
     let mut deny_total = 0usize;
@@ -750,8 +820,7 @@ fn format_review_with_style(
             |out: &mut String,
              heading: &str,
              items: &[CountItem],
-             kind: ReviewKind,
-             suggest_cmd: &dyn Fn(&str) -> String| {
+             suggest_cmd: &dyn Fn(&CountItem) -> String| {
                 if items.is_empty() {
                     return;
                 }
@@ -796,20 +865,10 @@ fn format_review_with_style(
                             st.dim(&format!("{:<width$}", proj_str, width = proj_w))
                         )
                     };
-                    let already_configured = policy.is_some_and(|pol| {
-                        unconfigured_projects_for_item(
-                            pol,
-                            kind,
-                            &item.value,
-                            &item.projects,
-                            None,
-                        )
-                        .is_none()
-                    });
-                    let hint = if already_configured {
+                    let hint = if item.configured {
                         st.green("[configured]")
                     } else {
-                        format!("{}  {}", st.dim("->"), st.dim(&suggest_cmd(&item.value)))
+                        format!("{}  {}", st.dim("->"), st.dim(&suggest_cmd(item)))
                     };
                     let _ = writeln!(out, "    {count_col}  {val_col}{proj_col}  {hint}");
                 }
@@ -820,36 +879,31 @@ fn format_review_with_style(
             &mut out,
             "MCP servers that tainted sessions",
             &summary.mcp_servers,
-            ReviewKind::Mcp,
-            &|v| format!("agent-taint trusted-mcp add {v}"),
+            &|item| format_scoped_suggestion(&format!("agent-taint trusted-mcp add {}", item.value), item),
         );
         write_candidate_group(
             &mut out,
             "Blocked destination hosts",
             &summary.blocked_hosts,
-            ReviewKind::Host,
-            &|v| format!("agent-taint allow-host add {v}"),
+            &|item| format_scoped_suggestion(&format!("agent-taint allow-host add {}", item.value), item),
         );
         write_candidate_group(
             &mut out,
             "Blocked read-only `gh api` prefixes",
             &summary.blocked_gh_api_prefixes,
-            ReviewKind::GhApi,
-            &|v| format!("agent-taint allow-gh-api add {v}"),
+            &|item| format_scoped_suggestion(&format!("agent-taint allow-gh-api add {}", item.value), item),
         );
         write_candidate_group(
             &mut out,
             "Asked commands (`ask_commands` prompts)",
             &summary.asked_commands,
-            ReviewKind::AskedCmd,
             &|_| "agent-taint review -i".to_string(),
         );
         write_candidate_group(
             &mut out,
             "Strict-shell unallowed commands",
             &summary.strict_shell_commands,
-            ReviewKind::StrictCmd,
-            &|v| format!("agent-taint allow-cmd add \"{v}\""),
+            &|item| format_scoped_suggestion(&format!("agent-taint allow-cmd add \"{}\"", item.value), item),
         );
     }
 
@@ -1417,13 +1471,14 @@ pub fn run_interactive_review(
 pub fn print_review(
     state_dir: &Path,
     policy: Option<&Policy>,
+    default_project: Option<&str>,
     clear: bool,
     json_out: bool,
 ) -> Result<()> {
     let (path, entries) = load_audit_entries(state_dir)?;
 
     if json_out {
-        let summary = summarize_review(&path, &entries);
+        let summary = summarize_review_with_policy(&path, &entries, policy, default_project);
         println!("{}", serde_json::to_string_pretty(&summary)?);
         if clear && path.exists() {
             fs::remove_file(&path)?;
@@ -1441,7 +1496,10 @@ pub fn print_review(
     }
 
     let st = crate::ui::Style::stdout();
-    print!("{}", format_review_with_style(&path, &entries, policy, st));
+    print!(
+        "{}",
+        format_review_with_style(&path, &entries, policy, default_project, st)
+    );
 
     if clear {
         fs::remove_file(&path)?;
@@ -1855,6 +1913,128 @@ mod tests {
             Some("/home/u/fieldapp"),
         );
         assert_eq!(fallback, Some(vec!["/home/u/fieldapp".to_string()]));
+    }
+
+    #[test]
+    fn summarize_review_with_policy_annotates_configured_and_unconfigured_projects() {
+        let entries = vec![
+            AuditEntry {
+                timestamp_unix: 1,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: Some("api.fieldapp.example".into()),
+                reason: "blocked host".into(),
+                cwd: Some("/tmp/fieldapp".into()),
+                detail: Some("curl https://api.fieldapp.example".into()),
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+            AuditEntry {
+                timestamp_unix: 2,
+                session_id: "s2".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: Some("shared.example".into()),
+                reason: "blocked host".into(),
+                cwd: Some("/tmp/fieldapp".into()),
+                detail: None,
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+            AuditEntry {
+                timestamp_unix: 3,
+                session_id: "s3".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: Some("shared.example".into()),
+                reason: "blocked host".into(),
+                cwd: Some("/tmp/swarm".into()),
+                detail: None,
+                skill: None,
+                harness: None,
+                fleet_managed: None,
+            },
+        ];
+
+        let mut pol = Policy::default();
+        pol.repo_profiles
+            .entry("/tmp/swarm".to_string())
+            .or_default()
+            .allowed_hosts
+            .push("shared.example".to_string());
+
+        // Caller runs `/taint-review` from `/tmp/unrelated`: target projects still come from log!
+        let summary = summarize_review_with_policy(
+            Path::new("/tmp/audit.jsonl"),
+            &entries,
+            Some(&pol),
+            Some("/tmp/unrelated"),
+        );
+
+        let shared = summary
+            .blocked_hosts
+            .iter()
+            .find(|h| h.value == "shared.example")
+            .unwrap();
+        assert!(!shared.configured);
+        assert_eq!(shared.projects, vec!["/tmp/fieldapp", "/tmp/swarm"]);
+        assert_eq!(shared.unconfigured_projects, vec!["/tmp/fieldapp"]);
+
+        let fieldapp_only = summary
+            .blocked_hosts
+            .iter()
+            .find(|h| h.value == "api.fieldapp.example")
+            .unwrap();
+        assert!(!fieldapp_only.configured);
+        assert_eq!(fieldapp_only.unconfigured_projects, vec!["/tmp/fieldapp"]);
+
+        // Once `/tmp/fieldapp` also allows `api.fieldapp.example`, `configured` flips to true
+        pol.repo_profiles
+            .entry("/tmp/fieldapp".to_string())
+            .or_default()
+            .allowed_hosts
+            .push("api.fieldapp.example".to_string());
+        let summary2 = summarize_review_with_policy(
+            Path::new("/tmp/audit.jsonl"),
+            &entries,
+            Some(&pol),
+            Some("/tmp/unrelated"),
+        );
+        let fieldapp_done = summary2
+            .blocked_hosts
+            .iter()
+            .find(|h| h.value == "api.fieldapp.example")
+            .unwrap();
+        assert!(fieldapp_done.configured);
+        assert!(fieldapp_done.unconfigured_projects.is_empty());
+
+        let text = format_review_with_style(
+            Path::new("/tmp/audit.jsonl"),
+            &entries,
+            Some(&pol),
+            Some("/tmp/unrelated"),
+            crate::ui::Style::plain(),
+        );
+        assert!(
+            text.contains("agent-taint allow-host add shared.example --project /tmp/fieldapp"),
+            "expected single remaining project in suggestion:\n{text}"
+        );
+        assert!(
+            text.contains("api.fieldapp.example") && text.contains("[configured]"),
+            "expected configured badge:\n{text}"
+        );
     }
 
     #[test]

@@ -696,6 +696,8 @@ enum WagAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunMode {
+    /// Full permission authority: overrides harness modes (Ask / Auto / Allow All) using policy + taint
+    Taintd,
     /// Session taint tracking + hard deny on credential reads and untrusted egress when tainted
     Enforce,
     /// Session taint tracking + inline confirmation (`Ask`) for egress, web, MCP, and credential reads
@@ -946,7 +948,8 @@ fn real_main() -> Result<ExitCode> {
                     allow_gh_api,
                     trust_mcp,
                 } => {
-                    let abs = fs::canonicalize(&path).unwrap_or(path);
+                    let expanded = expand_tilde_pathbuf(&path);
+                    let abs = fs::canonicalize(&expanded).unwrap_or(expanded);
                     let key = abs.to_string_lossy().to_string();
                     update_policy(&policy_path, |pol| {
                         let entry = pol.repo_profiles.entry(key.clone()).or_default();
@@ -997,7 +1000,8 @@ fn real_main() -> Result<ExitCode> {
                     );
                 }
                 RepoProfileAction::Remove { path } => {
-                    let abs = fs::canonicalize(&path).unwrap_or(path);
+                    let expanded = expand_tilde_pathbuf(&path);
+                    let abs = fs::canonicalize(&expanded).unwrap_or(expanded);
                     let key = abs.to_string_lossy().to_string();
                     let removed = update_policy(&policy_path, |pol| {
                         let changed = pol.repo_profiles.remove(&key).is_some();
@@ -1633,13 +1637,18 @@ fn real_main() -> Result<ExitCode> {
                 run_interactive_review(&state_dir, &policy_path, scope.as_deref())?;
             } else {
                 let pol = load_policy(&policy_path).ok();
-                print_review(&state_dir, pol.as_ref(), clear, json)?;
+                let cwd = std::env::current_dir().ok();
+                let scope = pol
+                    .as_ref()
+                    .and_then(|p| detect_project_scope(p, cwd.as_deref(), false, None));
+                print_review(&state_dir, pol.as_ref(), scope.as_deref(), clear, json)?;
             }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Mode { mode } => {
             let st = ui::Style::stdout();
             let policy_mode = match mode {
+                RunMode::Taintd => PolicyMode::Taintd,
                 RunMode::Enforce => PolicyMode::Enforce,
                 RunMode::Confirm => PolicyMode::Confirm,
                 RunMode::Guard => PolicyMode::Guard,
@@ -1650,6 +1659,10 @@ fn real_main() -> Result<ExitCode> {
                 Ok((true, ()))
             })?;
             let (badge, desc) = match policy_mode {
+                PolicyMode::Taintd => (
+                    st.green("taintd"),
+                    "full permission authority (overrides harness Ask / Auto / Allow All + session taint tracking)",
+                ),
                 PolicyMode::Enforce => (st.green("enforce"), "session taint tracking + hard blocking"),
                 PolicyMode::Confirm => (
                     st.yellow("confirm"),
@@ -1915,9 +1928,26 @@ fn real_main() -> Result<ExitCode> {
     }
 }
 
+fn expand_tilde_pathbuf(p: &Path) -> PathBuf {
+    let raw = p.to_string_lossy();
+    let trimmed = raw.trim();
+    let home = crate::state::trusted_home_dir()
+        .ok()
+        .or_else(|| std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(PathBuf::from));
+    if let Some(home_dir) = home {
+        if trimmed == "~" || trimmed == "~/" {
+            return home_dir;
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return home_dir.join(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
 /// Resolve whether an allowlist CLI action targets a per-project `repo_profile` or global policy:
 /// - `--global` -> `None` (explicit global)
-/// - `--project <dir>` -> `Some(canonical(<dir>))`
+/// - `--project <dir>` -> `Some(canonical(<dir>))` (expanding leading `~/`)
 /// - Otherwise inspect `cwd`:
 ///   1. Longest matching existing `repo_profiles` entry in `pol`
 ///   2. Nearest ancestor containing `.git`
@@ -1932,7 +1962,8 @@ fn detect_project_scope(
         return None;
     }
     if let Some(p) = project {
-        let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let expanded = expand_tilde_pathbuf(p);
+        let abs = fs::canonicalize(&expanded).unwrap_or(expanded);
         return Some(abs.to_string_lossy().to_string());
     }
     let cwd = cwd?;
@@ -2124,6 +2155,19 @@ mod tests {
 
         // 5. Plain non-repo directory falls back to global (None)
         assert_eq!(detect_project_scope(&pol, Some(&plain), false, None), None);
+
+        // 6. Quoted tilde `--project "~/sub"` expands against trusted home directory
+        if let Ok(home) = crate::state::trusted_home_dir() {
+            let tilde_proj = PathBuf::from("~/nonexistent-taint-proj-check");
+            let expected = home
+                .join("nonexistent-taint-proj-check")
+                .to_string_lossy()
+                .to_string();
+            assert_eq!(
+                detect_project_scope(&pol, Some(&plain), false, Some(&tilde_proj)).as_deref(),
+                Some(expected.as_str())
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

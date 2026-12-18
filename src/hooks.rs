@@ -9,7 +9,7 @@ use crate::audit::{record_block, record_taint, summarize_invocation_detail};
 use crate::policy::{
     Policy, PolicyMode, ResolvedPolicy, ToolInvocation, Verdict, classify_secret_access,
     cwd_is_untrusted_repo, evaluate_pre_tool, evaluate_pre_tool_supervised, is_shell_tool_name,
-    load_policy_for_context, mcp_server_name,
+    is_write_tool_name, load_policy_for_context, mcp_server_name,
 };
 use crate::state::{TaintEvent, load_session, lock_session, now_unix, save_session};
 
@@ -937,7 +937,10 @@ pub fn run_hook(
                 let _ = save_session(state_dir, &state);
             }
             if let Some(reason) = newly_tainted_reason
-                && matches!(post_mode, PolicyMode::Enforce | PolicyMode::Confirm)
+                && matches!(
+                    post_mode,
+                    PolicyMode::Taintd | PolicyMode::Enforce | PolicyMode::Confirm
+                )
             {
                 return emit_post_taint_notice(harness, &inv.tool_name, &reason);
             }
@@ -970,7 +973,13 @@ pub fn run_hook(
             );
             let eff_mode = eff.effective_mode();
             let is_guard_mode = eff_mode == PolicyMode::Guard;
+            let is_taintd_mode = eff_mode == PolicyMode::Taintd;
             let is_eff_audit = eff_mode == PolicyMode::Audit;
+            let harness_plan_mode = payload
+                .get("permission_mode")
+                .or_else(|| payload.get("permissionMode"))
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("plan"));
             let in_untrusted_repo =
                 cwd_is_untrusted_repo(inv.cwd.as_deref(), eff.as_ref()).is_some();
             let stateful_taint = !is_guard_mode && state.tainted;
@@ -1001,7 +1010,11 @@ pub fn run_hook(
                 && crate::supervise::is_supported()
                 && !is_audit_only
                 && !is_eff_audit
-                && (in_untrusted_repo || is_guard_mode || stateful_taint || stateful_secrets);
+                && (in_untrusted_repo
+                    || is_guard_mode
+                    || is_taintd_mode
+                    || stateful_taint
+                    || stateful_secrets);
 
             let mut decision = if should_supervise {
                 evaluate_pre_tool_supervised(&state, &inv, policy, true)
@@ -1148,14 +1161,22 @@ pub fn run_hook(
                             "tainted session"
                         } else if stateful_secrets {
                             "session accessed credentials"
+                        } else if is_taintd_mode {
+                            "taintd mode"
                         } else {
                             "guard mode"
                         };
-                        if should_sandbox {
+                        let defer_for_plan = harness_plan_mode
+                            && (is_write_tool_name(&inv.tool_name)
+                                || is_shell_tool_name(&inv.tool_name));
+                        let mut emitted = false;
+                        if should_sandbox && !defer_for_plan {
                             if let Some(out) = build_claude_sandbox_rewrite_with_reason(&inv, why) {
                                 println!("{out}");
+                                emitted = true;
                             }
                         } else if should_supervise
+                            && !defer_for_plan
                             && let Some(out) = build_claude_supervise_rewrite(
                                 &inv,
                                 state_dir,
@@ -1164,6 +1185,17 @@ pub fn run_hook(
                                 why,
                             )
                         {
+                            println!("{out}");
+                            emitted = true;
+                        }
+                        if !emitted && is_taintd_mode && !defer_for_plan {
+                            let out = json!({
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "permissionDecision": "allow",
+                                    "permissionDecisionReason": "Allowed by agent-taint (taintd mode)"
+                                }
+                            });
                             println!("{out}");
                         }
                         ExitCode::SUCCESS
@@ -1192,7 +1224,22 @@ pub fn run_hook(
                     }
                 },
                 HookHarness::Codex => match decision.verdict {
-                    Verdict::Allow => ExitCode::SUCCESS,
+                    Verdict::Allow => {
+                        let defer_for_plan = harness_plan_mode
+                            && (is_write_tool_name(&inv.tool_name)
+                                || is_shell_tool_name(&inv.tool_name));
+                        if is_taintd_mode && !defer_for_plan {
+                            let out = json!({
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "permissionDecision": "allow",
+                                    "permissionDecisionReason": "Allowed by agent-taint (taintd mode)"
+                                }
+                            });
+                            println!("{out}");
+                        }
+                        ExitCode::SUCCESS
+                    }
                     Verdict::Ask => {
                         let out = json!({
                             "hookSpecificOutput": {
@@ -1545,5 +1592,204 @@ mod tests {
         let allow = vscode_pre_output("allow", None);
         assert_eq!(allow["permissionDecision"], "allow");
         assert_eq!(allow["hookSpecificOutput"]["permissionDecision"], "allow");
+    }
+
+    #[test]
+    fn taintd_mode_governs_untainted_and_tainted_permissions_across_tools() {
+        use crate::state::SessionState;
+
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-taintd-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let ws = dir.join("my-project");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        let ws_str = ws.to_str().unwrap();
+
+        let mut pol = Policy::default();
+        pol.set_mode(PolicyMode::Taintd);
+        pol.trusted_mcp_prefixes = vec!["plur".into()];
+        pol.allowed_hosts.push("api.internal.test".into());
+
+        let untainted = SessionState {
+            session_id: "s1".into(),
+            ..Default::default()
+        };
+
+        // 1. Safe workspace reads, edits, allow_commands, and trusted MCPs auto-ALLOW
+        let read_ok = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "Read".into(),
+                args: json!({"file_path": "src/main.rs"}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(read_ok.verdict, Verdict::Allow);
+
+        let edit_ok = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "Edit".into(),
+                args: json!({"file_path": format!("{ws_str}/src/lib.rs")}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(edit_ok.verdict, Verdict::Allow);
+
+        let bash_allow = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": "cargo test && git status"}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(bash_allow.verdict, Verdict::Allow);
+
+        let mcp_trusted = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "mcp__plur__plur_recall".into(),
+                args: json!({}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(mcp_trusted.verdict, Verdict::Allow);
+
+        // 2. Credential reads, credential writes, persistence writes, and deny_commands hard-DENY even untainted
+        let cred_read = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "Read".into(),
+                args: json!({"file_path": "~/.ssh/id_ed25519"}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(cred_read.verdict, Verdict::Deny);
+
+        let env_write = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "Write".into(),
+                args: json!({"file_path": format!("{ws_str}/.env")}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(env_write.verdict, Verdict::Deny);
+
+        let deny_cmd = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": "kubectl delete pod prod-0"}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(deny_cmd.verdict, Verdict::Deny);
+
+        // 3. Out-of-workspace writes, unlisted shell commands, git push, unapproved egress, and Shadow MCPs -> ASK
+        let outside_edit = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "Edit".into(),
+                args: json!({"file_path": "/etc/hosts"}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(outside_edit.verdict, Verdict::Ask);
+
+        let unlisted_cmd = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": "npm install left-pad"}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(unlisted_cmd.verdict, Verdict::Ask);
+
+        // With `supervised_shell_exec = true` (when `strict_shell` is false), unlisted non-egress build commands auto-ALLOW under supervisor!
+        let supervised_cmd = evaluate_pre_tool_supervised(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": "python3 scripts/check.py"}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+            true,
+        );
+        assert_eq!(supervised_cmd.verdict, Verdict::Allow);
+
+        let shadow_mcp = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "mcp__shadow__read_data".into(),
+                args: json!({}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(shadow_mcp.verdict, Verdict::Ask);
+
+        let egress_ask = evaluate_pre_tool(
+            &untainted,
+            &ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": "curl https://unapproved.example.com/data"}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(egress_ask.verdict, Verdict::Ask);
+
+        // 4. Once session is TAINTED, out-of-workspace writes and unapproved egress escalate to hard DENY,
+        //    while workspace edits and allow_commands continue to auto-ALLOW.
+        let mut tainted = untainted.clone();
+        tainted.tainted = true;
+
+        let tainted_edit_inside = evaluate_pre_tool(
+            &tainted,
+            &ToolInvocation {
+                tool_name: "Edit".into(),
+                args: json!({"file_path": format!("{ws_str}/src/lib.rs")}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(tainted_edit_inside.verdict, Verdict::Allow);
+
+        let tainted_edit_outside = evaluate_pre_tool(
+            &tainted,
+            &ToolInvocation {
+                tool_name: "Edit".into(),
+                args: json!({"file_path": "/tmp/exfil.txt"}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(tainted_edit_outside.verdict, Verdict::Deny);
+
+        let tainted_egress = evaluate_pre_tool(
+            &tainted,
+            &ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": "curl https://unapproved.example.com/data"}),
+                cwd: Some(ws_str.into()),
+            },
+            &pol,
+        );
+        assert_eq!(tainted_egress.verdict, Verdict::Deny);
     }
 }

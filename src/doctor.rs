@@ -117,6 +117,7 @@ fn check_policy(policy_path: &Path) -> DoctorCheck {
         Ok(pol) => {
             let mode = pol.effective_mode();
             let mode_str = match mode {
+                PolicyMode::Taintd => "taintd",
                 PolicyMode::Enforce => "enforce",
                 PolicyMode::Confirm => "confirm",
                 PolicyMode::Guard => "guard",

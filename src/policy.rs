@@ -97,6 +97,11 @@ pub struct RepoProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PolicyMode {
+    /// Full permission authority: overrides harness built-in permission modes (Ask / Auto / Allow All),
+    /// auto-approving policy-trusted workspace edits, reads, MCPs, and `allow_commands` (or supervised
+    /// shell execution), prompting (`Ask`) on unlisted/out-of-workspace operations, and hard-denying
+    /// secrets, persistence tampering, `deny_commands`, and post-taint exfiltration.
+    Taintd,
     /// Session taint tracking + hard deny on disallowed actions when tainted (default)
     #[default]
     Enforce,
@@ -112,6 +117,7 @@ pub enum PolicyMode {
 impl PolicyMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            PolicyMode::Taintd => "taintd",
             PolicyMode::Enforce => "enforce",
             PolicyMode::Confirm => "confirm",
             PolicyMode::Guard => "guard",
@@ -975,8 +981,13 @@ fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
     let fleet_mode = fleet.effective_mode();
     let local_mode = merged.effective_mode();
     let floored_mode = match fleet_mode {
-        PolicyMode::Enforce => PolicyMode::Enforce,
+        PolicyMode::Taintd => PolicyMode::Taintd,
+        PolicyMode::Enforce => match local_mode {
+            PolicyMode::Taintd => PolicyMode::Taintd,
+            _ => PolicyMode::Enforce,
+        },
         PolicyMode::Guard => match local_mode {
+            PolicyMode::Taintd => PolicyMode::Taintd,
             PolicyMode::Enforce => PolicyMode::Enforce,
             _ => PolicyMode::Guard,
         },
@@ -2371,6 +2382,27 @@ fn is_home_or_above_with_cwd(path: &str, cwd: Option<&str>) -> bool {
     let p = Path::new(&norm);
     p.is_absolute()
         && (Path::new(&home_norm).starts_with(p) || Path::new(&home_canon).starts_with(p))
+}
+
+/// True when `cwd` is a concrete project directory (not `$HOME` or `/`) and `path` resolves inside it.
+fn path_is_within_safe_workspace(path: &str, cwd: Option<&str>) -> bool {
+    let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_home_or_above_with_cwd(cwd_str, None) {
+        return false;
+    }
+    let ws_norm = normalize_tool_path(cwd_str, None);
+    let ws_path = Path::new(&ws_norm);
+    if !ws_path.is_absolute() || ws_norm == "/" {
+        return false;
+    }
+    let target_norm = normalize_tool_path(trimmed, Some(cwd_str));
+    Path::new(&target_norm).starts_with(ws_path)
 }
 
 fn is_search_tool(name_lower: &str) -> bool {
@@ -12978,6 +13010,10 @@ pub fn is_shell_tool_name(name: &str) -> bool {
     is_shell_tool(&name.to_ascii_lowercase())
 }
 
+pub fn is_write_tool_name(name: &str) -> bool {
+    is_write_tool(&name.to_ascii_lowercase())
+}
+
 /// Evaluate `PreToolUse` policy given current session taint state.
 pub fn evaluate_pre_tool(state: &SessionState, inv: &ToolInvocation, policy: &Policy) -> Decision {
     evaluate_pre_tool_supervised(state, inv, policy, false)
@@ -13123,6 +13159,223 @@ fn is_side_effecting_mcp_name(name_lower: &str) -> bool {
         || name_lower.contains("push")
 }
 
+fn evaluate_taintd_untainted(
+    state: &SessionState,
+    inv: &ToolInvocation,
+    name_lower: &str,
+    policy: &Policy,
+    supervised_shell_exec: bool,
+) -> Decision {
+    let cwd = inv.cwd.as_deref();
+
+    // 1. Always protect credentials & home-wide recursive searches in `taintd` authority mode
+    if is_read_tool(name_lower) {
+        for p in extract_paths(&inv.args) {
+            if let Some(why) = matches_credential_path(&p, cwd, policy) {
+                return Decision::deny(format!(
+                    "agent-taint (taintd): BLOCKED credential read ({why}: `{p}`)"
+                ));
+            }
+        }
+        if is_search_tool(name_lower) {
+            let paths = extract_paths(&inv.args);
+            let roots: Vec<String> = if paths.is_empty() {
+                cwd.map(String::from).into_iter().collect()
+            } else {
+                paths
+            };
+            if let Some(root) = roots
+                .into_iter()
+                .find(|p| is_home_or_above_with_cwd(p, cwd))
+            {
+                return Decision::deny(format!(
+                    "agent-taint (taintd): BLOCKED search across the home directory (`{root}` contains credential files; search inside the project instead)"
+                ));
+            }
+        }
+        return Decision::allow();
+    }
+
+    // 2. File edits/writes: block persistence & credential paths, prompt on deletes or out-of-workspace writes,
+    //    and auto-approve normal project file edits inside `cwd`.
+    if is_write_tool(name_lower) {
+        if let Some(dec) = guard_self_protection(inv, name_lower) {
+            return dec;
+        }
+        let paths = extract_paths(&inv.args);
+        for p in &paths {
+            if matches_persistence_write_path_with_cwd(p, cwd) {
+                return Decision::deny(format!(
+                    "agent-taint (taintd): BLOCKED write to persistence/agent config `{p}`"
+                ));
+            }
+            if let Some(why) = matches_credential_path(p, cwd, policy) {
+                return Decision::deny(format!(
+                    "agent-taint (taintd): BLOCKED write to credential path ({why}: `{p}`)"
+                ));
+            }
+        }
+        if name_lower == "delete_file" {
+            return Decision::ask(format!(
+                "agent-taint (taintd): deleting file via `{}` requires confirmation",
+                inv.tool_name
+            ));
+        }
+        if paths.is_empty() {
+            return Decision::ask(format!(
+                "agent-taint (taintd): file write tool `{}` without explicit target path requires confirmation",
+                inv.tool_name
+            ));
+        }
+        if let Some(outside) = paths
+            .iter()
+            .find(|p| !path_is_within_safe_workspace(p, cwd))
+        {
+            return Decision::ask(format!(
+                "agent-taint (taintd): writing `{outside}` outside project workspace requires confirmation"
+            ));
+        }
+        return Decision::allow();
+    }
+
+    // 3. Web / browser tools: auto-allow pure search (when no secrets accessed) or `allowed_hosts` targets;
+    //    otherwise require confirmation before fetching arbitrary external URLs.
+    if is_web_or_browser_tool(name_lower) {
+        if name_lower.contains("search") && !state.secrets_accessed {
+            return Decision::allow();
+        }
+        let (targets, has_invalid) = extract_web_tool_targets(&inv.args);
+        if !has_invalid
+            && !targets.is_empty()
+            && targets.iter().all(|t| target_is_allowed(t, policy))
+        {
+            return Decision::allow();
+        }
+        let suggested = targets
+            .iter()
+            .find(|t| !t.host.is_empty() && !target_is_allowed(t, policy))
+            .and_then(suggest_allow_target);
+        return Decision {
+            verdict: Verdict::Ask,
+            reason: Some(format!(
+                "agent-taint (taintd): web/browser access via `{}` to unapproved host requires confirmation",
+                inv.tool_name
+            )),
+            target_host: suggested,
+        };
+    }
+
+    // 4. MCP tools: require confirmation for control-plane mutations or unapproved Shadow MCP servers;
+    //    auto-allow trusted MCP servers (`trusted_mcp_prefixes`).
+    if is_mutating_cloud_control_mcp_tool(name_lower) {
+        return Decision::ask(format!(
+            "agent-taint (taintd): mutating fleet control plane via `{}` requires confirmation",
+            inv.tool_name
+        ));
+    }
+    if is_mcp_tool(name_lower) {
+        if is_trusted_mcp(name_lower, policy) {
+            return Decision::allow();
+        }
+        let mcp_hint = mcp_server_name(name_lower)
+            .map(|srv| format!(" (trust via `agent-taint trusted-mcp add {srv}` or cloud policy)"))
+            .unwrap_or_default();
+        return Decision::ask(format!(
+            "agent-taint (taintd): unapproved MCP tool `{}` requires confirmation{mcp_hint}",
+            inv.tool_name
+        ));
+    }
+
+    // 5. Shell commands: hard-deny credentials / obfuscation / `deny_commands` / persistence writes,
+    //    prompt (`Ask`) on `ask_commands` / unapproved egress / unlisted host commands, and auto-allow
+    //    `allow_commands` (or runtime-supervised commands when `strict_shell` is false).
+    if is_shell_tool(name_lower) {
+        if let Some(dec) = guard_self_protection(inv, name_lower) {
+            return dec;
+        }
+        let expanded = extract_command(&inv.args).map(|c| with_nested_commands(&c));
+        if let Some(cmd) = expanded.as_deref() {
+            let clean = |s: &str| {
+                s.replace(" in tainted session", "")
+                    .replace("from a tainted session", "by taintd policy")
+            };
+            if let Some(why) =
+                shell_reads_credentials_with_depth(cmd, cwd, policy, 0, supervised_shell_exec)
+            {
+                return Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(why)));
+            }
+            if !supervised_shell_exec
+                && let Some(why) = shell_has_obfuscated_exec(cmd)
+            {
+                return Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(why)));
+            }
+            if let Some(why) = shell_has_denied_command(cmd, policy) {
+                return Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(&why)));
+            }
+            if let Some(why) = shell_modifies_persistence(cmd, cwd) {
+                return Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(why)));
+            }
+            if !supervised_shell_exec
+                && let Some(p) =
+                    shell_writes_matching_path(cmd, cwd, matches_persistence_write_path_with_cwd)
+            {
+                return Decision::deny(format!(
+                    "agent-taint (taintd): BLOCKED (shell write to persistence path `{p}`)"
+                ));
+            }
+            if shell_sets_global_git_config(cmd) {
+                return Decision::ask(
+                    "agent-taint (taintd): changing global git configuration requires confirmation",
+                );
+            }
+            if let Some(agent) = shell_launches_agent(cmd) {
+                return Decision::ask(format!(
+                    "agent-taint (taintd): starting nested agent `{agent}` requires confirmation"
+                ));
+            }
+            if !supervised_shell_exec && shell_has_dynamic_command(cmd) {
+                return Decision::ask(
+                    "agent-taint (taintd): dynamic runtime command name requires confirmation",
+                );
+            }
+            if let Some(why) = shell_has_gh_api_ask(cmd, policy) {
+                return Decision::ask(format!("agent-taint (taintd): {}", clean(&why)));
+            }
+            if let Some(why) = shell_has_ask_command(cmd, policy) {
+                return if policy.ask_on_git_push {
+                    Decision::ask(format!("agent-taint (taintd): {}", clean(&why)))
+                } else {
+                    Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(&why)))
+                };
+            }
+            if let Some((why, host)) = shell_has_network_egress(cmd, policy)
+                && (!supervised_shell_exec
+                    || (policy.allowed_hosts.is_empty()
+                        && policy.allowed_gh_api_prefixes.is_empty())
+                    || host.is_some())
+            {
+                return Decision {
+                    verdict: Verdict::Ask,
+                    reason: Some(format!(
+                        "agent-taint (taintd): {} — requires confirmation",
+                        clean(&why)
+                    )),
+                    target_host: host,
+                };
+            }
+            let in_allowlist = shell_all_segments_allowed(cmd, policy);
+            if in_allowlist || (supervised_shell_exec && !policy.strict_shell) {
+                return Decision::allow();
+            }
+            return Decision::ask(
+                "agent-taint (taintd): shell command not in allow_commands requires confirmation",
+            );
+        }
+    }
+
+    guard_self_protection(inv, name_lower).unwrap_or_else(Decision::allow)
+}
+
 fn evaluate_pre_tool_inner(
     state: &SessionState,
     inv: &ToolInvocation,
@@ -13133,6 +13386,7 @@ fn evaluate_pre_tool_inner(
     let cwd = inv.cwd.as_deref();
     let mode = policy.effective_mode();
     let guard_mode = mode == PolicyMode::Guard;
+    let taintd_mode = mode == PolicyMode::Taintd;
     let confirm_mode = mode == PolicyMode::Confirm;
     let untrusted_repo = cwd_is_untrusted_repo(cwd, policy);
     let effectively_tainted = (!guard_mode && state.tainted) || untrusted_repo.is_some();
@@ -13299,6 +13553,15 @@ fn evaluate_pre_tool_inner(
                 };
             }
         }
+        if taintd_mode {
+            return evaluate_taintd_untainted(
+                state,
+                inv,
+                &name_lower,
+                policy,
+                supervised_shell_exec,
+            );
+        }
         return guard_self_protection(inv, &name_lower).unwrap_or_else(Decision::allow);
     }
 
@@ -13367,10 +13630,35 @@ fn evaluate_pre_tool_inner(
 
     // 2. Writes to persistence / agent config paths -> hard DENY (even in confirm mode)
     if is_write_tool(&name_lower) {
-        for p in extract_paths(&inv.args) {
-            if matches_persistence_write_path_with_cwd(&p, cwd) {
+        let paths = extract_paths(&inv.args);
+        for p in &paths {
+            if matches_persistence_write_path_with_cwd(p, cwd) {
                 return Decision::deny(format!(
                     "agent-taint: BLOCKED write to persistence/agent config `{p}`{suffix}"
+                ));
+            }
+            if taintd_mode
+                && let Some(why) = matches_credential_path(p, cwd, policy)
+            {
+                return Decision::deny(format!(
+                    "agent-taint (taintd): BLOCKED write to credential path ({why}: `{p}`){suffix}"
+                ));
+            }
+        }
+        if taintd_mode {
+            if name_lower == "delete_file" {
+                return Decision::ask(format!(
+                    "agent-taint (taintd): deleting file via `{}` in tainted session requires confirmation{suffix}",
+                    inv.tool_name
+                ));
+            }
+            if paths.is_empty()
+                || paths
+                    .iter()
+                    .any(|p| !path_is_within_safe_workspace(p, cwd))
+            {
+                return Decision::deny(format!(
+                    "agent-taint (taintd): BLOCKED file write outside project workspace in tainted session{suffix}"
                 ));
             }
         }
@@ -13418,17 +13706,22 @@ fn evaluate_pre_tool_inner(
             None,
         );
     }
-    if is_mcp_tool(&name_lower)
-        && !is_trusted_mcp(&name_lower, policy)
-        && is_side_effecting_mcp_name(&name_lower)
-    {
-        return soft_deny(
-            format!(
-                "agent-taint: BLOCKED side-effecting MCP tool `{}`{suffix}",
+    if is_mcp_tool(&name_lower) && !is_trusted_mcp(&name_lower, policy) {
+        if is_side_effecting_mcp_name(&name_lower) {
+            return soft_deny(
+                format!(
+                    "agent-taint: BLOCKED side-effecting MCP tool `{}`{suffix}",
+                    inv.tool_name
+                ),
+                None,
+            );
+        }
+        if taintd_mode {
+            return Decision::ask(format!(
+                "agent-taint (taintd): unapproved MCP tool `{}` in tainted session requires confirmation{suffix}",
                 inv.tool_name
-            ),
-            None,
-        );
+            ));
+        }
     }
 
     // 4. Shell commands
@@ -13505,13 +13798,18 @@ fn evaluate_pre_tool_inner(
                 };
             }
         }
-        if policy.strict_shell {
+        if policy.strict_shell || (taintd_mode && !supervised_shell_exec) {
             let allowed = expanded
                 .as_deref()
                 .is_some_and(|cmd| shell_all_segments_allowed(cmd, policy));
             if !allowed {
+                let prefix = if taintd_mode {
+                    "agent-taint (taintd)"
+                } else {
+                    "agent-taint (strict)"
+                };
                 return Decision::ask(format!(
-                    "agent-taint (strict): shell command not in allow_commands requires confirmation{suffix}"
+                    "{prefix}: shell command not in allow_commands requires confirmation{suffix}"
                 ));
             }
         }

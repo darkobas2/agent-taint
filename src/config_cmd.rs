@@ -187,6 +187,7 @@ fn describe_egress_backend() -> String {
 
 fn mode_description(mode: PolicyMode) -> &'static str {
     match mode {
+        PolicyMode::Taintd => "Full permission authority (overrides harness Ask / Auto / Allow All)",
         PolicyMode::Enforce => "Session taint tracking + hard block when tainted",
         PolicyMode::Confirm => "Session taint tracking + inline Ask prompts when tainted",
         PolicyMode::Guard => "Stateless per-call guard (no session tainting)",
@@ -207,18 +208,20 @@ fn parse_bool_toggle(raw: &str, current: bool) -> Result<bool> {
 
 fn parse_mode_value(raw: &str, current: PolicyMode) -> Result<PolicyMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "taintd" | "t" => Ok(PolicyMode::Taintd),
         "enforce" | "e" => Ok(PolicyMode::Enforce),
         "confirm" | "c" => Ok(PolicyMode::Confirm),
         "guard" | "g" => Ok(PolicyMode::Guard),
         "audit" | "a" => Ok(PolicyMode::Audit),
         "toggle" | "cycle" | "next" => Ok(match current {
+            PolicyMode::Taintd => PolicyMode::Enforce,
             PolicyMode::Enforce => PolicyMode::Confirm,
             PolicyMode::Confirm => PolicyMode::Guard,
             PolicyMode::Guard => PolicyMode::Audit,
-            PolicyMode::Audit => PolicyMode::Enforce,
+            PolicyMode::Audit => PolicyMode::Taintd,
         }),
         other => bail!(
-            "expected `enforce`, `confirm`, `guard`, `audit`, or `cycle` (got `{other}`)"
+            "expected `taintd`, `enforce`, `confirm`, `guard`, `audit`, or `cycle` (got `{other}`)"
         ),
     }
 }

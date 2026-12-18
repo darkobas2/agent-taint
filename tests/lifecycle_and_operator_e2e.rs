@@ -752,3 +752,104 @@ fn mock_gh_keyring_executes_end_to_end_after_hook_rewrite() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn taintd_mode_e2e_overrides_harness_permissions_and_respects_plan_mode() {
+    let work = temp_workdir("taintd-e2e");
+    let state_dir = work.join("state");
+    let policy_path = work.join("policy.json");
+    let repo_dir = work.join("repo");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    let repo_str = repo_dir.to_str().unwrap();
+
+    // Switch policy to `taintd` via CLI `agent-taint mode taintd`
+    let set_mode = Command::new(bin())
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("mode")
+        .arg("taintd")
+        .output()
+        .expect("run agent-taint mode taintd");
+    assert!(set_mode.status.success());
+
+    // 1. Claude Code in default ("Ask") mode: allowed workspace Edit & `cargo test` emit explicit `permissionDecision: "allow"`
+    let claude_edit = json!({
+        "session_id": "td-1",
+        "permission_mode": "default",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": format!("{repo_str}/src/lib.rs") },
+        "cwd": repo_str,
+    });
+    let out_edit = run_hook("claude", "pre", &state_dir, &policy_path, &claude_edit);
+    assert!(out_edit.status.success());
+    let j_edit: Value = serde_json::from_slice(&out_edit.stdout).expect("claude allow json");
+    assert_eq!(
+        j_edit["hookSpecificOutput"]["permissionDecision"],
+        "allow",
+        "taintd mode must auto-approve safe workspace edits in default mode"
+    );
+
+    // 2. Claude Code in `plan` mode: workspace Edit defers (empty stdout) so `plan` mode stays read-only!
+    let claude_plan_edit = json!({
+        "session_id": "td-1",
+        "permission_mode": "plan",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": format!("{repo_str}/src/lib.rs") },
+        "cwd": repo_str,
+    });
+    let out_plan = run_hook("claude", "pre", &state_dir, &policy_path, &claude_plan_edit);
+    assert!(out_plan.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_plan.stdout).trim().is_empty(),
+        "taintd mode must not force-allow writes when user is in Claude plan mode"
+    );
+
+    // 3. Claude Code in `bypassPermissions` ("Allow All") mode: unlisted shell command forces `"ask"`!
+    let claude_bypass_unlisted = json!({
+        "session_id": "td-1",
+        "permission_mode": "bypassPermissions",
+        "tool_name": "Bash",
+        "tool_input": { "command": "npm install left-pad" },
+        "cwd": repo_str,
+    });
+    let out_ask = run_hook(
+        "claude",
+        "pre",
+        &state_dir,
+        &policy_path,
+        &claude_bypass_unlisted,
+    );
+    assert!(out_ask.status.success());
+    let j_ask: Value = serde_json::from_slice(&out_ask.stdout).expect("claude ask json");
+    assert_eq!(
+        j_ask["hookSpecificOutput"]["permissionDecision"],
+        "ask",
+        "taintd mode must override bypassPermissions with Ask on unlisted host commands"
+    );
+
+    // 4. Antigravity (`agy`) forces `force_ask` on unlisted command and `deny` on credential read
+    let agy_unlisted = build_payload(
+        "agy",
+        "td-agy",
+        "run_command",
+        json!({"CommandLine": "npm install left-pad"}),
+        repo_str,
+    );
+    let out_agy_ask = run_hook("agy", "pre", &state_dir, &policy_path, &agy_unlisted);
+    assert!(out_agy_ask.status.success());
+    let j_agy_ask: Value = serde_json::from_slice(&out_agy_ask.stdout).unwrap();
+    assert_eq!(j_agy_ask["decision"], "force_ask");
+
+    let claude_cred = json!({
+        "session_id": "td-1",
+        "permission_mode": "bypassPermissions",
+        "tool_name": "Read",
+        "tool_input": { "file_path": "~/.ssh/id_rsa" },
+        "cwd": repo_str,
+    });
+    let out_deny = run_hook("claude", "pre", &state_dir, &policy_path, &claude_cred);
+    assert_eq!(out_deny.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&work);
+}

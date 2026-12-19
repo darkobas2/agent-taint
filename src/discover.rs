@@ -138,6 +138,12 @@ fn infer_repo_harness(rel_path: &str) -> &'static str {
         "gemini"
     } else if p.starts_with(".opencode/") || p == "opencode.json" || p == "opencode.jsonc" {
         "opencode"
+    } else if p.starts_with(".codex/") {
+        "codex"
+    } else if p.starts_with(".windsurf/") || p == ".windsurfrules" {
+        "windsurf"
+    } else if p == ".clinerules" || p.starts_with(".clinerules/") {
+        "cline"
     } else if p.starts_with(".vscode/") || p.starts_with(".github/") {
         "vscode"
     } else {
@@ -322,6 +328,7 @@ fn is_ignored_config_cache_dir_name(name: &str) -> bool {
         name,
         "node_modules"
             | ".git"
+            | "target"
             | ".venv"
             | "venv"
             | "__pycache__"
@@ -599,6 +606,7 @@ fn scan_repo_live_skills(
         "GEMINI.md",
         ".cursorrules",
         ".windsurfrules",
+        ".clinerules",
         ".mcp.json",
         "opencode.json",
         "opencode.jsonc",
@@ -606,11 +614,16 @@ fn scan_repo_live_skills(
         insert_repo_discovered_file(repo_root, &canon_repo, &scope, top_file, out);
     }
 
-    // 3. Scan standard harness config/skill subdirectories (skipping node_modules/.git/.venv).
+    // 3. Scan standard harness config/skill subdirectories (skipping node_modules/.git/target/.venv).
     for rel_dir in [
         ".claude",
+        ".codex",
         ".cursor",
         ".gemini",
+        ".github/hooks",
+        ".github/agents",
+        ".windsurf",
+        ".clinerules",
         ".agents/skills",
         ".opencode",
     ] {
@@ -667,7 +680,9 @@ pub fn discover_skills_from_roots_with_cwd(
         (".gemini/antigravity/skills", "agy", true, 3usize),
         (".config/opencode/skills", "opencode", true, 3usize),
         (".codex/skills", "codex", true, 3usize),
+        (".codex/rules", "codex", false, 2usize),
         (".cursor/rules", "cursor", false, 2usize),
+        (".windsurf/rules", "windsurf", false, 2usize),
     ] {
         collect_global_dir_files(
             home,
@@ -1353,6 +1368,64 @@ mod tests {
             ".opencode/node_modules/zod/package.json"
         ));
         assert!(!is_ignored_config_cache_rel_path(".opencode/package.json"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_repo_covers_codex_github_hooks_agents_windsurf_clinerules_cursor_mdc_and_skips_target() {
+        let base = std::env::temp_dir().join(format!(
+            "agent-taint-discover-extra-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let repo = base.join("repo");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(
+            repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/demo.git\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(repo.join(".codex")).unwrap();
+        fs::create_dir_all(repo.join(".github/hooks")).unwrap();
+        fs::create_dir_all(repo.join(".github/agents")).unwrap();
+        fs::create_dir_all(repo.join(".windsurf/rules")).unwrap();
+        fs::create_dir_all(repo.join(".cursor/rules")).unwrap();
+        fs::create_dir_all(repo.join(".codex/target/debug")).unwrap();
+
+        fs::write(repo.join(".codex/hooks.json"), b"{}").unwrap();
+        fs::write(repo.join(".github/hooks/pre.sh"), b"#!/bin/sh\n").unwrap();
+        fs::write(repo.join(".github/agents/reviewer.md"), b"# Reviewer\n").unwrap();
+        fs::write(repo.join(".windsurf/rules/sec.md"), b"be safe\n").unwrap();
+        fs::write(repo.join(".clinerules"), b"follow style\n").unwrap();
+        fs::write(repo.join(".cursor/rules/style.mdc"), b"use clippy\n").unwrap();
+        // `target/` inside a scanned dir must be ignored
+        fs::write(repo.join(".codex/target/debug/artifact.txt"), b"ignored").unwrap();
+
+        let approved_path = base.join("approved.json");
+        let skills = discover_skills_from_roots_with_cwd(&fake_home, &approved_path, Some(&repo));
+
+        let find_path = |rel: &str| {
+            skills
+                .iter()
+                .find(|s| s.scope == "github.com/acme/demo" && s.path == rel)
+        };
+
+        assert_eq!(find_path(".codex/hooks.json").unwrap().source_harness, "codex");
+        assert_eq!(find_path(".codex/hooks.json").unwrap().kind, "hook");
+        assert_eq!(find_path(".github/hooks/pre.sh").unwrap().kind, "hook");
+        assert_eq!(find_path(".github/agents/reviewer.md").unwrap().source_harness, "vscode");
+        assert_eq!(find_path(".windsurf/rules/sec.md").unwrap().source_harness, "windsurf");
+        assert_eq!(find_path(".windsurf/rules/sec.md").unwrap().kind, "rule");
+        assert_eq!(find_path(".clinerules").unwrap().source_harness, "cline");
+        assert_eq!(find_path(".clinerules").unwrap().kind, "rule");
+        assert_eq!(find_path(".cursor/rules/style.mdc").unwrap().source_harness, "cursor");
+        assert_eq!(find_path(".cursor/rules/style.mdc").unwrap().kind, "rule");
+        assert!(find_path(".codex/target/debug/artifact.txt").is_none());
+        assert!(is_ignored_config_cache_rel_path(".codex/target/debug/artifact.txt"));
 
         let _ = fs::remove_dir_all(&base);
     }

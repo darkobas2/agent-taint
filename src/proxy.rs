@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -235,6 +235,11 @@ fn is_aws_ipv6_imds(v6: Ipv6Addr) -> bool {
     v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
 }
 
+fn is_alibaba_imds(v4: Ipv4Addr) -> bool {
+    // 100.100.100.200 (Alibaba Cloud instance metadata service; intentionally NOT all of 100.64.0.0/10 so Tailscale works)
+    v4 == Ipv4Addr::new(100, 100, 100, 200)
+}
+
 fn is_private_or_ula_ip(ip: IpAddr) -> bool {
     match canonical_ip(ip) {
         IpAddr::V4(v4) => v4.is_private(),
@@ -249,6 +254,7 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.octets()[0] == 0
                 || v4.is_link_local()
+                || is_alibaba_imds(v4)
                 || v4.is_private()
                 || v4.is_broadcast()
                 || v4.is_multicast()
@@ -283,9 +289,14 @@ fn resolved_ip_allowed_for_target(
     if !is_restricted_ip(canon) {
         return true;
     }
-    // Never permit unspecified (`0.0.0.0/8`, `::`) or link-local / cloud IMDS (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`).
+    // Never permit unspecified (`0.0.0.0/8`, `::`) or link-local / cloud IMDS (`169.254.0.0/16`, `100.100.100.200`, `fe80::/10`, `fd00:ec2::254`).
     match canon {
-        IpAddr::V4(v4) if v4.is_unspecified() || v4.octets()[0] == 0 || v4.is_link_local() => {
+        IpAddr::V4(v4)
+            if v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.is_link_local()
+                || is_alibaba_imds(v4) =>
+        {
             return false;
         }
         IpAddr::V6(v6)
@@ -1071,7 +1082,6 @@ fn handle_client(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     /// Construct a minimal, RFC-compliant TLS 1.2/1.3 `ClientHello` record (`0x16`) with optional SNI.
     fn build_tls_client_hello(sni: Option<&str>) -> Vec<u8> {
@@ -1249,6 +1259,7 @@ mod tests {
             "127.0.0.1".parse::<IpAddr>().unwrap(),
             "0.0.0.0".parse().unwrap(),
             "169.254.169.254".parse().unwrap(),
+            "100.100.100.200".parse().unwrap(),
             "10.0.0.1".parse().unwrap(),
             "172.16.5.4".parse().unwrap(),
             "192.168.1.1".parse().unwrap(),
@@ -1259,16 +1270,22 @@ mod tests {
             "fc00::1234".parse().unwrap(),
             "::ffff:127.0.0.1".parse().unwrap(),
             "::ffff:169.254.169.254".parse().unwrap(),
+            "::ffff:100.100.100.200".parse().unwrap(),
         ] {
             assert!(
                 !resolved_ip_allowed_for_host("rebind.example.com", blocked_ip, &wildcard),
                 "expected {blocked_ip} to be rejected for rebind.example.com"
             );
         }
-        // Public IP is allowed for `sub.example.com`
+        // Public IP and Tailscale CGNAT (100.64.0.0/10 other than Alibaba IMDS 100.100.100.200) are allowed
         assert!(resolved_ip_allowed_for_host(
             "sub.example.com",
             IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            &wildcard
+        ));
+        assert!(resolved_ip_allowed_for_host(
+            "sub.example.com",
+            IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2)),
             &wildcard
         ));
         // `localhost` pattern permits loopback IPs for `localhost`, but NOT IMDS or RFC1918
@@ -1283,7 +1300,11 @@ mod tests {
             &wildcard
         ));
         // Explicit literal private IP allows only that IP (and never IMDS / unspecified)
-        let priv_pat = vec!["10.20.30.40".into(), "169.254.169.254".into()];
+        let priv_pat = vec![
+            "10.20.30.40".into(),
+            "169.254.169.254".into(),
+            "100.100.100.200".into(),
+        ];
         assert!(resolved_ip_allowed_for_host(
             "10.20.30.40",
             IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40)),
@@ -1292,6 +1313,11 @@ mod tests {
         assert!(!resolved_ip_allowed_for_host(
             "169.254.169.254",
             IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            &priv_pat
+        ));
+        assert!(!resolved_ip_allowed_for_host(
+            "100.100.100.200",
+            IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
             &priv_pat
         ));
     }

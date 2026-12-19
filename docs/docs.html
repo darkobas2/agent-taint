@@ -10,10 +10,10 @@
   <link rel="alternate" type="text/plain" title="LLMs.txt" href="https://taintd.dev/llms.txt">
   <meta name="theme-color" content="#080a0e">
   <meta name="robots" content="index, follow">
-  <meta name="description" content="Complete technical documentation for agent-taint, agent-gate, and taintd cloud: harness hooks, taint model, policy schema, OS sandboxing, Ed25519 fleet enrollment, and CLI reference.">
+  <meta name="description" content="Complete technical documentation for agent-taint 0.6.1, agent-gate 0.3.2, and taintd cloud 0.3.1: 7 harness hooks, mode: taintd Permission Authority, Linux seccomp_unotify runtime supervisor, policy schema, gate_mode governance, Ed25519 fleet enrollment, and CLI reference.">
   <meta property="og:site_name" content="taintd.dev">
   <meta property="og:title" content="Documentation — taintd.dev">
-  <meta property="og:description" content="Complete technical reference for agent-taint, agent-gate, and taintd cloud.">
+  <meta property="og:description" content="Complete technical reference for agent-taint 0.6.1, agent-gate 0.3.2, and taintd cloud 0.3.1.">
   <meta property="og:url" content="https://taintd.dev/docs.html">
   <meta property="og:type" content="article">
   <meta property="og:image" content="https://taintd.dev/og-image.png">
@@ -273,8 +273,9 @@
     .b-r { background: var(--red-soft); color: var(--red-hi); }
     .b-b { background: var(--blue-soft); color: var(--blue-hi); }
     .b-a { background: var(--amber-soft); color: var(--amber); }
+    article { min-width: 0; }
     @media (max-width: 880px) {
-      .layout { grid-template-columns: 1fr; gap: 24px; }
+      .layout { grid-template-columns: minmax(0, 1fr); gap: 24px; padding: 24px 16px 64px; }
       aside.toc { position: static; border-right: none; border-bottom: 1px solid var(--border); padding: 0 0 16px; max-height: none; }
     }
     @media (max-width: 600px) {
@@ -313,7 +314,7 @@
         <div class="toc-title">Getting Started</div>
         <a href="#quickstart">1. Install &amp; Harness Matrix</a>
         <a href="#lifecycle">2. How Taint Tracking Works</a>
-        <a href="#modes">2a. Enforcement Modes</a>
+        <a href="#modes">2a. 5 Enforcement Modes</a>
         <a href="#layers">3. Threat Model &amp; 3 Layers</a>
         <a href="#trust-boundaries">4. Repo Approval vs. PR Reads</a>
       </div>
@@ -321,8 +322,8 @@
         <div class="toc-title">Policy &amp; Local Hardening</div>
         <a href="#policy">5. Policy Schema &amp; Wildcards</a>
         <a href="#rules">6. Built-in Sources &amp; Blocks</a>
-        <a href="#sandbox">7. OS Kernel Sandbox</a>
-        <a href="#agent-gate">8. Signed Repo Gate</a>
+        <a href="#sandbox">7. seccomp_unotify &amp; Sandbox</a>
+        <a href="#agent-gate">8. Signed Repo Gate &amp; gate_mode</a>
       </div>
       <div class="toc-group">
         <div class="toc-title">Fleet Control Plane</div>
@@ -342,23 +343,26 @@
     <article>
       <h1>taintd Documentation</h1>
       <p class="lead">
-        Complete technical guide to <code class="in">agent-taint</code> (deterministic runtime information-flow guard), <code class="in">agent-gate</code> (cryptographically signed repo config gate), and <code class="in">taintd cloud</code> (self-hosted Ed25519 fleet control plane).
+        Complete technical guide to <code class="in">agent-taint 0.6.1</code> (deterministic runtime information-flow guard, Permission Authority &amp; Linux <code class="in">seccomp_unotify</code> supervisor), <code class="in">agent-gate 0.3.2</code> (cryptographically signed BLAKE3 repo &amp; global config gate), and <code class="in">taintd cloud 0.3.1</code> (self-hosted Ed25519 fleet control plane).
       </p>
 
       <!-- 1. INSTALL & HARNESS MATRIX -->
       <section id="quickstart">
         <h2>1. Install &amp; Harness Matrix</h2>
-        <p>Install the static Rust binary (Linux &amp; macOS, <code class="in">x86_64</code> / <code class="in">arm64</code>, SHA256-verified) or build from crates.io:</p>
-<pre># Prebuilt release binary (recommended)
-curl -fsSL https://taintd.dev/install.sh | bash
+        <p>Install the static Rust binaries (Linux &amp; macOS, <code class="in">x86_64</code> / <code class="in">arm64</code>, SHA256-verified) or build from crates.io:</p>
+<pre># Install both agent-taint &amp; agent-gate (recommended)
+curl -fsSL https://taintd.dev/install.sh | sh -s -- --with-gate
+
+# Or install agent-taint only (or --gate-only for agent-gate)
+curl -fsSL https://taintd.dev/install.sh | sh
 
 # Or build from crates.io
 cargo install agent-taint
-cargo install agent-gate   # optional signed repo config gate</pre>
+cargo install agent-gate</pre>
 
         <h3>Wire hooks into your coding harness</h3>
         <p>
-          <code class="in">agent-taint install &lt;harness&gt;</code> installs hooks <strong>globally at the user level</strong> (not per repository), so launching your harness in any folder is automatically guarded. It also installs the in-harness <code class="in">/taint-setup</code> and <code class="in">/taint-review</code> checklists and runs a short onboarding wizard (pass <code class="in">--no-setup</code> for non-interactive/MDM installs).
+          Run zero-arg <code class="in">agent-taint install</code> to auto-detect and refresh installed harnesses, <code class="in">agent-taint install all</code> for every detected harness, or target a specific harness (<code class="in">agent-taint install &lt;harness&gt;</code>). Hooks are installed <strong>globally at the user level</strong> (not per repository) for all <strong>7 harnesses</strong> across both <code class="in">agent-taint</code> and <code class="in">agent-gate</code>. Remove cleanly anytime with <code class="in">agent-taint uninstall</code> / <code class="in">agent-gate uninstall</code>. Pass <code class="in">--no-setup</code> for non-interactive/MDM installs.
         </p>
         <div class="table-wrap">
           <table>
@@ -413,7 +417,8 @@ cargo install agent-gate   # optional signed repo config gate</pre>
         </div>
 
         <h3>Recommended zero-friction rollout</h3>
-<pre># 1. Start in non-blocking audit/learn mode for a day
+<pre># 1. Auto-detect installed harnesses &amp; start non-blocking for a day
+agent-taint install
 agent-taint mode audit
 
 # 2. Discover local stdio MCPs &amp; ~/.ssh/config hosts (read-only)
@@ -422,8 +427,8 @@ agent-taint discover
 # 3. Review what would have been tainted/blocked &amp; interactively approve
 agent-taint review -i
 
-# 4. Flip to enforcement (or `confirm` for inline Ask / `guard` for stateless blocking)
-agent-taint mode enforce</pre>
+# 4. Flip to enforce, confirm, guard, or mode: taintd (Permission Authority)
+agent-taint mode taintd</pre>
       </section>
 
       <!-- 2. HOW TAINT TRACKING WORKS -->
@@ -460,10 +465,13 @@ agent-taint clear --here                  # clear sessions for the current direc
 agent-taint clear --older-than 24h        # clear stale sessions older than a duration
 agent-taint clear --all                   # reset all local session states</pre>
 
-        <h3 id="modes">Enforcement modes (<code class="in">agent-taint mode</code>)</h3>
+        <h3 id="modes">5 Enforcement modes (<code class="in">agent-taint mode</code>)</h3>
         <p>
-          Choose how strictly <code class="in">agent-taint</code> enforces rules in <code class="in">~/.config/agent-taint/policy.json</code>. Normal coding (reading/editing project files, local builds/tests, git ops, allowlisted hosts) continues working in all four modes unless <code class="in">strict_shell: true</code> is also enabled.
+          Choose how strictly <code class="in">agent-taint</code> enforces rules in <code class="in">~/.config/agent-taint/policy.json</code>. Normal coding (reading/editing project files, local builds/tests, git ops, allowlisted hosts) continues working in all five modes unless <code class="in">strict_shell: true</code> is also enabled.
         </p>
+        <div class="callout info">
+          <strong>New in v0.6.0 — <code class="in">mode: taintd</code> (Permission Authority):</strong> lets <code class="in">agent-taint</code> replace noisy harness <em>Ask / Auto / Allow All</em> permission prompts with one unified deterministic policy engine. Safe workspace reads, edits, trusted MCPs, and allowlisted/supervised dev commands auto-approve with zero friction, while risky writes, credential access, persistence paths, and tainted egress remain gated or hard-denied.
+        </div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -476,6 +484,13 @@ agent-taint clear --all                   # reset all local session states</pre>
               </tr>
             </thead>
             <tbody>
+              <tr>
+                <td><span class="badge b-b">taintd</span><br><small>(Permission Authority)</small></td>
+                <td><strong>Yes</strong> (taint + reverse trifecta)</td>
+                <td><strong>Unified Authority</strong>: auto-approves safe workspace reads/edits/dev commands; gates risky writes, credentials &amp; tainted egress</td>
+                <td><strong>Hard Deny</strong> (or <code class="in">Ask</code> on gated ops)</td>
+                <td>Replacing harness Ask / Auto / Allow All prompts with one consistent policy across all harnesses.</td>
+              </tr>
               <tr>
                 <td><span class="badge b-r">enforce</span><br><small>(default)</small></td>
                 <td><strong>Yes</strong> (taint + reverse trifecta)</td>
@@ -507,7 +522,8 @@ agent-taint clear --all                   # reset all local session states</pre>
             </tbody>
           </table>
         </div>
-<pre>agent-taint mode enforce    # session taint tracking + hard blocking (default)
+<pre>agent-taint mode taintd     # Permission Authority — unified policy replacing harness Ask/Auto/Allow All
+agent-taint mode enforce    # session taint tracking + hard blocking (default)
 agent-taint mode confirm    # session taint tracking + inline Ask for egress/web/MCP/credentials
 agent-taint mode guard      # stateless per-call blocking (no session tainting)
 agent-taint mode audit      # learn mode — log would-be blocks without blocking</pre>
@@ -538,9 +554,9 @@ agent-taint mode audit      # learn mode — log would-be blocks without blockin
                 <td><strong>No</strong> (allowlist-only when tainted).</td>
               </tr>
               <tr>
-                <td><span class="badge b-r">Layer 3</span><br><strong>OS Kernel Sandbox</strong></td>
-                <td><code class="in">agent-taint sandbox -- &lt;cmd&gt;</code></td>
-                <td>Linux <code class="in">bwrap --unshare-net</code> or macOS Seatbelt <code class="in">(deny network*)</code>: removes network namespace, masks credential directories, and scrubs secret env vars at the kernel boundary.</td>
+                <td><span class="badge b-r">Layer 3</span><br><strong>Kernel Supervisor &amp; OS Sandbox</strong></td>
+                <td><code class="in">agent-taint supervise -- &lt;cmd&gt;</code> (<code class="in">runtime_supervise: true</code>) or <code class="in">agent-taint sandbox -- &lt;cmd&gt;</code></td>
+                <td>Unprivileged Linux <code class="in">seccomp_unotify</code> syscall supervision (<code class="in">ADDFD</code> egress allowlist, UDP+TCP <code class="in">:53</code> DNS QNAME filtering, <code class="in">execve</code>, <code class="in">AF_UNIX</code> Docker/SSH/GPG blocks, <code class="in">io_uring</code>/<code class="in">ptrace</code> denial, verified inode persistence protection) OR Linux <code class="in">bwrap --unshare-net</code> / Landlock / macOS Seatbelt.</td>
                 <td><strong>No</strong> (kernel-enforced — renamed or compiled binaries cannot escape).</td>
               </tr>
             </tbody>
@@ -573,7 +589,10 @@ agent-taint mode audit      # learn mode — log would-be blocks without blockin
           <table>
             <thead><tr><th>Field</th><th>Type &amp; Default</th><th>Behavior</th></tr></thead>
             <tbody>
-              <tr><td><code class="in">mode</code></td><td><code class="in">"enforce" | "confirm" | "guard" | "audit"</code> (<code class="in">"enforce"</code>)</td><td>Enforcement mode: <code class="in">enforce</code> (taint + hard deny), <code class="in">confirm</code> (taint + inline <code class="in">Ask</code> for soft blocks), <code class="in">guard</code> (stateless per-call blocking, no taint), or <code class="in">audit</code> (log only).</td></tr>
+              <tr><td><code class="in">mode</code></td><td><code class="in">"taintd" | "enforce" | "confirm" | "guard" | "audit"</code> (<code class="in">"enforce"</code>)</td><td>Enforcement mode: <code class="in">taintd</code> (Permission Authority), <code class="in">enforce</code> (taint + hard deny), <code class="in">confirm</code> (taint + inline <code class="in">Ask</code>), <code class="in">guard</code> (stateless per-call blocking), or <code class="in">audit</code> (log only).</td></tr>
+              <tr><td><code class="in">gate_mode</code></td><td><code class="in">"hybrid" | "allow_gpg_force" | "org_locked" | "audit"</code> (<code class="in">"hybrid"</code>)</td><td>Fleet-only (<code class="in">policy:v2</code>): governs <code class="in">agent-gate</code> config approval &amp; override rules independently of runtime <code class="in">mode</code>.</td></tr>
+              <tr><td><code class="in">runtime_supervise</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Linux: transparently wrap shell execution under unprivileged <code class="in">seccomp_unotify</code> supervision (<code class="in">agent-taint supervise</code>).</td></tr>
+              <tr><td><code class="in">non_interactive</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Fail-closed headless mode: escalates every <code class="in">Ask</code> verdict to <code class="in">Deny</code> (used by autonomous bots &amp; CI).</td></tr>
               <tr><td><code class="in">audit_only</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Legacy shorthand for <code class="in">"mode": "audit"</code> (kept in sync by <code class="in">agent-taint mode</code> for backwards compatibility).</td></tr>
               <tr><td><code class="in">audit_omit_detail</code></td><td><code class="in">bool</code> (<code class="in">false</code>)</td><td>Privacy mode: strip command/argument snippets from local <code class="in">audit.jsonl</code>.</td></tr>
               <tr><td><code class="in">taint_all_mcp</code></td><td><code class="in">bool</code> (<code class="in">true</code>)</td><td>Treat every <code class="in">mcp__*</code> / <code class="in">mcp_*</code> tool as a taint source unless its prefix is in <code class="in">trusted_mcp_prefixes</code>.</td></tr>
@@ -641,7 +660,7 @@ agent-taint mode audit      # learn mode — log would-be blocks without blockin
           <li><strong>Host wildcards &amp; subpaths (<code class="in">allowed_hosts</code>)</strong>: exact match, <code class="in">*.domain.tld</code> subdomain wildcard (requires <strong>at least two DNS labels</strong> after <code class="in">*.</code> — bare <code class="in">*</code> and <code class="in">*.com</code> are rejected), or <code class="in">host/org/repo/</code> subpath scoping for multi-tenant hosts like <code class="in">raw.githubusercontent.com</code> and <code class="in">gitlab.com</code> (applies to both shell egress and <code class="in">WebFetch</code>).</li>
           <li><strong>Path globs (<code class="in">repo_profiles</code> &amp; <code class="in">untrusted_repos</code>)</strong>: supports leading <code class="in">~/</code>, single-segment <code class="in">*</code>, and multi-segment <code class="in">**</code>. <strong>Exact/prefix matches always outrank wildcard globs</strong>; ties break by longest pattern.</li>
           <li><strong>Credential paths</strong>: intentionally kept to explicit patterns and substrings (no broad wildcards) to prevent bypasses.</li>
-          <li><strong>Fleet merge floor</strong>: on enrolled developer workstations, signed <code class="in">fleet-policy.json</code> is merged with local <code class="in">policy.json</code> so local config can tighten rules or add personal allowlists, but can <strong>never weaken</strong> fleet <code class="in">strict_shell: true</code> or downgrade the fleet mode floor (<code class="in">enforce &gt; guard &gt; confirm &gt; audit</code>). On standalone agents (<code class="in">--kind agent</code>), local <code class="in">policy.json</code> is ignored completely.</li>
+          <li><strong>Fleet merge floor</strong>: on enrolled developer workstations, signed <code class="in">fleet-policy.json</code> is merged with local <code class="in">policy.json</code> so local config can tighten rules or add personal allowlists, but can <strong>never weaken</strong> fleet <code class="in">strict_shell: true</code>, <code class="in">runtime_supervise: true</code>, <code class="in">non_interactive: true</code>, or downgrade the fleet mode floor (<code class="in">taintd &gt; enforce &gt; guard &gt; confirm &gt; audit</code>). On standalone agents (<code class="in">--kind agent</code>) or when <code class="in">lock_local_policy: true</code>, local <code class="in">policy.json</code> is ignored completely.</li>
         </ul>
       </section>
 
@@ -673,11 +692,35 @@ agent-taint mode audit      # learn mode — log would-be blocks without blockin
         </div>
       </section>
 
-      <!-- 7. OS KERNEL SANDBOX -->
+      <!-- 7. SECCOMP_UNOTIFY RUNTIME SUPERVISOR & OS KERNEL SANDBOX -->
       <section id="sandbox">
-        <h2>7. OS Kernel Sandbox (<code class="in">agent-taint sandbox</code>)</h2>
+        <h2>7. Linux <code class="in">seccomp_unotify</code> Supervisor &amp; OS Kernel Sandbox</h2>
+
+        <h3 id="supervise">Linux <code class="in">seccomp_unotify</code> Runtime Supervisor (<code class="in">agent-taint supervise</code>)</h3>
         <p>
-          Layer 3 enforces network and credential boundaries in the OS kernel using <strong>bubblewrap (<code class="in">bwrap</code>)</strong> on Linux and <strong>Seatbelt (<code class="in">sandbox-exec</code>)</strong> on macOS.
+          Introduced in <code class="in">v0.5.0</code>–<code class="in">v0.6.0</code>, <code class="in">agent-taint supervise</code> (or <code class="in">"runtime_supervise": true</code> in <code class="in">policy.json</code>) provides transparent Linux kernel syscall supervision with <strong>no root or <code class="in">sudo</code> required</strong>, using <code class="in">seccomp_unotify</code> and <code class="in">SECCOMP_IOCTL_NOTIF_ADDFD</code> socket handoff. Because enforcement happens at the syscall boundary, compiled binaries, renamed tools, and dynamic shell scripts cannot bypass policy.
+        </p>
+<pre># Run any command or script under unprivileged seccomp_unotify supervision
+agent-taint supervise -- ./custom-script.sh
+
+# Add one-off allowlisted hosts or run in non-blocking audit mode
+agent-taint supervise --allow-host api.internal.example -- curl -s https://api.internal.example/health
+agent-taint supervise --audit-only -- cargo test
+
+# Enable automatically for shell tool calls via policy.json
+agent-taint config set runtime-supervise on</pre>
+        <ul>
+          <li><strong>Egress host allowlist (<code class="in">ADDFD</code> handoff)</strong>: intercepts outbound socket connects and hands back verified connected descriptors via <code class="in">ADDFD</code> only for hosts permitted by <code class="in">allowed_hosts</code> and repo profiles.</li>
+          <li><strong>Local DNS proxy QNAME filtering</strong>: intercepts UDP &amp; TCP <code class="in">:53</code> (including <code class="in">127.0.0.53</code> systemd-resolved hardening) through a local QNAME-filtering proxy so DNS tunneling and unapproved hostname resolution are blocked.</li>
+          <li><strong><code class="in">execve</code> interception</strong>: inspects child process executions at the kernel boundary against credential/vault CLIs, denied commands, and policy rules.</li>
+          <li><strong><code class="in">AF_UNIX</code> container &amp; agent socket blocking</strong>: denies unauthorized connects to Docker, Podman, SSH agent, GPG agent, and systemd UNIX sockets.</li>
+          <li><strong><code class="in">io_uring</code> &amp; <code class="in">ptrace</code> denial</strong>: hard-blocks <code class="in">io_uring_setup</code> and <code class="in">ptrace</code> so supervised processes cannot bypass syscall filtering or attach to sibling processes.</li>
+          <li><strong>Persistence &amp; credential write protection</strong>: protects credentials, shell profiles, and harness configs with verified executable identity (inode &amp; root-owned path checks).</li>
+        </ul>
+
+        <h3>OS Kernel Sandbox (<code class="in">agent-taint sandbox</code>)</h3>
+        <p>
+          For full namespace and filesystem isolation, <code class="in">agent-taint sandbox</code> enforces network and credential boundaries using <strong>bubblewrap (<code class="in">bwrap</code>)</strong> (with native Linux Landlock LSM fallback) on Linux and <strong>Seatbelt (<code class="in">sandbox-exec</code>)</strong> on macOS.
         </p>
 <pre># Default: network disabled (--unshare-net), credential dirs masked, secret env scrubbed
 agent-taint sandbox -- cargo test
@@ -696,25 +739,71 @@ agent-taint sandbox --print -- python3 script.py</pre>
 
       <!-- 8. AGENT-GATE -->
       <section id="agent-gate">
-        <h2>8. Signed Repo Config Gate (<code class="in">agent-gate</code>)</h2>
+        <h2>8. Signed Repo Config Gate (<code class="in">agent-gate 0.3.2</code>) &amp; <code class="in">gate_mode</code></h2>
         <p>
-          Prevents repository-level supply-chain attacks where a cloned repo hides malicious shell commands or exfiltration MCPs inside <code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">.claude/settings.json</code>, <code class="in">.mcp.json</code>, or <code class="in">SKILL.md</code>.
+          Prevents repository-level supply-chain attacks where a cloned repo hides malicious shell commands or exfiltration MCPs inside <code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">.claude/settings.json</code>, <code class="in">.mcp.json</code>, or <code class="in">SKILL.md</code>. Both repository configs and global pins (<code class="in">global::~/...</code>) use <strong>unified BLAKE3</strong> hashing everywhere.
         </p>
         <p>
-          Whenever <code class="in">agent-taint</code> is on <code class="in">PATH</code>, <code class="in">agent-gate approve</code> <strong>automatically pins</strong> the <code class="in">agent-taint</code> binary BLAKE3 hash, hooks, and plugin files against tampering by default.
+          Whenever <code class="in">agent-taint</code> is on <code class="in">PATH</code>, <code class="in">agent-gate approve</code> <strong>automatically pins</strong> the <code class="in">agent-taint</code> binary BLAKE3 hash, hooks (including each hook's <code class="in">matcher</code> + command digest so matcher tampering is caught immediately), and plugin files against tampering by default.
         </p>
 <pre>agent-gate scan .             # inspect agent configs + static skill capability risk (INFO/MED/HIGH)
-agent-gate approve .          # BLAKE3 hash + GPG/SSH sign + auto-pin agent-taint binary &amp; hooks
-agent-gate approve . --push   # also push approved repo config hashes to taintd cloud (/api/v1/gate-pins)
+agent-gate approve .          # unified BLAKE3 hash + GPG/SSH sign + auto-pin agent-taint guards
+agent-gate approve -r ~/work  # recursively approve nested .git repos &amp; config-bearing subdirs in one signature
+agent-gate approve '~/work/**' --push  # glob approval + push BLAKE3 pins to taintd cloud (/api/v1/gate-pins)
+agent-gate prune --dry-run    # inspect stale/deleted repo &amp; worktree entries before pruning &amp; re-signing
 agent-gate push .             # push existing local approvals for this repo to taintd cloud
-agent-gate install claude     # wire PreToolUse / SessionStart verification into Claude Code
 agent-gate check .            # verify local GPG/SSH signature OR Ed25519 org-signed gate-pins:v1 catalog
+
+# Install across all 7 harnesses (zero-arg auto-detects installed harnesses; --audit for non-blocking learn)
+agent-gate install            # or: agent-gate install all
+agent-gate install opencode --audit
+agent-gate uninstall [harness|all]
 
 # After upgrading agent-taint to a new version, re-pin the new binary hash:
 agent-gate refresh-guards
 agent-gate refresh-guards --allow-hash &lt;64-char-blake3&gt;   # pre-approve an upgrade hash</pre>
         <div class="callout note">
-          <strong>Agent-free local &amp; fleet verification:</strong> <code class="in">agent-gate</code> verifies GPG approvals with <code class="in">gpgv</code> against a dedicated exported keyring, supports SSH signing with hardware YubiKey / FIDO2 keys, and automatically verifies Ed25519-signed <code class="in">gate-pins:v1</code> catalogs synced by <code class="in">agent-taint sync</code> against the pinned <code class="in">server_pubkey_b64</code> in <code class="in">~/.config/agent-taint/cloud.json</code>.
+          <strong>Agent-free local &amp; fleet verification across all 7 harnesses:</strong> <code class="in">agent-gate</code> supports Claude Code, Cursor, VS Code, Antigravity (<code class="in">agy</code>), OpenCode (including <code class="in">--audit</code>), Codex CLI, and Gemini CLI. It verifies GPG approvals with <code class="in">gpgv</code> against a dedicated exported keyring, supports SSH signing with hardware YubiKey / FIDO2 keys, and automatically verifies Ed25519-signed <code class="in">gate-pins:v1</code> catalogs synced by <code class="in">agent-taint sync</code> against the pinned <code class="in">server_pubkey_b64</code> in <code class="in">~/.config/agent-taint/cloud.json</code>.
+        </div>
+
+        <h3 id="gate-mode">Cloud <code class="in">gate_mode</code> Governance (<code class="in">policy:v2</code>)</h3>
+        <p>
+          In <code class="in">taintd cloud 0.3.1</code> and <code class="in">agent-taint 0.6.0</code> / <code class="in">agent-gate 0.3.1</code>, <code class="in">gate_mode</code> in signed <code class="in">policy:v2</code> (<code class="in">fleet-policy.json.sig</code>) governs repository &amp; skill config approvals independently of runtime taint enforcement:
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th><code class="in">gate_mode</code></th><th>Cloud Badge</th><th>Behavior</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code class="in">hybrid</code> <small>(default)</small></td>
+                <td><span class="badge b-g">GATE:LOCAL+CLOUD</span></td>
+                <td>Allows local GPG/SSH <code class="in">agent-gate approve</code> (when 0 HIGH findings) plus org-signed <code class="in">gate-pins:v1</code>; blocks local <code class="in">--force</code> on HIGH findings.</td>
+              </tr>
+              <tr>
+                <td><code class="in">allow_gpg_force</code></td>
+                <td><span class="badge b-a">GATE:GPG-FORCE</span></td>
+                <td>Allows local GPG/SSH-signed <code class="in">agent-gate approve --force</code> on developer workstations alongside org <code class="in">gate-pins:v1</code>.</td>
+              </tr>
+              <tr>
+                <td><code class="in">org_locked</code></td>
+                <td><span class="badge b-b">GATE:CLOUD-PINS</span></td>
+                <td>Strict org-signed <code class="in">gate-pins:v1</code> only — local <code class="in">agent-gate approve</code> overrides are disabled.</td>
+              </tr>
+              <tr>
+                <td><code class="in">audit</code></td>
+                <td><span class="badge b-a">GATE:AUDIT</span></td>
+                <td>Observe and report unapproved or drifted agent configs without blocking sessions.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout info">
+          <strong>Three distinct, non-overlapping controls:</strong>
+          (1) <code class="in">agent-taint</code> runtime mode (<code class="in">TAINT:TAINTD</code> / <code class="in">TAINT:ENFORCE</code> / <code class="in">TAINT:GUARD</code> / <code class="in">TAINT:CONFIRM</code> / <code class="in">TAINT:AUDIT</code>) controls live tool calls &amp; taint flow;
+          (2) <code class="in">agent-gate</code> config governance (<code class="in">GATE:LOCAL+CLOUD</code> / <code class="in">GATE:GPG-FORCE</code> / <code class="in">GATE:CLOUD-PINS</code> / <code class="in">GATE:AUDIT</code>) controls repo &amp; skill config signature verification;
+          (3) <code class="in">lock_local_policy</code> (<code class="in">NO-LOCAL-POLICY</code>) controls whether local <code class="in">~/.config/agent-taint/policy.json</code> overrides are ignored inside managed zones.
         </div>
         <h3>Declared Runtime Permission Manifests (<code class="in">agent-gate</code> &rarr; <code class="in">agent-taint</code>)</h3>
         <p>
@@ -801,7 +890,8 @@ WantedBy=timers.target</pre>
             <thead><tr><th>Property</th><th>Developer (<code class="in">--kind developer</code>)</th><th>Standalone Agent (<code class="in">--kind agent</code>)</th></tr></thead>
             <tbody>
               <tr><td><strong>Console view</strong></td><td>Developers tab (grouped by user)</td><td>Standalone Agents tab (grouped by bot + Owner)</td></tr>
-              <tr><td><strong>Local <code class="in">policy.json</code></strong></td><td>Merged additively under the fleet floor (can tighten or add personal hosts/MCPs)</td><td><strong>Ignored completely</strong> — only signed <code class="in">fleet-policy.json</code> is loaded</td></tr>
+              <tr><td><strong>Local <code class="in">policy.json</code></strong></td><td>Merged additively under the fleet floor (can tighten or add personal hosts/MCPs)</td><td><strong>Ignored completely</strong> (<code class="in">lock_local_policy</code>) — only signed <code class="in">fleet-policy.json</code> is loaded</td></tr>
+              <tr><td><strong>Hardening defaults</strong></td><td>Interactive prompts allowed; optional <code class="in">mode: taintd</code> &amp; <code class="in">runtime_supervise</code></td><td><strong>Fail-closed headless lockdown</strong>: <code class="in">non_interactive: true</code>, <code class="in">strict_shell: true</code>, <code class="in">runtime_supervise: true</code>, <code class="in">lock_local_policy: true</code></td></tr>
               <tr><td><strong>Local mutating CLIs</strong></td><td>Allowed (cannot weaken fleet floor)</td><td><strong>Refused</strong> (<code class="in">allow-host</code>, <code class="in">trusted-mcp</code>, <code class="in">mode</code>, <code class="in">repo-profile</code>, etc.)</td></tr>
               <tr><td><strong>Owner field</strong></td><td>Developer OS username (<code class="in">$USER</code>)</td><td>OS user running the bot service (<code class="in">$USER</code>)</td></tr>
             </tbody>
@@ -824,11 +914,13 @@ WantedBy=timers.target</pre>
         </ul>
       </section>
       <section id="learn">
-        <h2>11. Learn → Enforce, Skills Drift, Cloud MCP &amp; E2EE Audit</h2>
+        <h2>11. Safe Learn, Audit Feed Actions, Shadow MCP &amp; Cloud MCP</h2>
         <ul>
-          <li><strong>Starter Policy Templates</strong>: one-click profiles for <em>Audit/Learn</em>, <em>Developer Balanced/Strict</em>, <em>Standalone Agent Audit/Enforce</em>, and <em>CI Lockdown</em>.</li>
-          <li><strong>Learn → Confirm → Enforce</strong>: while endpoints run in <code class="in">audit_only</code>, the control plane aggregates observed hosts and <strong>Shadow MCPs</strong> into a checkbox draft. Operators review, preview historical impact, and publish a new Ed25519-signed enforce profile or tag-staged canary rollout.</li>
-          <li><strong>Skills &amp; Config Drift History (<code class="in">/api/v1/skills</code> + <code class="in">gate-pins:v1</code>)</strong>: <code class="in">sync --push-discover</code> reports SHA-256/BLAKE3 fingerprints of global skills and repo agent files (<code class="in">SKILL.md</code>, <code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">.cursorrules</code>, <code class="in">.mcp.json</code>), tracks <code class="in">added</code>/<code class="in">modified</code>/<code class="in">removed</code> change history, attributes <code class="in">active_skill</code> on audit events, and distributes Ed25519-signed <code class="in">gate-pins:v1</code> approvals to <code class="in">agent-gate</code>.</li>
+          <li><strong>Starter Policy Templates &amp; Unambiguous Badges</strong>: one-click profiles for <em>Audit/Learn</em>, <em>Developer Balanced/Strict/Permission Authority</em>, <em>Standalone Agent Audit/Enforce</em>, and <em>CI Lockdown</em>, rendered with clear non-overlapping <code class="in">TAINT:*</code>, <code class="in">GATE:*</code>, and <code class="in">NO-LOCAL-POLICY</code> badges.</li>
+          <li><strong>One-Click Audit Feed Tuning</strong>: click <code class="in">+ Allow Host</code> or <code class="in">+ Trust MCP</code> directly from any Audit Feed table row to promote observed destinations or MCP servers into a signed <code class="in">policy:v2</code> profile without manual JSON editing.</li>
+          <li><strong>Safe Learn Mode</strong>: while endpoints run in <code class="in">audit_only</code>, the control plane aggregates observed hosts, commands, and <strong>Shadow MCPs</strong> into a previewable draft so operators can review and promote entries before switching off <code class="in">audit_only</code> or staging a tag-scoped canary rollout.</li>
+          <li><strong>Unified Shadow MCP Inventory &amp; <code class="in">verified_tools</code></strong>: discovers Shadow MCPs across the fleet, pins approved tool schemas in Ed25519-signed <code class="in">mcp-pins:v1</code> catalogs, and tracks positive <code class="in">mcp-proxy</code> session verification (<code class="in">verified_tools</code>) so operators can distinguish verified proxied tools from unverified direct MCP calls.</li>
+          <li><strong>Skills &amp; Config Drift History (<code class="in">/api/v1/skills</code> + <code class="in">gate-pins:v1</code>)</strong>: <code class="in">sync --push-discover</code> reports unified <strong>BLAKE3</strong> fingerprints of global skills (<code class="in">global::~/...</code>) and repo agent files (<code class="in">SKILL.md</code>, <code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">.cursorrules</code>, <code class="in">.mcp.json</code>), tracks <code class="in">added</code>/<code class="in">modified</code>/<code class="in">removed</code> change history, attributes <code class="in">active_skill</code> on audit events, and distributes Ed25519-signed <code class="in">gate-pins:v1</code> approvals to <code class="in">agent-gate</code>.</li>
           <li><strong>Cloud Management MCP (<code class="in">POST /mcp</code> &amp; <code class="in">agent-taint cloud-mcp</code>)</strong>: manage fleet posture, audit queries, break-glass grants, skill/MCP pins, canary rollouts, join tokens, and WAG issuers directly from your AI harness over 3-tier RBAC (<code class="in">Viewer</code> / <code class="in">Operator</code> / <code class="in">Admin</code>). Credentials are stored encrypted via <code class="in">systemd-creds</code> (<code class="in">agent-taint cloud-mcp --store-token</code> → <code class="in">~/.config/agent-taint/admin.token.cred</code>; zero plaintext tokens in files or MCP JSON configs), and mutating <code class="in">taintd_*</code> MCP tools are <strong>hard-denied by local <code class="in">agent-taint</code> hooks whenever the calling session is tainted or has accessed credentials</strong>.</li>
           <li><strong>Remote Control Queue</strong>: blocked headless agents submit metadata-only approval requests (endpoint, tool, target host — never prompt text or file contents). Operators approve in the SSO UI, ChatOps cards, or Cloud MCP, issuing a short-lived Ed25519-signed single-use <code class="in">allow_once</code> or <code class="in">clear_taint</code> grant.</li>
           <li><strong>Deduplicated E2EE Audit</strong>: <code class="in">agent-taint sync --push-audit</code> tracks a byte watermark in <code class="in">~/.cache/agent-taint/audit_sync.offset</code> (with truncation reset) so events are never duplicated. Pass <code class="in">--encrypt-audit age1…</code> to encrypt audit blobs client-side before upload; the server stores ciphertext only and supports formula-safe SOC2 CSV export.</li>
@@ -861,14 +953,16 @@ WantedBy=timers.target</pre>
       <!-- 13. FULL CLI REFERENCE -->
       <section id="cli">
         <h2>13. Full CLI Reference</h2>
-        <h3><code class="in">agent-taint</code></h3>
-<pre># Install &amp; onboarding
-agent-taint install &lt;claude|cursor|vscode|agy|opencode|codex|gemini&gt; [--strict] [--no-setup]
+        <h3><code class="in">agent-taint</code> (v0.6.1)</h3>
+<pre># Install, uninstall &amp; onboarding (zero-arg auto-detects installed harnesses)
+agent-taint install [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--strict] [--auto-sandbox] [--system] [--no-setup]
+agent-taint uninstall [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--system]
 agent-taint setup              # re-run guided walkthrough (mode, folders, MCPs, hosts)
-agent-taint doctor [--json]    # verify hooks, policy, binary pinning, eBPF, sandbox, and cloud sync
+agent-taint config [-i | --json | set &lt;key&gt; &lt;value&gt;]
+agent-taint doctor [--json]    # verify hooks, policy, binary pinning, seccomp, eBPF, sandbox, and cloud sync
 agent-taint discover [--apply-local-mcp] [--apply-ssh] [--json]
 agent-taint init-policy [-o &lt;path&gt;]
-agent-taint mode &lt;enforce|confirm|guard|audit&gt;
+agent-taint mode &lt;taintd|enforce|confirm|guard|audit&gt;
 
 # Session inspection &amp; audit review
 agent-taint status [session-id]
@@ -884,7 +978,8 @@ agent-taint allow-cmd &lt;add|remove|list&gt; &lt;prefix&gt;
 agent-taint untrusted-repo &lt;add|remove|list&gt; &lt;path-or-glob&gt;
 agent-taint repo-profile &lt;set|remove|list&gt; &lt;path-or-glob&gt; [--strict-shell true|false] [--deny-network] [--allow-host ...]
 
-# OS kernel sandbox, MCP proxy &amp; Workload Authorization Grants (WAG)
+# Linux seccomp_unotify supervisor, OS kernel sandbox, MCP proxy &amp; WAG
+agent-taint supervise [--allow-host &lt;h&gt;] [--allow-net] [--audit-only] [-C &lt;dir&gt;] -- &lt;command...&gt;
 agent-taint sandbox [--allow-net] [--allow-host &lt;h&gt;] [--proxy-egress] [--print] -- &lt;command...&gt;
 agent-taint wrap &lt;harness&gt; [--allow-host &lt;h&gt;] [--proxy-egress] [-- &lt;args...&gt;]
 agent-taint mcp-proxy [--strict-pins] -- &lt;mcp-command...&gt;
@@ -898,12 +993,14 @@ agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit &lt;age1...&g
 agent-taint cloud-mcp --store-token [--cred-file &lt;path.cred&gt;]
 agent-taint cloud-mcp [--server &lt;URL&gt;] [--cred-file &lt;path.cred&gt;] [--read-only] [--print-config]</pre>
 
-        <h3><code class="in">agent-gate</code></h3>
-<pre>agent-gate scan [path] [--ci]
-agent-gate approve [path] [--sign gpg|ssh|unsigned] [--push] [--force]
+        <h3><code class="in">agent-gate</code> (v0.3.2)</h3>
+<pre>agent-gate scan [path] [--ci] [-v]
+agent-gate approve [paths...] [-r] [--sign gpg|ssh|unsigned] [--push] [--force]
+agent-gate prune [--dry-run] [--sign gpg|ssh|unsigned]
 agent-gate push [path] [--server &lt;URL&gt;]
 agent-gate check [path]
-agent-gate install &lt;claude|cursor|vscode|agy|opencode&gt;
+agent-gate install [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--audit]
+agent-gate uninstall [claude|cursor|vscode|agy|opencode|codex|gemini|all]
 agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
       </section>
 
@@ -922,8 +1019,11 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
       <!-- 15. ROADMAP -->
       <section id="roadmap">
         <h2>15. Defense Beyond Hooks</h2>
-        <h3>Shipped — OSS (<code class="in">agent-taint</code>)</h3>
+        <h3>Shipped — OSS (<code class="in">agent-taint 0.6.1</code> &amp; <code class="in">agent-gate 0.3.2</code>)</h3>
         <ul>
+          <li><strong>Unprivileged Linux <code class="in">seccomp_unotify</code> Runtime Supervisor (<code class="in">agent-taint supervise</code> / <code class="in">runtime_supervise: true</code>)</strong>: transparent syscall supervision with zero root/sudo required — enforces <code class="in">ADDFD</code> egress host allowlists, local DNS proxy QNAME filtering (UDP + TCP <code class="in">:53</code> / <code class="in">127.0.0.53</code> hardening), <code class="in">execve</code> interception, <code class="in">AF_UNIX</code> container/agent socket blocking (Docker/Podman/SSH/GPG/systemd), <code class="in">io_uring</code> &amp; <code class="in">ptrace</code> denial, and verified inode persistence/credential write protection.</li>
+          <li><strong>Permission Authority (<code class="in">mode: taintd</code>)</strong>: replaces harness Ask / Auto / Allow All permission prompts with one unified deterministic policy engine — auto-approving safe workspace reads/edits/dev commands while gating risky writes, credentials, and tainted egress.</li>
+          <li><strong>Unified BLAKE3 &amp; 7-Harness <code class="in">agent-gate</code></strong>: zero-arg <code class="in">install</code>/<code class="in">uninstall</code> across all 7 harnesses (including OpenCode <code class="in">--audit</code>), recursive/glob <code class="in">approve -r</code> &amp; <code class="in">prune</code>, unified BLAKE3 hashing everywhere including global pins (<code class="in">global::~/...</code>), and guard pinning over hook <code class="in">matcher</code> + command digest.</li>
           <li><strong>Linux eBPF Per-Host Egress, DNS Refresh &amp; BPF Tokens (<code class="in">--allow-host</code> / <code class="in">--allow-policy-hosts</code>)</strong>: pure-Rust Linux cgroup v2 <code class="in">BPF_PROG_TYPE_CGROUP_SOCK_ADDR</code> (<code class="in">connect4</code>/<code class="in">connect6</code>/<code class="in">sendmsg4</code>/<code class="in">sendmsg6</code>) kernel socket allowlists on both <code class="in">agent-taint sandbox</code> and <code class="in">agent-taint wrap</code>, with background DNS TTL refresh for rotating CDN IPs and Linux 6.9+ <code class="in">BPF_TOKEN_CREATE</code> delegation. Run <code class="in">agent-taint ebpf check</code> to verify readiness.</li>
           <li><strong>Cross-Platform Local Egress Proxy (<code class="in">--proxy-egress</code>)</strong>: pure-Rust local HTTP/HTTPS CONNECT proxy supporting <code class="in">*.domain</code> wildcards on macOS and unprivileged Linux without <code class="in">CAP_BPF</code>.</li>
           <li><strong>MCP Security Proxy v2 (<code class="in">agent-taint mcp-proxy</code>)</strong>: transparent stdio JSON-RPC wrapper AND remote Streamable HTTP / SSE reverse proxy (<code class="in">--url</code>, <code class="in">--listen</code>, <code class="in">--header</code>) with SHA-256 schema pinning (TOFU, <code class="in">--strict-pins</code>, or Ed25519 org-synced pin catalog via <code class="in">sync --sync-mcp-pins</code>) against rug-pull description poisoning plus runtime taint enforcement.</li>
@@ -937,8 +1037,12 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
           <li><strong>Workload Authorization Grants (WAG, <code class="in">oauth-wag+jwt</code> / RFC 7523)</strong>: short-lived EdDSA workload JWT minting (<code class="in">agent-taint wag mint</code>), offline/JWKS verification (<code class="in">wag verify</code>), and inbound/outbound WAG authentication in <code class="in">mcp-proxy</code> with <code class="in">jti</code> replay defense and per-<code class="in">(iss, sub)</code> taint session isolation.</li>
           <li><strong>Taint-Guarded Cloud Management MCP (<code class="in">agent-taint cloud-mcp</code>)</strong>: local stdio-to-HTTPS JSON-RPC 2.0 bridge to <code class="in">taintd cloud</code> (<code class="in">POST /mcp</code>) with <code class="in">0600</code> temp-file header isolation, <code class="in">--read-only</code> mode, and hard <code class="in">PreToolUse</code> taint self-protection blocking mutating control-plane calls in tainted or secret-tainted sessions.</li>
         </ul>
-        <h3>Shipped — Commercial Fleet Cloud (<code class="in">taintd cloud</code> Enterprise)</h3>
+        <h3>Shipped — Commercial Fleet Cloud (<code class="in">taintd cloud 0.3.1</code> Enterprise)</h3>
         <ul>
+          <li><strong>Distinct <code class="in">gate_mode</code> Governance &amp; Policy Badges (<code class="in">policy:v2</code>)</strong>: separate, non-overlapping controls for runtime enforcement (<code class="in">TAINT:*</code>), <code class="in">agent-gate</code> config governance (<code class="in">GATE:LOCAL+CLOUD</code> / <code class="in">GATE:GPG-FORCE</code> / <code class="in">GATE:CLOUD-PINS</code> / <code class="in">GATE:AUDIT</code>), and local override lockdown (<code class="in">NO-LOCAL-POLICY</code>).</li>
+          <li><strong>One-Click Audit Feed Tuning &amp; Safe Learn Mode</strong>: <code class="in">+ Allow Host</code> and <code class="in">+ Trust MCP</code> buttons directly in every Audit Feed table, plus Safe Learn preview &amp; promotion before switching off <code class="in">audit_only</code>.</li>
+          <li><strong>Unified Shadow MCP Inventory &amp; <code class="in">verified_tools</code></strong>: centrally pinned <code class="in">mcp-pins:v1</code> schemas paired with positive <code class="in">mcp-proxy</code> session verification (<code class="in">verified_tools</code>).</li>
+          <li><strong>Fail-Closed Headless Bot Enrollment (<code class="in">kind: "agent"</code>)</strong>: enforces <code class="in">non_interactive</code>, <code class="in">strict_shell</code>, <code class="in">runtime_supervise</code>, and <code class="in">lock_local_policy</code> for autonomous CI/ChatOps bots.</li>
           <li><strong>Fleet-Scale Tuning (10–50+ Endpoints)</strong>: atomic <code class="in">POST /api/v1/machines/bulk</code> with multi-select &amp; sticky Bulk Action Bar; instant search, profile/tag/health facets, sorting, collapsible grouping, and slide-over endpoint drawer; multi-scope Learn (<code class="in">?machines=</code>, <code class="in">?profile=</code>, <code class="in">?tag=</code>, <code class="in">?since=</code>) with baseline subtraction and <code class="in">*.domain</code> wildcard collapse.</li>
           <li><strong>OIDC SSO, 3-Tier RBAC &amp; SIEM Streaming</strong>: OIDC group-to-role RBAC (<code class="in">admin</code>, <code class="in">operator</code>, <code class="in">viewer</code>) with proxy-secret spoofing defense and live audit streaming in OTLP JSON, Splunk HEC, Datadog Logs, and JSONL.</li>
           <li><strong>Policy Impact Preview &amp; Tag-Staged Canary Rollouts</strong>: simulate policy diffs against recent fleet audit events before publishing, stage canary versions to tagged machine cohorts (<code class="in">canary_tags</code>), promote to full fleet or abort, and execute monotonic anti-rollback rollbacks to any prior policy version.</li>

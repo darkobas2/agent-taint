@@ -1348,7 +1348,8 @@ fn audit_category4_tools_paths_mcp_subcommands_merging_and_reverse_trifecta() {
     }
 
     // 6. Reverse-trifecta (`state.secrets_accessed` before taint): gates untrusted MCP, obfuscated exec,
-    //    dynamic command, agent CLI launch, `gh api` ask, and `ask_commands`, while preserving WebSearch Allow & WebFetch Ask.
+    //    dynamic command, agent CLI launch, `gh api` ask, `ask_commands`, and WebSearch Deny (query-exfil channel),
+    //    while preserving WebFetch Ask.
     let rev = SessionState {
         session_id: "cat4-rev".into(),
         secrets_accessed: true,
@@ -1365,7 +1366,7 @@ fn audit_category4_tools_paths_mcp_subcommands_merging_and_reverse_trifecta() {
             &policy
         )
         .verdict,
-        Verdict::Allow
+        Verdict::Deny
     );
     assert_eq!(
         evaluate_pre_tool(

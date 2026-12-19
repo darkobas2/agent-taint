@@ -19,7 +19,7 @@
   <meta property="og:image" content="https://taintd.dev/og-image.png">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Breaking the Lethal Trifecta in Coding Agents Without Another LLM">
-  <meta name="twitter:description" content="Deterministic <5ms session taint tracking for Claude Code, Cursor, VS Code Copilot, Antigravity, and OpenCode.">
+  <meta name="twitter:description" content="Deterministic <5ms session taint tracking for Claude Code, Cursor, VS Code Copilot, Antigravity, OpenCode, Codex CLI, and Gemini CLI.">
   <meta name="twitter:image" content="https://taintd.dev/og-image.png">
   <style>
     :root {
@@ -427,6 +427,7 @@
     </p>
     <ul>
       <li><strong>Default hook mode is name-bound for shell commands:</strong> it inspects the tool call and shell AST/command string before execution. A custom compiled binary or obfuscated script that makes raw syscalls without matching known egress tools can slip past name-based rules.</li>
+      <li><strong>Unprivileged Linux <code>seccomp_unotify</code> supervisor (<code>agent-taint supervise</code> / <code>runtime_supervise: true</code>):</strong> enforces egress host allowlists (<code>ADDFD</code> socket handoff), local UDP+TCP <code>:53</code> DNS QNAME filtering, <code>execve</code> interception, <code>AF_UNIX</code> container/agent socket blocking (Docker/Podman/SSH/GPG/systemd), <code>io_uring</code> &amp; <code>ptrace</code> denial, and verified-inode persistence protection — with no root or <code>sudo</code> required.</li>
       <li><strong>Taint-triggered auto-sandboxing (<code>--auto-sandbox</code>):</strong> in Claude Code, <code>agent-taint install claude --auto-sandbox</code> enables <code>auto_sandbox_on_taint</code>, so once a session is tainted (or sensitive), allowed <code>Bash</code> commands are automatically rewritten via <code>PreToolUse</code> <code>updatedInput</code> to execute inside <code>agent-taint sandbox</code> — keeping normal commands like <code>cargo test</code> or <code>pytest</code> friction-free while enforcing isolation in the OS kernel.</li>
       <li><strong>OS kernel sandbox (<code>agent-taint sandbox</code>):</strong> isolates <code>$HOME</code> behind a <code>tmpfs</code> (exposing only safe read-only toolchains and the active workspace), masks repo-local <code>.env*</code> files and credential dirs, scrubs secret env vars, and disables network egress via Linux <code>bwrap</code> (with automatic native Linux <strong>Landlock LSM</strong> fallback when <code>bwrap</code> is unavailable) or macOS Seatbelt.</li>
       <li><strong>Strict mode (<code>--strict</code>) &amp; system-wide managed install (<code>--system</code>):</strong> <code>--strict</code> downgrades <em>all</em> shell execution in a tainted session to require confirmation (or deny), while <code>agent-taint install claude --system</code> writes root-owned <code>managed-settings.json</code> with <code>allowManagedHooksOnly: true</code> so user or repo configs cannot shadow or disable the guard.</li>
@@ -447,16 +448,18 @@ git clone https://github.com/darkobas2/agent-taint
 cd agent-taint
 bash examples/demo.sh</code></pre>
     <p>
-      To protect your actual coding agent (Claude Code, Cursor, VS Code Copilot, Antigravity, or
-      OpenCode), run:
+      To protect your actual coding agent (Claude Code, Cursor, VS Code Copilot, Antigravity,
+      OpenCode, Codex CLI, or Gemini CLI), run:
     </p>
-    <pre><code>agent-taint install claude   # or: cursor | vscode | agy | opencode</code></pre>
+    <pre><code>curl -fsSL https://taintd.dev/install.sh | sh -s -- --with-gate
+agent-taint install          # auto-detects installed harnesses (or: claude | cursor | vscode | agy | opencode | codex | gemini)</code></pre>
 
     <div class="callout info">
       <strong>Start friction-free:</strong> if you want to see what your workflow hits before turning
       on hard blocks, switch to audit or confirm mode with <code>agent-taint mode audit</code> or
-      <code>agent-taint mode confirm</code>, then run <code>agent-taint review</code> to allowlist
-      trusted local MCPs or SSH hosts.
+      <code>agent-taint mode confirm</code>, run <code>agent-taint review -i</code> to allowlist
+      trusted local MCPs or SSH hosts, or try <code>agent-taint mode taintd</code> (Permission Authority)
+      to unify noisy harness permission prompts under one policy.
     </div>
 
     <div class="cta-box">

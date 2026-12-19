@@ -65,9 +65,26 @@ pub fn normalize_host_entry(raw: &str) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Alibaba Cloud instance metadata IPv4 address (`100.100.100.200`).
+/// Blocked specifically rather than all of `100.64.0.0/10` so Tailscale CGNAT continues working.
+const ALIBABA_IMDS_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+
+fn is_cloud_imds_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4 == ALIBABA_IMDS_V4,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_cloud_imds_ip(IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            (segs[0] & 0xffc0) == 0xfe80 || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        }
+    }
+}
+
 /// Return true if a DNS-resolved IP for a non-literal hostname is disallowed (link-local/cloud IMDS
-/// `169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, unspecified `0.0.0.0`/`::`, or loopback for
-/// non-`localhost` hostnames, including IPv4-mapped IPv6 equivalents).
+/// `169.254.0.0/16`, `100.100.100.200`, `fe80::/10`, `fd00:ec2::254`, unspecified `0.0.0.0`/`::`, or
+/// loopback for non-`localhost` hostnames, including IPv4-mapped IPv6 equivalents).
 pub fn is_disallowed_resolved_hostname_ip(ip: IpAddr, host: &str) -> bool {
     let is_localhost_name = host.eq_ignore_ascii_case("localhost");
     match ip {
@@ -75,6 +92,7 @@ pub fn is_disallowed_resolved_hostname_ip(ip: IpAddr, host: &str) -> bool {
             v4.is_unspecified()
                 || v4.octets()[0] == 0
                 || v4.is_link_local()
+                || v4 == ALIBABA_IMDS_V4
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || (!is_localhost_name && v4.is_loopback())
@@ -138,7 +156,9 @@ impl EgressAllowlist {
             }
             out.hosts.push(host.clone());
             if let Ok(ip) = host.parse::<IpAddr>() {
-                out.insert_static_ip(ip);
+                if !is_cloud_imds_ip(ip) {
+                    out.insert_static_ip(ip);
+                }
                 continue;
             }
             let addrs = (host.as_str(), 443)
@@ -184,11 +204,17 @@ impl EgressAllowlist {
         if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
             let (dns_v4, dns_v6) = parse_resolv_conf(&resolv);
             for ip4 in dns_v4 {
+                if is_cloud_imds_ip(IpAddr::V4(ip4)) {
+                    continue;
+                }
                 out.dns_v4.insert(ip4);
                 // Also allow dual-stack IPv4-mapped IPv6 DNS sockets
                 out.dns_v6.insert(ip4.to_ipv6_mapped());
             }
             for ip6 in dns_v6 {
+                if is_cloud_imds_ip(IpAddr::V6(ip6)) {
+                    continue;
+                }
                 out.dns_v6.insert(ip6);
             }
         }
@@ -327,6 +353,7 @@ const SOCK_ADDR_USER_IP6_1: i16 = 12;
 const SOCK_ADDR_USER_IP6_2: i16 = 16;
 const SOCK_ADDR_USER_IP6_3: i16 = 20;
 const SOCK_ADDR_USER_PORT: i16 = 24;
+const SOCK_ADDR_TYPE: i16 = 32;
 
 // struct bpf_sock field offsets (verified against <linux/bpf.h>)
 const SOCK_FAMILY: i16 = 4;
@@ -350,6 +377,7 @@ const R3: u8 = 3;
 const R4: u8 = 4;
 const R5: u8 = 5;
 const R6: u8 = 6;
+const R7: u8 = 7;
 const R10: u8 = 10;
 
 fn ldx_mem(size: u8, dst: u8, src: u8, off: i16) -> BpfInsn {
@@ -450,10 +478,12 @@ pub fn build_sock_create_prog() -> Vec<BpfInsn> {
 /// Build the eBPF program for `BPF_CGROUP_INET4_CONNECT` and `BPF_CGROUP_UDP4_SENDMSG`.
 ///
 /// Logic:
-/// 1. Allow `127.0.0.0/8` loopback.
+/// 1. Allow `127.0.0.0/8` loopback on non-53 ports, and UDP (`SOCK_DGRAM`) only on port 53
+///    (blocking TCP `:53` DNS exfiltration bypass to `127.0.0.53:53` / `127.0.0.1:53`).
 /// 2. Look up `ctx->user_ip4` in the IPv4 `BPF_MAP_TYPE_HASH` (`map_fd`).
 /// 3. If found and value == `ALLOW_ALL_PORTS` (1), return 1 (allow).
-/// 4. If found and value == `ALLOW_DNS_ONLY` (2) and `ctx->user_port == htons(53)`, return 1 (allow).
+/// 4. If found and value == `ALLOW_DNS_ONLY` (2), `ctx->user_port == htons(53)`, and
+///    `ctx->type == SOCK_DGRAM` (UDP only; TCP `:53` is denied), return 1 (allow).
 /// 5. Otherwise return 0 (deny with `EPERM`).
 pub fn build_ipv4_egress_prog(map_fd: i32) -> Vec<BpfInsn> {
     let loopback_mask = u32::from_ne_bytes([0xff, 0, 0, 0]) as i32;
@@ -461,48 +491,58 @@ pub fn build_ipv4_egress_prog(map_fd: i32) -> Vec<BpfInsn> {
     let dns_port_be = (53u16.to_be() as u32) as i32;
     let map_load = ld_map_fd(R1, map_fd);
 
-    // Instruction layout (indices 0..19):
+    // Instruction layout (indices 0..24):
     //  0: r2 = *(u32 *)(r1 + 4)            // user_ip4 (network byte order)
-    //  1: r3 = r2
-    //  2: r3 &= loopback_mask
-    //  3: if r3 == loopback_net goto +14   // -> 18 (allow)
-    //  4: *(u32 *)(r10 - 4) = r2           // key on stack
-    //  5: r6 = *(u32 *)(r1 + 24)           // user_port (network byte order, callee-saved)
-    //  6: ld_imm64 r1, map_fd (low)
-    //  7: ld_imm64 (high)
-    //  8: r2 = r10
-    //  9: r2 += -4
-    // 10: call bpf_map_lookup_elem
-    // 11: if r0 == 0 goto +4               // -> 16 (deny)
-    // 12: r3 = *(u8 *)(r0 + 0)
-    // 13: if r3 == ALLOW_ALL_PORTS goto +4 // -> 18 (allow)
-    // 14: if r3 != ALLOW_DNS_ONLY goto +1  // -> 16 (deny)
-    // 15: if r6 == dns_port_be goto +2     // -> 18 (allow)
-    // 16: r0 = 0                           // deny
-    // 17: exit
-    // 18: r0 = 1                           // allow
-    // 19: exit
+    //  1: r6 = *(u32 *)(r1 + 24)           // user_port (network byte order, callee-saved)
+    //  2: r7 = *(u32 *)(r1 + 32)           // socket type (SOCK_STREAM/SOCK_DGRAM, callee-saved)
+    //  3: r3 = r2
+    //  4: r3 &= loopback_mask
+    //  5: if r3 != loopback_net goto +3    // -> 9 (map lookup)
+    //  6: if r6 != dns_port_be goto +16    // -> 23 (allow loopback non-53)
+    //  7: if r7 == SOCK_DGRAM goto +15     // -> 23 (allow loopback UDP :53)
+    //  8: goto +12                         // -> 21 (deny loopback TCP/non-UDP :53)
+    //  9: *(u32 *)(r10 - 4) = r2           // key on stack
+    // 10: ld_imm64 r1, map_fd (low)
+    // 11: ld_imm64 (high)
+    // 12: r2 = r10
+    // 13: r2 += -4
+    // 14: call bpf_map_lookup_elem
+    // 15: if r0 == 0 goto +5               // -> 21 (deny)
+    // 16: r3 = *(u8 *)(r0 + 0)
+    // 17: if r3 == ALLOW_ALL_PORTS goto +5 // -> 23 (allow)
+    // 18: if r3 != ALLOW_DNS_ONLY goto +2  // -> 21 (deny)
+    // 19: if r6 != dns_port_be goto +1     // -> 21 (deny)
+    // 20: if r7 == SOCK_DGRAM goto +2      // -> 23 (allow UDP :53)
+    // 21: r0 = 0                           // deny
+    // 22: exit
+    // 23: r0 = 1                           // allow
+    // 24: exit
     vec![
         ldx_mem(BPF_W, R2, R1, SOCK_ADDR_USER_IP4),  // 0
-        mov64_reg(R3, R2),                           // 1
-        and32_imm(R3, loopback_mask),                // 2
-        jeq_imm(R3, loopback_net, 14),               // 3 -> 18 (allow)
-        stx_mem(BPF_W, R10, R2, -4),                 // 4
-        ldx_mem(BPF_W, R6, R1, SOCK_ADDR_USER_PORT), // 5
-        map_load[0],                                 // 6
-        map_load[1],                                 // 7
-        mov64_reg(R2, R10),                          // 8
-        add64_imm(R2, -4),                           // 9
-        call_helper(BPF_FUNC_MAP_LOOKUP_ELEM),       // 10
-        jeq_imm(R0, 0, 4),                           // 11 -> 16 (deny)
-        ldx_mem(BPF_B, R3, R0, 0),                   // 12
-        jeq_imm(R3, ALLOW_ALL_PORTS as i32, 4),      // 13 -> 18 (allow)
-        jne_imm(R3, ALLOW_DNS_ONLY as i32, 1),       // 14 -> 16 (deny)
-        jeq_imm(R6, dns_port_be, 2),                 // 15 -> 18 (allow)
-        mov64_imm(R0, 0),                            // 16 (deny)
-        exit_insn(),                                 // 17
-        mov64_imm(R0, 1),                            // 18 (allow)
-        exit_insn(),                                 // 19
+        ldx_mem(BPF_W, R6, R1, SOCK_ADDR_USER_PORT), // 1
+        ldx_mem(BPF_W, R7, R1, SOCK_ADDR_TYPE),      // 2
+        mov64_reg(R3, R2),                           // 3
+        and32_imm(R3, loopback_mask),                // 4
+        jne_imm(R3, loopback_net, 3),                // 5 -> 9
+        jne_imm(R6, dns_port_be, 16),                // 6 -> 23 (allow)
+        jeq_imm(R7, LINUX_SOCK_DGRAM, 15),           // 7 -> 23 (allow)
+        ja_imm(12),                                  // 8 -> 21 (deny)
+        stx_mem(BPF_W, R10, R2, -4),                 // 9
+        map_load[0],                                 // 10
+        map_load[1],                                 // 11
+        mov64_reg(R2, R10),                          // 12
+        add64_imm(R2, -4),                           // 13
+        call_helper(BPF_FUNC_MAP_LOOKUP_ELEM),       // 14
+        jeq_imm(R0, 0, 5),                           // 15 -> 21 (deny)
+        ldx_mem(BPF_B, R3, R0, 0),                   // 16
+        jeq_imm(R3, ALLOW_ALL_PORTS as i32, 5),      // 17 -> 23 (allow)
+        jne_imm(R3, ALLOW_DNS_ONLY as i32, 2),       // 18 -> 21 (deny)
+        jne_imm(R6, dns_port_be, 1),                 // 19 -> 21 (deny)
+        jeq_imm(R7, LINUX_SOCK_DGRAM, 2),            // 20 -> 23 (allow)
+        mov64_imm(R0, 0),                            // 21 (deny)
+        exit_insn(),                                 // 22
+        mov64_imm(R0, 1),                            // 23 (allow)
+        exit_insn(),                                 // 24
     ]
 }
 
@@ -510,9 +550,9 @@ pub fn build_ipv4_egress_prog(map_fd: i32) -> Vec<BpfInsn> {
 ///
 /// Logic:
 /// 1. Copy `ctx->user_ip6[0..4]` onto stack `[r10-16..r10]`.
-/// 2. Allow `::1` loopback (`w0 == 0 && w1 == 0 && w2 == 0 && w3 == htonl(1)`).
+/// 2. Allow `::1` loopback on non-53 ports, and UDP (`SOCK_DGRAM`) only on port 53 (blocking TCP `:53`).
 /// 3. Look up the 16-byte address in the IPv6 `BPF_MAP_TYPE_HASH` (`map_fd`).
-/// 4. Allow if value == `ALLOW_ALL_PORTS` (1), or value == `ALLOW_DNS_ONLY` (2) and port == 53.
+/// 4. Allow if value == `ALLOW_ALL_PORTS` (1), or value == `ALLOW_DNS_ONLY` (2), port == 53, and `SOCK_DGRAM`.
 /// 5. Otherwise return 0 (deny with `EPERM`).
 pub fn build_ipv6_egress_prog(map_fd: i32) -> Vec<BpfInsn> {
     let v6_lo_word3 = u32::from_ne_bytes([0, 0, 0, 1]) as i32;
@@ -529,24 +569,29 @@ pub fn build_ipv6_egress_prog(map_fd: i32) -> Vec<BpfInsn> {
         ldx_mem(BPF_W, R5, R1, SOCK_ADDR_USER_IP6_3), // 6
         stx_mem(BPF_W, R10, R5, -4),                  // 7
         ldx_mem(BPF_W, R6, R1, SOCK_ADDR_USER_PORT),  // 8
-        jne_imm(R2, 0, 3),                            // 9 -> 13
-        jne_imm(R3, 0, 2),                            // 10 -> 13
-        jne_imm(R4, 0, 1),                            // 11 -> 13
-        jeq_imm(R5, v6_lo_word3, 12),                 // 12 -> 25 (allow ::1)
-        map_load[0],                                  // 13
-        map_load[1],                                  // 14
-        mov64_reg(R2, R10),                           // 15
-        add64_imm(R2, -16),                           // 16
-        call_helper(BPF_FUNC_MAP_LOOKUP_ELEM),        // 17
-        jeq_imm(R0, 0, 4),                            // 18 -> 23 (deny)
-        ldx_mem(BPF_B, R3, R0, 0),                    // 19
-        jeq_imm(R3, ALLOW_ALL_PORTS as i32, 4),       // 20 -> 25 (allow)
-        jne_imm(R3, ALLOW_DNS_ONLY as i32, 1),        // 21 -> 23 (deny)
-        jeq_imm(R6, dns_port_be, 2),                  // 22 -> 25 (allow)
-        mov64_imm(R0, 0),                             // 23 (deny)
-        exit_insn(),                                  // 24
-        mov64_imm(R0, 1),                             // 25 (allow)
-        exit_insn(),                                  // 26
+        ldx_mem(BPF_W, R7, R1, SOCK_ADDR_TYPE),       // 9
+        jne_imm(R2, 0, 6),                            // 10 -> 17
+        jne_imm(R3, 0, 5),                            // 11 -> 17
+        jne_imm(R4, 0, 4),                            // 12 -> 17
+        jne_imm(R5, v6_lo_word3, 3),                  // 13 -> 17
+        jne_imm(R6, dns_port_be, 15),                 // 14 -> 30 (allow ::1 non-53)
+        jeq_imm(R7, LINUX_SOCK_DGRAM, 14),            // 15 -> 30 (allow ::1 UDP :53)
+        ja_imm(11),                                   // 16 -> 28 (deny ::1 TCP/non-UDP :53)
+        map_load[0],                                  // 17
+        map_load[1],                                  // 18
+        mov64_reg(R2, R10),                           // 19
+        add64_imm(R2, -16),                           // 20
+        call_helper(BPF_FUNC_MAP_LOOKUP_ELEM),        // 21
+        jeq_imm(R0, 0, 5),                            // 22 -> 28 (deny)
+        ldx_mem(BPF_B, R3, R0, 0),                    // 23
+        jeq_imm(R3, ALLOW_ALL_PORTS as i32, 5),       // 24 -> 30 (allow)
+        jne_imm(R3, ALLOW_DNS_ONLY as i32, 2),        // 25 -> 28 (deny)
+        jne_imm(R6, dns_port_be, 1),                  // 26 -> 28 (deny)
+        jeq_imm(R7, LINUX_SOCK_DGRAM, 2),             // 27 -> 30 (allow)
+        mov64_imm(R0, 0),                             // 28 (deny)
+        exit_insn(),                                  // 29
+        mov64_imm(R0, 1),                             // 30 (allow)
+        exit_insn(),                                  // 31
     ]
 }
 
@@ -1408,14 +1453,16 @@ nameserver fe80::1%eth0
         assert!(desc.contains("1.1.1.1"));
         assert!(desc.contains("skipped wildcards"));
 
-        // Non-literal external hostnames must filter out IMDS, link-local, and loopback
+        // Non-literal external hostnames must filter out IMDS (including Alibaba 100.100.100.200), link-local, and loopback
         for bad in [
             "169.254.169.254".parse::<IpAddr>().unwrap(),
+            "100.100.100.200".parse().unwrap(),
             "fe80::1".parse().unwrap(),
             "fd00:ec2::254".parse().unwrap(),
             "127.0.0.1".parse().unwrap(),
             "::1".parse().unwrap(),
             "::ffff:169.254.169.254".parse().unwrap(),
+            "::ffff:100.100.100.200".parse().unwrap(),
         ] {
             assert!(is_disallowed_resolved_hostname_ip(bad, "api.example.com"));
         }
@@ -1423,6 +1470,13 @@ nameserver fe80::1%eth0
             "93.184.216.34".parse().unwrap(),
             "api.example.com"
         ));
+        // Tailscale CGNAT (100.64.0.0/10 excluding Alibaba IMDS) remains allowed
+        assert!(!is_disallowed_resolved_hostname_ip(
+            "100.64.1.2".parse().unwrap(),
+            "api.example.com"
+        ));
+        // Literal Alibaba IMDS must also be refused by EgressAllowlist::resolve
+        assert!(EgressAllowlist::resolve(&["100.100.100.200".into()]).is_err());
     }
 
     /// Verify all jump targets in a BPF program land strictly in bounds and every path exits.
@@ -1552,40 +1606,150 @@ nameserver fe80::1%eth0
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(2, 3, 6), None), 0);
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(17, 3, 6), None), 0);
 
-        // 2. Verify IPv4 program checks R3 == ALLOW_DNS_ONLY explicitly before allowing port 53
+        // 2. Verify IPv4 program checks R3 == ALLOW_DNS_ONLY and blocks TCP :53 on both loopback and DNS resolvers
         let v4 = build_ipv4_egress_prog(42);
-        assert_eq!(v4.len(), 20);
+        assert_eq!(v4.len(), 25);
         assert_valid_bpf_control_flow(&v4);
-        assert_eq!(v4[6].imm, 42);
-        let mk_v4_ctx = |ip: [u8; 4], port: u16| -> [u8; 28] {
-            let mut b = [0u8; 28];
+        assert_eq!(v4[10].imm, 42);
+        let mk_v4_ctx = |ip: [u8; 4], port: u16, sock_type: u32| -> [u8; 40] {
+            let mut b = [0u8; 40];
             b[4..8].copy_from_slice(&ip);
             b[24..28].copy_from_slice(&(port.to_be() as u32).to_ne_bytes());
+            b[32..36].copy_from_slice(&sock_type.to_ne_bytes());
             b
         };
-        assert_eq!(eval_bpf_prog(&v4, &mk_v4_ctx([127, 0, 0, 1], 8080), None), 1);
-        assert_eq!(eval_bpf_prog(&v4, &mk_v4_ctx([1, 1, 1, 1], 443), Some(ALLOW_ALL_PORTS)), 1);
-        assert_eq!(eval_bpf_prog(&v4, &mk_v4_ctx([1, 1, 1, 1], 53), Some(ALLOW_DNS_ONLY)), 1);
-        assert_eq!(eval_bpf_prog(&v4, &mk_v4_ctx([1, 1, 1, 1], 443), Some(ALLOW_DNS_ONLY)), 0);
+        assert_eq!(
+            eval_bpf_prog(&v4, &mk_v4_ctx([127, 0, 0, 1], 8080, LINUX_SOCK_STREAM as u32), None),
+            1
+        );
+        // Loopback DNS: UDP :53 allowed, TCP :53 DENIED (prevents dig +tcp @127.0.0.53 bypass)
+        assert_eq!(
+            eval_bpf_prog(&v4, &mk_v4_ctx([127, 0, 0, 53], 53, LINUX_SOCK_DGRAM as u32), None),
+            1
+        );
+        assert_eq!(
+            eval_bpf_prog(&v4, &mk_v4_ctx([127, 0, 0, 53], 53, LINUX_SOCK_STREAM as u32), None),
+            0
+        );
+        assert_eq!(
+            eval_bpf_prog(
+                &v4,
+                &mk_v4_ctx([1, 1, 1, 1], 443, LINUX_SOCK_STREAM as u32),
+                Some(ALLOW_ALL_PORTS)
+            ),
+            1
+        );
+        // ALLOW_DNS_ONLY: UDP :53 allowed, TCP :53 DENIED, port 443 DENIED
+        assert_eq!(
+            eval_bpf_prog(
+                &v4,
+                &mk_v4_ctx([1, 1, 1, 1], 53, LINUX_SOCK_DGRAM as u32),
+                Some(ALLOW_DNS_ONLY)
+            ),
+            1
+        );
+        assert_eq!(
+            eval_bpf_prog(
+                &v4,
+                &mk_v4_ctx([1, 1, 1, 1], 53, LINUX_SOCK_STREAM as u32),
+                Some(ALLOW_DNS_ONLY)
+            ),
+            0
+        );
+        assert_eq!(
+            eval_bpf_prog(
+                &v4,
+                &mk_v4_ctx([1, 1, 1, 1], 443, LINUX_SOCK_STREAM as u32),
+                Some(ALLOW_DNS_ONLY)
+            ),
+            0
+        );
         // Unexpected map value `0` on port 53 MUST be denied (R3 == ALLOW_DNS_ONLY check!)
-        assert_eq!(eval_bpf_prog(&v4, &mk_v4_ctx([1, 1, 1, 1], 53), Some(0)), 0);
-        assert_eq!(eval_bpf_prog(&v4, &mk_v4_ctx([1, 1, 1, 1], 53), None), 0);
+        assert_eq!(
+            eval_bpf_prog(
+                &v4,
+                &mk_v4_ctx([1, 1, 1, 1], 53, LINUX_SOCK_DGRAM as u32),
+                Some(0)
+            ),
+            0
+        );
+        assert_eq!(
+            eval_bpf_prog(
+                &v4,
+                &mk_v4_ctx([1, 1, 1, 1], 53, LINUX_SOCK_DGRAM as u32),
+                None
+            ),
+            0
+        );
 
-        // 3. Verify IPv6 program checks R3 == ALLOW_DNS_ONLY explicitly before allowing port 53
+        // 3. Verify IPv6 program checks R3 == ALLOW_DNS_ONLY and blocks TCP :53 on ::1 and DNS resolvers
         let v6 = build_ipv6_egress_prog(99);
-        assert_eq!(v6.len(), 27);
+        assert_eq!(v6.len(), 32);
         assert_valid_bpf_control_flow(&v6);
-        assert_eq!(v6[13].imm, 99);
-        let mk_v6_ctx = |ip: Ipv6Addr, port: u16| -> [u8; 28] {
-            let mut b = [0u8; 28];
+        assert_eq!(v6[17].imm, 99);
+        let mk_v6_ctx = |ip: Ipv6Addr, port: u16, sock_type: u32| -> [u8; 40] {
+            let mut b = [0u8; 40];
             b[8..24].copy_from_slice(&ip.octets());
             b[24..28].copy_from_slice(&(port.to_be() as u32).to_ne_bytes());
+            b[32..36].copy_from_slice(&sock_type.to_ne_bytes());
             b
         };
-        assert_eq!(eval_bpf_prog(&v6, &mk_v6_ctx(Ipv6Addr::LOCALHOST, 8080), None), 1);
+        assert_eq!(
+            eval_bpf_prog(
+                &v6,
+                &mk_v6_ctx(Ipv6Addr::LOCALHOST, 8080, LINUX_SOCK_STREAM as u32),
+                None
+            ),
+            1
+        );
+        assert_eq!(
+            eval_bpf_prog(
+                &v6,
+                &mk_v6_ctx(Ipv6Addr::LOCALHOST, 53, LINUX_SOCK_DGRAM as u32),
+                None
+            ),
+            1
+        );
+        assert_eq!(
+            eval_bpf_prog(
+                &v6,
+                &mk_v6_ctx(Ipv6Addr::LOCALHOST, 53, LINUX_SOCK_STREAM as u32),
+                None
+            ),
+            0
+        );
         let dns6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
-        assert_eq!(eval_bpf_prog(&v6, &mk_v6_ctx(dns6, 53), Some(ALLOW_DNS_ONLY)), 1);
-        assert_eq!(eval_bpf_prog(&v6, &mk_v6_ctx(dns6, 443), Some(ALLOW_DNS_ONLY)), 0);
-        assert_eq!(eval_bpf_prog(&v6, &mk_v6_ctx(dns6, 53), Some(0)), 0);
+        assert_eq!(
+            eval_bpf_prog(
+                &v6,
+                &mk_v6_ctx(dns6, 53, LINUX_SOCK_DGRAM as u32),
+                Some(ALLOW_DNS_ONLY)
+            ),
+            1
+        );
+        assert_eq!(
+            eval_bpf_prog(
+                &v6,
+                &mk_v6_ctx(dns6, 53, LINUX_SOCK_STREAM as u32),
+                Some(ALLOW_DNS_ONLY)
+            ),
+            0
+        );
+        assert_eq!(
+            eval_bpf_prog(
+                &v6,
+                &mk_v6_ctx(dns6, 443, LINUX_SOCK_STREAM as u32),
+                Some(ALLOW_DNS_ONLY)
+            ),
+            0
+        );
+        assert_eq!(
+            eval_bpf_prog(
+                &v6,
+                &mk_v6_ctx(dns6, 53, LINUX_SOCK_DGRAM as u32),
+                Some(0)
+            ),
+            0
+        );
     }
 }

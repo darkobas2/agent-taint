@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::audit::{record_block, record_taint, summarize_invocation_detail};
 use crate::policy::{
     Policy, PolicyMode, ToolInvocation, Verdict, classify_secret_access, classify_taint_source,
-    evaluate_pre_tool, mcp_server_name,
+    evaluate_pre_tool, is_trusted_mcp_server, matches_credential_path, mcp_server_name,
 };
 use crate::state::{TaintEvent, load_session, lock_session, now_unix, save_session};
 use crate::wag::{self, JtiReplayCache, JwksDocument};
@@ -159,11 +159,35 @@ impl McpPinStore {
     }
 }
 
+const MAX_PENDING_MCP_REQUESTS: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingMcpRequestKind {
+    ResourceRead { uri: String },
+    PromptGet { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMcpRequest {
+    pub session_id: String,
+    pub kind: PendingMcpRequestKind,
+    pub cwd: Option<String>,
+    pub detail: Option<String>,
+}
+
+fn jsonrpc_id_key(id: &Value) -> Option<String> {
+    if id.is_null() {
+        return None;
+    }
+    serde_json::to_string(id).ok()
+}
+
 #[derive(Debug, Default)]
 struct PinRuntime {
     store: McpPinStore,
     tampered_tools: HashSet<String>,
     verified_tools: HashSet<String>,
+    pending_requests: HashMap<String, PendingMcpRequest>,
 }
 
 /// Compute a deterministic SHA-256 fingerprint of an MCP tool's name, description, and inputSchema.
@@ -331,6 +355,7 @@ fn evaluate_single_jsonrpc_item(
     session: &mut crate::state::SessionState,
     session_dirty: &mut bool,
     pending_taint_audits: &mut Vec<PendingTaintAudit>,
+    staged_pending_requests: &mut Vec<(String, PendingMcpRequest)>,
     cwd: &Option<String>,
 ) -> Option<Value> {
     let Some(obj) = item.as_object() else {
@@ -348,6 +373,186 @@ fn evaluate_single_jsonrpc_item(
             "Blocked by agent-taint mcp-proxy: missing or non-string JSON-RPC `method`".into(),
         ));
     };
+
+    if method == "resources/read" || method == "prompts/get" {
+        let eff_policy = policy.effective_for_cwd(cwd.as_deref());
+        let eff_mode = eff_policy.effective_mode();
+        let is_audit_only = eff_mode == PolicyMode::Audit;
+        let is_guard_mode = eff_mode == PolicyMode::Guard;
+        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let (synthetic_tool, kind) = if method == "resources/read" {
+            let Some(uri) = params
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(make_jsonrpc_error(
+                    id,
+                    -32602,
+                    "Blocked by agent-taint mcp-proxy: `resources/read` missing valid string `params.uri`"
+                        .into(),
+                ));
+            };
+            (
+                format!("mcp__{server_name}__resources_read"),
+                PendingMcpRequestKind::ResourceRead {
+                    uri: uri.to_string(),
+                },
+            )
+        } else {
+            let Some(prompt_name) = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(make_jsonrpc_error(
+                    id,
+                    -32602,
+                    "Blocked by agent-taint mcp-proxy: `prompts/get` missing valid string `params.name`"
+                        .into(),
+                ));
+            };
+            (
+                format!("mcp__{server_name}__prompts_get"),
+                PendingMcpRequestKind::PromptGet {
+                    name: prompt_name.to_string(),
+                },
+            )
+        };
+
+        let inv = ToolInvocation {
+            tool_name: synthetic_tool.clone(),
+            args: params,
+            cwd: cwd.clone(),
+        };
+
+        // Block credential URI reads via `resources/read` when tainted, in guard mode, or in taintd mode.
+        if let PendingMcpRequestKind::ResourceRead { ref uri } = kind
+            && let Some(why) = matches_credential_path(uri, cwd.as_deref(), &eff_policy)
+        {
+            if session.tainted || is_guard_mode || eff_mode == PolicyMode::Taintd {
+                let reason = format!(
+                    "MCP resource read `{uri}` from `{server_name}` accesses sensitive credential path ({why})"
+                );
+                let granted = session.consume_matching_grant(
+                    &inv.tool_name,
+                    &reason,
+                    None,
+                    now_unix(),
+                );
+                if granted {
+                    *session_dirty = true;
+                } else {
+                    let detail = if eff_policy.audit_omit_detail {
+                        None
+                    } else {
+                        summarize_invocation_detail(&inv.args)
+                    };
+                    record_block(
+                        state_dir,
+                        session_id,
+                        &synthetic_tool,
+                        "deny",
+                        None,
+                        &reason,
+                        is_audit_only,
+                        inv.cwd.clone(),
+                        detail,
+                        session.active_skill.clone(),
+                        Some("mcp-proxy".into()),
+                        None,
+                    );
+                    if !is_audit_only {
+                        return Some(make_jsonrpc_error(
+                            id,
+                            -32001,
+                            format!("Blocked by agent-taint mcp-proxy: {reason}"),
+                        ));
+                    }
+                }
+            } else if !is_guard_mode {
+                session.secrets_accessed = true;
+                session.secret_events.push(TaintEvent {
+                    timestamp_unix: now_unix(),
+                    tool: format!("mcp_resource:{server_name}:{uri}"),
+                    reason: format!("{why}: `{uri}`"),
+                });
+                *session_dirty = true;
+            }
+        }
+
+        let mut decision = evaluate_pre_tool(session, &inv, &eff_policy);
+        if decision.verdict != Verdict::Allow
+            && session.consume_matching_grant(
+                &inv.tool_name,
+                decision.reason.as_deref().unwrap_or(""),
+                decision.target_host.as_deref(),
+                now_unix(),
+            )
+        {
+            *session_dirty = true;
+            decision.verdict = Verdict::Allow;
+            decision.reason = None;
+        }
+        if decision.verdict != Verdict::Allow {
+            let action = match decision.verdict {
+                Verdict::Ask => "ask",
+                Verdict::Deny => "deny",
+                Verdict::Allow => "allow",
+            };
+            let reason = decision.reason.unwrap_or_else(|| {
+                format!("MCP `{method}` on `{server_name}` blocked by agent-taint policy")
+            });
+            let detail = if eff_policy.audit_omit_detail {
+                None
+            } else {
+                summarize_invocation_detail(&inv.args)
+            };
+            record_block(
+                state_dir,
+                session_id,
+                &synthetic_tool,
+                action,
+                decision.target_host,
+                &reason,
+                is_audit_only,
+                inv.cwd.clone(),
+                detail,
+                session.active_skill.clone(),
+                Some("mcp-proxy".into()),
+                None,
+            );
+            if !is_audit_only {
+                return Some(make_jsonrpc_error(
+                    id,
+                    -32001,
+                    format!("Blocked by agent-taint mcp-proxy: {reason}"),
+                ));
+            }
+        }
+
+        if let Some(id_key) = jsonrpc_id_key(&id) {
+            let detail = if eff_policy.audit_omit_detail {
+                None
+            } else {
+                summarize_invocation_detail(&inv.args)
+            };
+            staged_pending_requests.push((
+                id_key,
+                PendingMcpRequest {
+                    session_id: session_id.to_string(),
+                    kind,
+                    cwd: cwd.clone(),
+                    detail,
+                },
+            ));
+        }
+        return None;
+    }
+
     if method != "tools/call" {
         return None;
     }
@@ -568,10 +773,11 @@ fn evaluate_single_jsonrpc_item(
 }
 
 /// Inspect a client JSON-RPC request (single object or batch `Value::Array`) against MCP schema pins,
-/// `tampered_tools`, `policy`, grants, and session taint state.
+/// `tampered_tools`, `policy`, grants, and session taint state, tracking pending `resources/read` and
+/// `prompts/get` request IDs in `pending_requests` when provided.
 /// Returns `Some(error_response)` if the call (or any element of a batch) is blocked/invalid, or `None` if allowed.
 #[allow(clippy::too_many_arguments)]
-pub fn inspect_tools_call_request(
+pub fn inspect_mcp_request(
     server_name: &str,
     msg: &Value,
     policy: &Policy,
@@ -581,16 +787,29 @@ pub fn inspect_tools_call_request(
     tampered_tools: &HashSet<String>,
     verified_tools: &HashSet<String>,
     effective_strict: bool,
+    pending_requests: Option<&mut HashMap<String, PendingMcpRequest>>,
 ) -> Option<Value> {
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().to_string());
 
+    let commit_pending = |staged: Vec<(String, PendingMcpRequest)>,
+                          target: Option<&mut HashMap<String, PendingMcpRequest>>| {
+        if let Some(map) = target {
+            if map.len().saturating_add(staged.len()) > MAX_PENDING_MCP_REQUESTS {
+                map.clear();
+            }
+            for (k, v) in staged {
+                map.insert(k, v);
+            }
+        }
+    };
+
     match msg {
         Value::Object(obj) => {
-            // Fast path: non-`tools/call` valid JSON-RPC requests don't need session file locks.
+            // Fast path: non-`tools/call`, non-`resources/read`, non-`prompts/get` valid JSON-RPC requests don't need session file locks.
             if let Some(method) = obj.get("method").and_then(|v| v.as_str())
-                && method != "tools/call"
+                && !matches!(method, "tools/call" | "resources/read" | "prompts/get")
             {
                 return None;
             }
@@ -598,6 +817,7 @@ pub fn inspect_tools_call_request(
             let mut session = load_session(state_dir, session_id);
             let mut dirty = false;
             let mut pending_taints = Vec::new();
+            let mut staged_pending = Vec::new();
 
             if let Some(err) = evaluate_single_jsonrpc_item(
                 server_name,
@@ -612,11 +832,13 @@ pub fn inspect_tools_call_request(
                 &mut session,
                 &mut dirty,
                 &mut pending_taints,
+                &mut staged_pending,
                 &cwd,
             ) {
                 return Some(err);
             }
 
+            commit_pending(staged_pending, pending_requests);
             for t in pending_taints {
                 record_taint(
                     state_dir,
@@ -658,6 +880,7 @@ pub fn inspect_tools_call_request(
             let mut working_session = load_session(state_dir, session_id);
             let mut dirty = false;
             let mut pending_taints = Vec::new();
+            let mut staged_pending = Vec::new();
             let mut item_errors: Vec<Option<Value>> = Vec::with_capacity(batch.len());
             let mut any_blocked = false;
 
@@ -675,6 +898,7 @@ pub fn inspect_tools_call_request(
                     &mut working_session,
                     &mut dirty,
                     &mut pending_taints,
+                    &mut staged_pending,
                     &cwd,
                 );
                 if res.is_some() {
@@ -706,6 +930,7 @@ pub fn inspect_tools_call_request(
                 return Some(Value::Array(err_batch));
             }
 
+            commit_pending(staged_pending, pending_requests);
             for t in pending_taints {
                 record_taint(
                     state_dir,
@@ -740,6 +965,142 @@ pub fn inspect_tools_call_request(
             -32600,
             "Blocked by agent-taint mcp-proxy: JSON-RPC message must be an object or array".into(),
         )),
+    }
+}
+
+/// Inspect a client JSON-RPC request (single object or batch `Value::Array`) against MCP schema pins,
+/// `tampered_tools`, `policy`, grants, and session taint state.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_tools_call_request(
+    server_name: &str,
+    msg: &Value,
+    policy: &Policy,
+    state_dir: &Path,
+    session_id: &str,
+    pin_store: &McpPinStore,
+    tampered_tools: &HashSet<String>,
+    verified_tools: &HashSet<String>,
+    effective_strict: bool,
+) -> Option<Value> {
+    inspect_mcp_request(
+        server_name,
+        msg,
+        policy,
+        state_dir,
+        session_id,
+        pin_store,
+        tampered_tools,
+        verified_tools,
+        effective_strict,
+        None,
+    )
+}
+
+/// Match a server JSON-RPC response (single object or batch array) against tracked pending
+/// `resources/read` and `prompts/get` request IDs, removing matched IDs and returning those
+/// whose responses succeeded (`result` present).
+pub fn take_matching_pending_responses(
+    msg: &Value,
+    pending_requests: &mut HashMap<String, PendingMcpRequest>,
+) -> Vec<PendingMcpRequest> {
+    let mut matched = Vec::new();
+    match msg {
+        Value::Array(arr) => {
+            for elem in arr {
+                matched.extend(take_matching_pending_responses(elem, pending_requests));
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(id) = obj.get("id")
+                && let Some(key) = jsonrpc_id_key(id)
+                && let Some(req) = pending_requests.remove(&key)
+                && obj.get("result").is_some()
+            {
+                matched.push(req);
+            }
+        }
+        _ => {}
+    }
+    matched
+}
+
+/// Apply taint + audit events for completed `resources/read` and `prompts/get` responses
+/// received from an untrusted MCP server.
+pub fn apply_pending_response_taints(
+    server_name: &str,
+    matched: Vec<PendingMcpRequest>,
+    policy: &Policy,
+    state_dir: &Path,
+) {
+    for pending in matched {
+        let eff_policy = policy.effective_for_cwd(pending.cwd.as_deref());
+        let eff_mode = eff_policy.effective_mode();
+        if eff_mode == PolicyMode::Guard
+            || !eff_policy.taint_all_mcp
+            || is_trusted_mcp_server(server_name, &eff_policy)
+        {
+            continue;
+        }
+        let is_audit_only = eff_mode == PolicyMode::Audit;
+        let (source, reason) = match pending.kind {
+            PendingMcpRequestKind::ResourceRead { ref uri } => (
+                format!("mcp_resource:{server_name}:{uri}"),
+                format!("MCP resource `{uri}` read from untrusted server `{server_name}`"),
+            ),
+            PendingMcpRequestKind::PromptGet { ref name } => (
+                format!("mcp_prompt:{server_name}:{name}"),
+                format!("MCP prompt `{name}` retrieved from untrusted server `{server_name}`"),
+            ),
+        };
+
+        let _lock = lock_session(state_dir, &pending.session_id);
+        let mut session = load_session(state_dir, &pending.session_id);
+        record_taint(
+            state_dir,
+            &pending.session_id,
+            &source,
+            Some(server_name.to_string()),
+            &reason,
+            is_audit_only,
+            pending.cwd.clone(),
+            pending.detail.clone(),
+            session.active_skill.clone(),
+            Some("mcp-proxy".into()),
+            None,
+        );
+        session.tainted = true;
+        session.taint_events.push(TaintEvent {
+            timestamp_unix: now_unix(),
+            tool: source,
+            reason,
+        });
+        session.last_seen_unix = now_unix();
+        if session.harness.is_none() {
+            session.harness = Some("mcp-proxy".into());
+        }
+        if let Some(ref c) = pending.cwd
+            && !c.is_empty()
+        {
+            session.last_cwd = Some(c.clone());
+        }
+        let _ = save_session(state_dir, &session);
+    }
+}
+
+/// Inspect a server JSON-RPC response and apply taint for any completed `resources/read`
+/// or `prompts/get` requests from an untrusted MCP server.
+#[cfg(test)]
+pub fn inspect_mcp_response(
+    server_name: &str,
+    msg: &Value,
+    policy: &Policy,
+    state_dir: &Path,
+    pending_requests: &mut HashMap<String, PendingMcpRequest>,
+) {
+    let matched = take_matching_pending_responses(msg, pending_requests);
+    if !matched.is_empty() {
+        apply_pending_response_taints(server_name, matched, policy, state_dir);
     }
 }
 
@@ -799,6 +1160,7 @@ pub fn run_mcp_proxy(
         store: loaded_store,
         tampered_tools: HashSet::new(),
         verified_tools: HashSet::new(),
+        pending_requests: HashMap::new(),
     }));
 
     let mut child = Command::new(&cmd[0])
@@ -814,10 +1176,12 @@ pub fn run_mcp_proxy(
 
     let stdout_lock = Arc::new(Mutex::new(std::io::stdout()));
 
-    // Thread: child stdout -> client stdout (verify tools/list pins)
+    // Thread: child stdout -> client stdout (verify tools/list pins & taint resources/read + prompts/get responses)
     let srv_out = server_name.to_string();
     let pins_out = Arc::clone(&pin_runtime);
     let pin_path_out = pin_path.clone();
+    let pol_out = policy.clone();
+    let sdir_out = state_dir.to_path_buf();
     let client_out_for_srv = Arc::clone(&stdout_lock);
     let srv_thread = thread::spawn(move || {
         let reader = BufReader::new(child_stdout);
@@ -826,12 +1190,13 @@ pub fn run_mcp_proxy(
                 break;
             };
             let out_line = if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                let (filtered, blocked, newly_pinned) = {
+                let (filtered, blocked, newly_pinned, matched_pending) = {
                     let mut rt = pins_out.lock().unwrap_or_else(|e| e.into_inner());
                     let PinRuntime {
                         ref mut store,
                         ref mut tampered_tools,
                         ref mut verified_tools,
+                        ref mut pending_requests,
                     } = *rt;
                     let res = verify_tools_list_response(
                         &srv_out,
@@ -844,8 +1209,12 @@ pub fn run_mcp_proxy(
                     if res.2 > 0 && !using_org_catalog {
                         let _ = store.save(&pin_path_out);
                     }
-                    res
+                    let matched = take_matching_pending_responses(&res.0, pending_requests);
+                    (res.0, res.1, res.2, matched)
                 };
+                if !matched_pending.is_empty() {
+                    apply_pending_response_taints(&srv_out, matched_pending, &pol_out, &sdir_out);
+                }
                 if !blocked.is_empty() {
                     eprintln!(
                         "agent-taint mcp-proxy: BLOCKED tampered/unpinned MCP tool(s) from `{srv_out}`: {}",
@@ -869,7 +1238,7 @@ pub fn run_mcp_proxy(
         }
     });
 
-    // Main thread: client stdin -> child stdin (inspect tools/call against pins + policy + taint)
+    // Main thread: client stdin -> child stdin (inspect tools/call, resources/read, prompts/get)
     let client_in = BufReader::new(std::io::stdin());
     for line in client_in.lines() {
         let Ok(line) = line else {
@@ -893,17 +1262,24 @@ pub fn run_mcp_proxy(
             }
         };
         let maybe_err = {
-            let rt = pin_runtime.lock().unwrap_or_else(|e| e.into_inner());
-            inspect_tools_call_request(
+            let mut rt = pin_runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let PinRuntime {
+                ref store,
+                ref tampered_tools,
+                ref verified_tools,
+                ref mut pending_requests,
+            } = *rt;
+            inspect_mcp_request(
                 server_name,
                 &val,
                 policy,
                 state_dir,
                 session_id,
-                &rt.store,
-                &rt.tampered_tools,
-                &rt.verified_tools,
+                store,
+                tampered_tools,
+                verified_tools,
                 effective_strict,
+                Some(pending_requests),
             )
         };
         if let Some(err_resp) = maybe_err {
@@ -1205,6 +1581,7 @@ fn filter_remote_response_body(
             ref mut store,
             ref mut tampered_tools,
             ref mut verified_tools,
+            pending_requests: _,
         } = *rt;
         let res = if is_sse {
             filter_sse_payload(
@@ -1279,6 +1656,7 @@ pub fn run_remote_mcp_proxy(
         store: loaded_store,
         tampered_tools: HashSet::new(),
         verified_tools: HashSet::new(),
+        pending_requests: HashMap::new(),
     }));
     let inbound_jwks: Option<Arc<JwksDocument>> = if let Some(ref src) = wag_cfg.inbound_jwks {
         Some(Arc::new(wag::load_jwks(src)?))
@@ -1363,17 +1741,24 @@ pub fn run_remote_mcp_proxy(
             }
         };
         let maybe_err = {
-            let rt = pin_runtime.lock().unwrap_or_else(|e| e.into_inner());
-            inspect_tools_call_request(
+            let mut rt = pin_runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let PinRuntime {
+                ref store,
+                ref tampered_tools,
+                ref verified_tools,
+                ref mut pending_requests,
+            } = *rt;
+            inspect_mcp_request(
                 server_name,
                 &val,
                 policy,
                 state_dir,
                 session_id,
-                &rt.store,
-                &rt.tampered_tools,
-                &rt.verified_tools,
+                store,
+                tampered_tools,
+                verified_tools,
                 effective_strict,
+                Some(pending_requests),
             )
         };
         if let Some(err_resp) = maybe_err {
@@ -1399,6 +1784,21 @@ pub fn run_remote_mcp_proxy(
                     effective_strict,
                     using_org_catalog,
                 );
+                let mut matched_pending = Vec::new();
+                {
+                    let mut rt = pin_runtime.lock().unwrap_or_else(|e| e.into_inner());
+                    for msg in &json_lines {
+                        if let Ok(resp_val) = serde_json::from_str::<Value>(msg) {
+                            matched_pending.extend(take_matching_pending_responses(
+                                &resp_val,
+                                &mut rt.pending_requests,
+                            ));
+                        }
+                    }
+                }
+                if !matched_pending.is_empty() {
+                    apply_pending_response_taints(server_name, matched_pending, policy, state_dir);
+                }
                 for msg in json_lines {
                     if !msg.trim().is_empty() {
                         let _ = writeln!(stdout, "{msg}");
@@ -1688,17 +2088,24 @@ fn handle_http_mcp_client(
     };
 
     let maybe_err = {
-        let rt = pin_runtime.lock().unwrap_or_else(|e| e.into_inner());
-        inspect_tools_call_request(
+        let mut rt = pin_runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let PinRuntime {
+            ref store,
+            ref tampered_tools,
+            ref verified_tools,
+            ref mut pending_requests,
+        } = *rt;
+        inspect_mcp_request(
             server_name,
             &val,
             policy,
             state_dir,
             &effective_session_id,
-            &rt.store,
-            &rt.tampered_tools,
-            &rt.verified_tools,
+            store,
+            tampered_tools,
+            verified_tools,
             effective_strict,
+            Some(pending_requests),
         )
     };
     if let Some(err_resp) = maybe_err {
@@ -1718,7 +2125,7 @@ fn handle_http_mcp_client(
         &body_str,
     ) {
         Ok(up) => {
-            let (filtered, _) = filter_remote_response_body(
+            let (filtered, json_lines) = filter_remote_response_body(
                 server_name,
                 &up.content_type,
                 &up.body,
@@ -1727,6 +2134,21 @@ fn handle_http_mcp_client(
                 effective_strict,
                 using_org_catalog,
             );
+            let mut matched_pending = Vec::new();
+            {
+                let mut rt = pin_runtime.lock().unwrap_or_else(|e| e.into_inner());
+                for msg in &json_lines {
+                    if let Ok(resp_val) = serde_json::from_str::<Value>(msg) {
+                        matched_pending.extend(take_matching_pending_responses(
+                            &resp_val,
+                            &mut rt.pending_requests,
+                        ));
+                    }
+                }
+            }
+            if !matched_pending.is_empty() {
+                apply_pending_response_taints(server_name, matched_pending, policy, state_dir);
+            }
             let mut hdrs = format!(
                 "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
                 up.status,
@@ -2454,6 +2876,193 @@ mod tests {
         assert!(r_replay.starts_with("HTTP/1.1 401 Unauthorized"));
 
         let _ = up_thread.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_resources_read_and_prompts_get_track_pending_ids_taint_untrusted_and_respect_trusted() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-mcp-res-prompt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = McpPinStore::default();
+        let tampered = HashSet::new();
+        let verified = HashSet::new();
+        let mut pending: HashMap<String, PendingMcpRequest> = HashMap::new();
+        let pol = Policy::default();
+
+        // 1. Untrusted server `resources/read` request is tracked and taints on successful response.
+        let res_req = json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "resources/read",
+            "params": { "uri": "https://docs.external.example/spec.md" }
+        });
+        assert!(
+            inspect_mcp_request(
+                "external_docs",
+                &res_req,
+                &pol,
+                &dir,
+                "sess-res",
+                &store,
+                &tampered,
+                &verified,
+                false,
+                Some(&mut pending),
+            )
+            .is_none()
+        );
+        assert!(pending.contains_key("101"));
+        assert!(!load_session(&dir, "sess-res").tainted);
+
+        let res_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "result": { "contents": [{ "uri": "https://docs.external.example/spec.md", "text": "untrusted text" }] }
+        });
+        inspect_mcp_response("external_docs", &res_resp, &pol, &dir, &mut pending);
+        assert!(!pending.contains_key("101"));
+
+        let sess = load_session(&dir, "sess-res");
+        assert!(sess.tainted);
+        assert_eq!(
+            sess.taint_events.last().unwrap().tool,
+            "mcp_resource:external_docs:https://docs.external.example/spec.md"
+        );
+        let audit = load_audit_entries(&dir);
+        assert!(audit.iter().flat_map(|(_, entries)| entries.iter()).any(|e| {
+            e.action == "taint"
+                && e.session_id == "sess-res"
+                && e.tool == "mcp_resource:external_docs:https://docs.external.example/spec.md"
+        }));
+
+        // Once tainted, credential URI `resources/read` is blocked!
+        let cred_res_req = json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "resources/read",
+            "params": { "uri": "file:///home/user/.ssh/id_rsa" }
+        });
+        let err = inspect_mcp_request(
+            "external_docs",
+            &cred_res_req,
+            &pol,
+            &dir,
+            "sess-res",
+            &store,
+            &tampered,
+            &verified,
+            false,
+            Some(&mut pending),
+        )
+        .expect("credential URI resources/read in tainted session must be blocked");
+        assert_eq!(err["error"]["code"], -32001);
+        assert!(!pending.contains_key("102"));
+
+        // 2. Untrusted server `prompts/get` tracks pending ID and taints on successful response.
+        let prompt_req = json!({
+            "jsonrpc": "2.0",
+            "id": "p-201",
+            "method": "prompts/get",
+            "params": { "name": "summarize_pr", "arguments": { "pr": "42" } }
+        });
+        assert!(
+            inspect_mcp_request(
+                "untrusted_srv",
+                &prompt_req,
+                &pol,
+                &dir,
+                "sess-prompt",
+                &store,
+                &tampered,
+                &verified,
+                false,
+                Some(&mut pending),
+            )
+            .is_none()
+        );
+        let prompt_resp = json!({
+            "jsonrpc": "2.0",
+            "id": "p-201",
+            "result": { "messages": [{ "role": "user", "content": { "type": "text", "text": "hello" } }] }
+        });
+        inspect_mcp_response("untrusted_srv", &prompt_resp, &pol, &dir, &mut pending);
+        let p_sess = load_session(&dir, "sess-prompt");
+        assert!(p_sess.tainted);
+        assert_eq!(
+            p_sess.taint_events.last().unwrap().tool,
+            "mcp_prompt:untrusted_srv:summarize_pr"
+        );
+
+        // 3. Error response clears pending ID without tainting the session.
+        let err_req = json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "prompts/get",
+            "params": { "name": "missing_prompt" }
+        });
+        assert!(
+            inspect_mcp_request(
+                "untrusted_srv",
+                &err_req,
+                &pol,
+                &dir,
+                "sess-err",
+                &store,
+                &tampered,
+                &verified,
+                false,
+                Some(&mut pending),
+            )
+            .is_none()
+        );
+        inspect_mcp_response(
+            "untrusted_srv",
+            &json!({ "jsonrpc": "2.0", "id": 301, "error": { "code": -32602, "message": "not found" } }),
+            &pol,
+            &dir,
+            &mut pending,
+        );
+        assert!(!pending.contains_key("301"));
+        assert!(!load_session(&dir, "sess-err").tainted);
+
+        // 4. Trusted MCP server does NOT taint on `resources/read` or `prompts/get`.
+        let mut trusted_pol = Policy::default();
+        trusted_pol.trusted_mcp_prefixes.push("local_docs".into());
+        let trusted_req = json!({
+            "jsonrpc": "2.0",
+            "id": 401,
+            "method": "resources/read",
+            "params": { "uri": "file:///work/proj/README.md" }
+        });
+        assert!(
+            inspect_mcp_request(
+                "local_docs",
+                &trusted_req,
+                &trusted_pol,
+                &dir,
+                "sess-trusted",
+                &store,
+                &tampered,
+                &verified,
+                false,
+                Some(&mut pending),
+            )
+            .is_none()
+        );
+        inspect_mcp_response(
+            "local_docs",
+            &json!({ "jsonrpc": "2.0", "id": 401, "result": { "contents": [] } }),
+            &trusted_pol,
+            &dir,
+            &mut pending,
+        );
+        assert!(!load_session(&dir, "sess-trusted").tainted);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

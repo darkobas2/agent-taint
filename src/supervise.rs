@@ -80,9 +80,13 @@ mod linux {
     use std::collections::{BTreeSet, HashMap, HashSet};
     use std::ffi::CString;
     use std::fs;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+    use std::io::{Read, Write};
+    use std::net::{
+        IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+    };
     use std::os::fd::RawFd;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
@@ -105,25 +109,28 @@ mod linux {
 
     const SECCOMP_FILTER_FLAG_NEW_LISTENER: libc::c_ulong = 1 << 3;
 
-    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-    const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
-    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    pub(super) const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    pub(super) const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+    pub(super) const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+    /// Linux 6.6+ `fchmodat2` syscall number (unified asm-generic value 452 on both x86_64 and aarch64).
+    pub(super) const SYS_FCHMODAT2: libc::c_long = 452;
 
     const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1 << 0;
     const SECCOMP_ADDFD_FLAG_SEND: u32 = 1 << 1;
 
     #[cfg(target_arch = "x86_64")]
-    const CURRENT_AUDIT_ARCH: u32 = 62 | 0x8000_0000 | 0x4000_0000; // AUDIT_ARCH_X86_64 (0xc000003e)
+    pub(super) const CURRENT_AUDIT_ARCH: u32 = 62 | 0x8000_0000 | 0x4000_0000; // AUDIT_ARCH_X86_64 (0xc000003e)
     #[cfg(target_arch = "aarch64")]
-    const CURRENT_AUDIT_ARCH: u32 = 183 | 0x8000_0000 | 0x4000_0000; // AUDIT_ARCH_AARCH64 (0xc00000b7)
+    pub(super) const CURRENT_AUDIT_ARCH: u32 = 183 | 0x8000_0000 | 0x4000_0000; // AUDIT_ARCH_AARCH64 (0xc00000b7)
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy, Default)]
-    struct SockFilter {
-        code: u16,
-        jt: u8,
-        jf: u8,
-        k: u32,
+    pub(super) struct SockFilter {
+        pub(super) code: u16,
+        pub(super) jt: u8,
+        pub(super) jf: u8,
+        pub(super) k: u32,
     }
 
     #[repr(C)]
@@ -186,10 +193,10 @@ mod linux {
         ioc(1, b'!', 3, std::mem::size_of::<SeccompNotifAddfd>());
 
     // Classic BPF opcodes
-    const BPF_LD_W_ABS: u16 = 0x20;
+    pub(super) const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JA: u16 = 0x05;
-    const BPF_JMP_JEQ_K: u16 = 0x15;
-    const BPF_RET_K: u16 = 0x06;
+    pub(super) const BPF_JMP_JEQ_K: u16 = 0x15;
+    pub(super) const BPF_RET_K: u16 = 0x06;
 
     pub fn probe_seccomp_unotify() -> bool {
         let mut action: u32 = SECCOMP_RET_USER_NOTIF;
@@ -204,8 +211,8 @@ mod linux {
         rc == 0
     }
 
-    fn build_seccomp_filter() -> Vec<SockFilter> {
-        let mut insns: Vec<SockFilter> = Vec::with_capacity(32);
+    pub(super) fn build_seccomp_filter() -> Vec<SockFilter> {
+        let mut insns: Vec<SockFilter> = Vec::with_capacity(48);
 
         // 0. Verify `seccomp_data.arch == CURRENT_AUDIT_ARCH` (offset 4)
         insns.push(SockFilter {
@@ -235,6 +242,21 @@ mod linux {
             k: 0,
         });
 
+        // In-kernel ENOSYS deny list: block `io_uring` so supervised processes cannot submit
+        // async file/exec/socket ops that bypass seccomp_unotify filtering.
+        let enosys_syscalls: [u32; 3] = [
+            libc::SYS_io_uring_setup as u32,
+            libc::SYS_io_uring_enter as u32,
+            libc::SYS_io_uring_register as u32,
+        ];
+
+        // In-kernel EPERM deny list: block cross-process memory inspection/injection.
+        let eperm_syscalls: [u32; 3] = [
+            libc::SYS_ptrace as u32,
+            libc::SYS_process_vm_readv as u32,
+            libc::SYS_process_vm_writev as u32,
+        ];
+
         #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut direct_notif_syscalls: Vec<u32> = vec![
             libc::SYS_openat as u32,
@@ -243,6 +265,9 @@ mod linux {
             libc::SYS_renameat2 as u32,
             libc::SYS_symlinkat as u32,
             libc::SYS_linkat as u32,
+            libc::SYS_truncate as u32,
+            libc::SYS_fchmodat as u32,
+            SYS_FCHMODAT2 as u32,
             libc::SYS_execve as u32,
             libc::SYS_execveat as u32,
             libc::SYS_connect as u32,
@@ -258,37 +283,52 @@ mod linux {
             direct_notif_syscalls.push(libc::SYS_renameat as u32);
             direct_notif_syscalls.push(libc::SYS_symlink as u32);
             direct_notif_syscalls.push(libc::SYS_link as u32);
+            direct_notif_syscalls.push(libc::SYS_chmod as u32);
         }
 
-        // Fast-path `SYS_sendto`: allow in-kernel when `args[4]` (`dest_addr`) == NULL (0).
-        // Layout after direct syscall checks:
-        //   [allow_idx]       RET ALLOW
-        //   [notif_idx]       RET USER_NOTIF
-        //   [sendto_chk_idx]  LD args[4] low (offset 48)
-        //                     JEQ 0 -> jt=0 (next), jf=2 (jump to RET USER_NOTIF)
-        //                     LD args[4] high (offset 52)
-        //                     JEQ 0 -> jt=0 (RET ALLOW), jf=1 (RET USER_NOTIF)
-        //                     RET ALLOW
-        //                     RET USER_NOTIF
-        let n_direct = direct_notif_syscalls.len();
-        // Remaining instructions after direct checks:
-        // 1 (`JEQ SYS_sendto`) + 1 (`RET ALLOW`) + 4 (`sendto` null check) + 1 (`RET ALLOW`) + 1 (`RET USER_NOTIF`)
-        // Let's lay them out linearly without tricky jumps:
-        for (idx, &sys_nr) in direct_notif_syscalls.iter().enumerate() {
-            let rem_direct = n_direct - 1 - idx;
-            // After all direct checks come:
-            //   [+0] JEQ SYS_sendto
-            //   [+1] RET ALLOW
-            //   [+2] LD args[4] lo
-            //   [+3] JEQ 0
-            //   [+4] LD args[4] hi
-            //   [+5] JEQ 0
-            //   [+6] RET ALLOW
-            //   [+7] RET USER_NOTIF
-            let jump_to_notif = (rem_direct + 7) as u8;
+        // Layout after the three JEQ groups (starting at `tail_base`):
+        //   [+0] JEQ SYS_sendto -> jt=1 ([+2]), jf=0 ([+1])
+        //   [+1] RET ALLOW
+        //   [+2] LD args[4] lo (offset 48)
+        //   [+3] JEQ 0 -> jt=0, jf=3 ([+7] RET USER_NOTIF)
+        //   [+4] LD args[4] hi (offset 52)
+        //   [+5] JEQ 0 -> jt=0, jf=1 ([+7] RET USER_NOTIF)
+        //   [+6] RET ALLOW
+        //   [+7] RET USER_NOTIF
+        //   [+8] RET ERRNO | ENOSYS
+        //   [+9] RET ERRNO | EPERM
+        let tail_base =
+            insns.len() + enosys_syscalls.len() + eperm_syscalls.len() + direct_notif_syscalls.len();
+        let ret_notif_idx = tail_base + 7;
+        let ret_enosys_idx = tail_base + 8;
+        let ret_eperm_idx = tail_base + 9;
+
+        for &sys_nr in &enosys_syscalls {
+            let cur_idx = insns.len();
+            let jt = (ret_enosys_idx - cur_idx - 1) as u8;
             insns.push(SockFilter {
                 code: BPF_JMP_JEQ_K,
-                jt: jump_to_notif,
+                jt,
+                jf: 0,
+                k: sys_nr,
+            });
+        }
+        for &sys_nr in &eperm_syscalls {
+            let cur_idx = insns.len();
+            let jt = (ret_eperm_idx - cur_idx - 1) as u8;
+            insns.push(SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt,
+                jf: 0,
+                k: sys_nr,
+            });
+        }
+        for &sys_nr in &direct_notif_syscalls {
+            let cur_idx = insns.len();
+            let jt = (ret_notif_idx - cur_idx - 1) as u8;
+            insns.push(SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt,
                 jf: 0,
                 k: sys_nr,
             });
@@ -349,6 +389,20 @@ mod linux {
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_USER_NOTIF,
+        });
+        // [+8] In-kernel ENOSYS deny (`io_uring_*`)
+        insns.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | (libc::ENOSYS as u32),
+        });
+        // [+9] In-kernel EPERM deny (`ptrace`, `process_vm_readv/writev`)
+        insns.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
         });
 
         let _ = BPF_JMP_JA;
@@ -413,6 +467,8 @@ mod linux {
         proxy_addr: SocketAddr,
         dns_proxy_v4: SocketAddr,
         dns_proxy_v6: Option<SocketAddr>,
+        dns_tcp_proxy_v4: SocketAddr,
+        dns_tcp_proxy_v6: Option<SocketAddr>,
         allowed_patterns: Vec<String>,
         static_v4: BTreeSet<Ipv4Addr>,
         static_v6: BTreeSet<Ipv6Addr>,
@@ -678,16 +734,26 @@ mod linux {
         Some(out)
     }
 
-    struct LocalDnsProxy {
-        v4_addr: SocketAddr,
-        v6_addr: Option<SocketAddr>,
+    struct InFlightGuard(Arc<AtomicUsize>);
+
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) struct LocalDnsProxy {
+        pub(super) v4_addr: SocketAddr,
+        pub(super) v6_addr: Option<SocketAddr>,
+        pub(super) tcp_v4_addr: SocketAddr,
+        pub(super) tcp_v6_addr: Option<SocketAddr>,
         ctx_slot: Arc<OnceLock<Arc<SupervisorCtx>>>,
         stop: Arc<AtomicBool>,
         handles: Vec<thread::JoinHandle<()>>,
     }
 
     impl LocalDnsProxy {
-        fn start() -> std::io::Result<Self> {
+        pub(super) fn start() -> std::io::Result<Self> {
             let v4_sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
             v4_sock.set_read_timeout(Some(Duration::from_millis(100)))?;
             let v4_addr = v4_sock.local_addr()?;
@@ -701,12 +767,27 @@ mod linux {
                 None => None,
             };
 
+            let tcp_v4_listener =
+                TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+            tcp_v4_listener.set_nonblocking(true)?;
+            let tcp_v4_addr = tcp_v4_listener.local_addr()?;
+
+            let tcp_v6_listener =
+                TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)).ok();
+            let tcp_v6_addr = match &tcp_v6_listener {
+                Some(l) => {
+                    let _ = l.set_nonblocking(true);
+                    l.local_addr().ok()
+                }
+                None => None,
+            };
+
             let ctx_slot = Arc::new(OnceLock::new());
             let stop = Arc::new(AtomicBool::new(false));
             let in_flight = Arc::new(AtomicUsize::new(0));
             let mut handles = Vec::new();
 
-            handles.push(Self::spawn_listener(
+            handles.push(Self::spawn_udp_listener(
                 v4_sock,
                 false,
                 Arc::clone(&ctx_slot),
@@ -714,8 +795,24 @@ mod linux {
                 Arc::clone(&in_flight),
             ));
             if let Some(s6) = v6_sock {
-                handles.push(Self::spawn_listener(
+                handles.push(Self::spawn_udp_listener(
                     s6,
+                    true,
+                    Arc::clone(&ctx_slot),
+                    Arc::clone(&stop),
+                    Arc::clone(&in_flight),
+                ));
+            }
+            handles.push(Self::spawn_tcp_listener(
+                tcp_v4_listener,
+                false,
+                Arc::clone(&ctx_slot),
+                Arc::clone(&stop),
+                Arc::clone(&in_flight),
+            ));
+            if let Some(l6) = tcp_v6_listener {
+                handles.push(Self::spawn_tcp_listener(
+                    l6,
                     true,
                     Arc::clone(&ctx_slot),
                     Arc::clone(&stop),
@@ -726,13 +823,15 @@ mod linux {
             Ok(Self {
                 v4_addr,
                 v6_addr,
+                tcp_v4_addr,
+                tcp_v6_addr,
                 ctx_slot,
                 stop,
                 handles,
             })
         }
 
-        fn spawn_listener(
+        fn spawn_udp_listener(
             sock: UdpSocket,
             is_v6: bool,
             ctx_slot: Arc<OnceLock<Arc<SupervisorCtx>>>,
@@ -762,7 +861,7 @@ mod linux {
                     };
                     let pkt = buf[..n].to_vec();
                     let upstream = ctx.resolve_dns_upstream(peer, is_v6);
-                    if ctx.check_udp_dns_packet(upstream, &pkt).is_err() {
+                    if ctx.check_dns_packet(upstream, &pkt, "UDP").is_err() {
                         if let Some(refused) = build_dns_refused_reply(&pkt) {
                             let _ = sock.send_to(&refused, peer);
                         }
@@ -781,6 +880,7 @@ mod linux {
                     let inflight_w = Arc::clone(&in_flight);
                     inflight_w.fetch_add(1, Ordering::AcqRel);
                     thread::spawn(move || {
+                        let _guard = InFlightGuard(inflight_w);
                         let norm_upstream = match upstream.ip() {
                             IpAddr::V6(v6) => v6
                                 .to_ipv4_mapped()
@@ -803,13 +903,110 @@ mod linux {
                                 }
                             }
                         }
-                        inflight_w.fetch_sub(1, Ordering::AcqRel);
                     });
                 }
             })
         }
 
-        fn attach_ctx(&self, ctx: &Arc<SupervisorCtx>) {
+        fn spawn_tcp_listener(
+            listener: TcpListener,
+            is_v6: bool,
+            ctx_slot: Arc<OnceLock<Arc<SupervisorCtx>>>,
+            stop: Arc<AtomicBool>,
+            in_flight: Arc<AtomicUsize>,
+        ) -> thread::JoinHandle<()> {
+            thread::spawn(move || {
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (mut stream, peer) = match listener.accept() {
+                        Ok(v) => v,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(15));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let Some(ctx) = ctx_slot.get() else {
+                        continue;
+                    };
+                    if in_flight.load(Ordering::Acquire) >= 64 {
+                        continue;
+                    }
+                    let ctx_w = Arc::clone(ctx);
+                    let inflight_w = Arc::clone(&in_flight);
+                    inflight_w.fetch_add(1, Ordering::AcqRel);
+                    thread::spawn(move || {
+                        let _guard = InFlightGuard(inflight_w);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                        // Handle up to 16 RFC 1035/7766 2-byte length-prefixed DNS queries per TCP connection.
+                        for _ in 0..16 {
+                            let mut len_buf = [0u8; 2];
+                            if stream.read_exact(&mut len_buf).is_err() {
+                                break;
+                            }
+                            let qlen = u16::from_be_bytes(len_buf) as usize;
+                            if !(12..=4096).contains(&qlen) {
+                                break;
+                            }
+                            let mut pkt = vec![0u8; qlen];
+                            if stream.read_exact(&mut pkt).is_err() {
+                                break;
+                            }
+                            let upstream = ctx_w.resolve_dns_upstream(peer, is_v6);
+                            if ctx_w.check_dns_packet(upstream, &pkt, "TCP").is_err() {
+                                if let Some(refused) = build_dns_refused_reply(&pkt) {
+                                    let rlen = (refused.len() as u16).to_be_bytes();
+                                    let _ = stream.write_all(&rlen);
+                                    let _ = stream.write_all(&refused);
+                                }
+                                continue;
+                            }
+                            let norm_upstream = match upstream.ip() {
+                                IpAddr::V6(v6) => v6
+                                    .to_ipv4_mapped()
+                                    .map(|v4| SocketAddr::new(IpAddr::V4(v4), upstream.port()))
+                                    .unwrap_or(upstream),
+                                IpAddr::V4(_) => upstream,
+                            };
+                            let Ok(mut up) =
+                                TcpStream::connect_timeout(&norm_upstream, Duration::from_secs(3))
+                            else {
+                                break;
+                            };
+                            let _ = up.set_read_timeout(Some(Duration::from_secs(3)));
+                            let _ = up.set_write_timeout(Some(Duration::from_secs(3)));
+                            if up.write_all(&len_buf).is_err() || up.write_all(&pkt).is_err() {
+                                break;
+                            }
+                            let mut rlen_buf = [0u8; 2];
+                            if up.read_exact(&mut rlen_buf).is_err() {
+                                break;
+                            }
+                            let rlen = u16::from_be_bytes(rlen_buf) as usize;
+                            if rlen == 0 {
+                                break;
+                            }
+                            let mut rbuf = vec![0u8; rlen];
+                            if up.read_exact(&mut rbuf).is_err() {
+                                break;
+                            }
+                            ctx_w.learn_dns_response_ips(&rbuf);
+                            if stream.write_all(&rlen_buf).is_err()
+                                || stream.write_all(&rbuf).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            })
+        }
+
+        pub(super) fn attach_ctx(&self, ctx: &Arc<SupervisorCtx>) {
             let _ = self.ctx_slot.set(Arc::clone(ctx));
         }
     }
@@ -938,14 +1135,231 @@ mod linux {
         (canonicalize_existing_prefix(&joined), cwd_str)
     }
 
-    fn child_exe_basename(pid: u32) -> Option<String> {
-        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-        let name = exe.file_name()?.to_str()?;
-        Some(
-            name.strip_suffix(" (deleted)")
-                .unwrap_or(name)
-                .to_ascii_lowercase(),
-        )
+    const TRUSTED_SYSTEM_EXE_DIRS: &[&str] = &[
+        "/usr/bin/",
+        "/bin/",
+        "/usr/local/bin/",
+        "/sbin/",
+        "/usr/sbin/",
+        "/snap/",
+        "/opt/",
+        "/nix/store/",
+        "/run/current-system/",
+        "/home/linuxbrew/.linuxbrew/",
+    ];
+
+    const TRUSTED_CLI_EXE_NAMES: &[&str] = &[
+        "ssh", "scp", "sftp", "gh", "glab", "kubectl", "helm", "aws", "gcloud", "ps", "pgrep",
+        "pkill", "pidof", "htop", "top",
+    ];
+
+    fn is_untrusted_exe_path(path: &Path, workspace_cwd: Option<&Path>) -> bool {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return true;
+        }
+        if path.starts_with("/tmp")
+            || path.starts_with("/var/tmp")
+            || path.starts_with("/dev/shm")
+        {
+            return true;
+        }
+        if let Some(ws) = workspace_cwd
+            && ws != Path::new("/")
+            && path.starts_with(ws)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn path_in_trusted_system_dir(path: &Path) -> bool {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        let s = path.to_string_lossy();
+        TRUSTED_SYSTEM_EXE_DIRS.iter().any(|pfx| s.starts_with(pfx))
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(super) struct ChildExeTrust {
+        pub(super) trusted_guard: Option<&'static str>,
+        pub(super) trusted_cli: Option<String>,
+    }
+
+    /// Snapshot of verified executable `(st_dev, st_ino)` identities captured at supervisor
+    /// startup BEFORE spawning the untrusted child, preventing basename-only spoofing such as
+    /// `cp /bin/cat /tmp/gh` or `cp /bin/sh /tmp/agent-taint`.
+    pub(super) struct TrustedExeRegistry {
+        guard_exes: HashMap<(u64, u64), &'static str>,
+        path_cli_exes: HashSet<(String, u64, u64)>,
+        workspace_cwd: Option<PathBuf>,
+    }
+
+    impl TrustedExeRegistry {
+        pub(super) fn capture(cwd: &Path) -> Self {
+            let workspace_cwd = fs::canonicalize(cwd).ok().or_else(|| {
+                if cwd.is_absolute() {
+                    Some(cwd.to_path_buf())
+                } else {
+                    None
+                }
+            });
+            let my_euid = unsafe { libc::geteuid() };
+            let mut guard_exes: HashMap<(u64, u64), &'static str> = HashMap::new();
+            let mut path_cli_exes: HashSet<(String, u64, u64)> = HashSet::new();
+
+            let mut gate_candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(cur_exe) = std::env::current_exe() {
+                if let Ok(meta) = fs::metadata(&cur_exe)
+                    && meta.is_file()
+                {
+                    guard_exes.insert((meta.dev(), meta.ino()), "agent-taint");
+                }
+                if let Some(parent) = cur_exe.parent() {
+                    gate_candidates.push(parent.join("agent-gate"));
+                }
+            }
+            gate_candidates.push(PathBuf::from("/usr/bin/agent-gate"));
+            gate_candidates.push(PathBuf::from("/usr/local/bin/agent-gate"));
+            if let Some(home) = std::env::var_os("HOME") {
+                gate_candidates.push(PathBuf::from(home).join(".cargo/bin/agent-gate"));
+            }
+            let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect())
+                .unwrap_or_default();
+            for dir in &path_dirs {
+                gate_candidates.push(dir.join("agent-gate"));
+            }
+            for cand in gate_candidates {
+                if let Ok(canon) = fs::canonicalize(&cand)
+                    && !is_untrusted_exe_path(&canon, workspace_cwd.as_deref())
+                    && let Ok(meta) = fs::metadata(&canon)
+                    && meta.is_file()
+                    && (meta.mode() & 0o022) == 0
+                    && (meta.uid() == 0 || meta.uid() == my_euid)
+                {
+                    guard_exes.insert((meta.dev(), meta.ino()), "agent-gate");
+                }
+            }
+
+            for &tool in TRUSTED_CLI_EXE_NAMES {
+                for dir in &path_dirs {
+                    let cand = dir.join(tool);
+                    if let Ok(canon) = fs::canonicalize(&cand)
+                        && let Ok(meta) = fs::metadata(&canon)
+                        && meta.is_file()
+                        && (meta.mode() & 0o111) != 0
+                    {
+                        if is_untrusted_exe_path(&canon, workspace_cwd.as_deref()) {
+                            continue;
+                        }
+                        if (meta.mode() & 0o002) == 0
+                            && (meta.uid() == 0 || meta.uid() == my_euid)
+                        {
+                            path_cli_exes.insert((tool.to_string(), meta.dev(), meta.ino()));
+                        }
+                        break;
+                    }
+                }
+            }
+
+            Self {
+                guard_exes,
+                path_cli_exes,
+                workspace_cwd,
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn from_parts(
+            guard_exes: HashMap<(u64, u64), &'static str>,
+            path_cli_exes: HashSet<(String, u64, u64)>,
+            workspace_cwd: Option<PathBuf>,
+        ) -> Self {
+            Self {
+                guard_exes,
+                path_cli_exes,
+                workspace_cwd,
+            }
+        }
+
+        pub(super) fn classify_exe_meta(
+            &self,
+            raw_exe_path: &Path,
+            dev: u64,
+            ino: u64,
+            uid: u32,
+            mode: u32,
+        ) -> ChildExeTrust {
+            let raw_str = raw_exe_path.to_string_lossy();
+            if raw_str.is_empty()
+                || raw_str.ends_with(" (deleted)")
+                || raw_str.starts_with("memfd:")
+            {
+                return ChildExeTrust::default();
+            }
+
+            if let Some(&guard_name) = self.guard_exes.get(&(dev, ino)) {
+                return ChildExeTrust {
+                    trusted_guard: Some(guard_name),
+                    trusted_cli: Some(guard_name.to_string()),
+                };
+            }
+
+            if is_untrusted_exe_path(raw_exe_path, self.workspace_cwd.as_deref()) {
+                return ChildExeTrust::default();
+            }
+
+            let Some(base) = raw_exe_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase())
+            else {
+                return ChildExeTrust::default();
+            };
+
+            let system_trusted =
+                path_in_trusted_system_dir(raw_exe_path) && uid == 0 && (mode & 0o022) == 0;
+            let pre_resolved_path =
+                (mode & 0o002) == 0 && self.path_cli_exes.contains(&(base.clone(), dev, ino));
+
+            if system_trusted || pre_resolved_path {
+                ChildExeTrust {
+                    trusted_guard: None,
+                    trusted_cli: Some(base),
+                }
+            } else {
+                ChildExeTrust::default()
+            }
+        }
+
+        pub(super) fn classify_child(&self, pid: u32) -> ChildExeTrust {
+            let exe_proc = format!("/proc/{pid}/exe");
+            let Ok(raw_exe_path) = fs::read_link(&exe_proc) else {
+                return ChildExeTrust::default();
+            };
+            let Ok(meta) = fs::metadata(&exe_proc) else {
+                return ChildExeTrust::default();
+            };
+            if !meta.is_file() {
+                return ChildExeTrust::default();
+            }
+            self.classify_exe_meta(
+                &raw_exe_path,
+                meta.dev(),
+                meta.ino(),
+                meta.uid(),
+                meta.mode(),
+            )
+        }
     }
 
     /// Client binaries permitted to read their OWN non-key config files when executing directly.
@@ -977,6 +1391,148 @@ mod linux {
             }
             _ => false,
         }
+    }
+
+    /// Parse `sun_path` from a Linux `sockaddr_un` buffer, returning `@name` for abstract
+    /// namespace sockets (leading NUL byte) or the filesystem path string.
+    pub(super) fn parse_unix_sockaddr(raw: &[u8]) -> Option<String> {
+        if raw.len() <= 2 {
+            return None;
+        }
+        let family = u16::from_ne_bytes([raw[0], raw[1]]) as i32;
+        if family != libc::AF_UNIX {
+            return None;
+        }
+        let path_bytes = &raw[2..raw.len().min(110)];
+        if path_bytes.is_empty() {
+            return None;
+        }
+        if path_bytes[0] == 0 {
+            let rest = &path_bytes[1..];
+            let last_nonzero = rest.iter().rposition(|&b| b != 0)?;
+            let name = String::from_utf8_lossy(&rest[..=last_nonzero]).replace('\0', "");
+            if name.is_empty() {
+                None
+            } else {
+                Some(format!("@{name}"))
+            }
+        } else {
+            let end = path_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(path_bytes.len());
+            if end == 0 {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&path_bytes[..end]).into_owned())
+            }
+        }
+    }
+
+    fn capture_ssh_auth_socks() -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(raw) = std::env::var("SSH_AUTH_SOCK") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let norm = normalize_lexical_path(trimmed);
+                if !norm.is_empty() {
+                    out.push(norm);
+                }
+                if let Ok(canon) = fs::canonicalize(trimmed) {
+                    let cs = canon.to_string_lossy().into_owned();
+                    if !out.contains(&cs) {
+                        out.push(cs);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Return `Some(category)` when an `AF_UNIX` socket path targets a high-risk host, container
+    /// runtime, credential agent, or D-Bus/systemd control socket.
+    pub(super) fn is_blocked_unix_socket_path(
+        path: &str,
+        ssh_auth_sock: Option<&str>,
+    ) -> Option<&'static str> {
+        let is_abstract = path.starts_with('@');
+        let body = path.strip_prefix('@').unwrap_or(path);
+        if body.is_empty() {
+            return None;
+        }
+        let norm = normalize_lexical_path(body);
+        let lower = norm.to_ascii_lowercase();
+        let file_name_lower = lower.rsplit('/').next().unwrap_or(&lower);
+
+        // 1. Exact `$SSH_AUTH_SOCK` captured at supervisor startup
+        if let Some(sock) = ssh_auth_sock {
+            let sock_trimmed = sock.trim();
+            if !sock_trimmed.is_empty() {
+                let sock_norm = normalize_lexical_path(sock_trimmed);
+                if norm == sock_norm || body == sock_trimmed {
+                    return Some("SSH agent socket ($SSH_AUTH_SOCK)");
+                }
+            }
+        }
+
+        // 2. Container runtimes
+        if matches!(
+            file_name_lower,
+            "docker.sock"
+                | "dockerd.sock"
+                | "podman.sock"
+                | "crio.sock"
+                | "cri-dockerd.sock"
+                | "buildkitd.sock"
+        ) || file_name_lower == "containerd.sock"
+            || file_name_lower.starts_with("containerd.sock.")
+            || file_name_lower.contains("nerdctl")
+            || lower.contains("/nerdctl/")
+        {
+            return Some("container runtime socket");
+        }
+
+        // 3. Credential agents (SSH, GPG, smartcard, GNOME keyring)
+        let has_ssh_parent_dir = lower
+            .split('/')
+            .any(|seg| seg.starts_with("ssh-"));
+        if (has_ssh_parent_dir && file_name_lower.starts_with("agent."))
+            || file_name_lower.starts_with("ssh-agent")
+            || file_name_lower == "openssh_agent"
+            || file_name_lower.starts_with("s.gpg-agent")
+            || file_name_lower == "s.scdaemon"
+            || lower.ends_with("/keyring/ssh")
+            || lower.ends_with("/keyring/pkcs11")
+            || lower.ends_with("/keyring/control")
+            || lower.ends_with("/gcr/ssh")
+        {
+            return Some("credential agent socket");
+        }
+
+        // 4. Session/system D-Bus & systemd control sockets (allowing journal/stdout etc.)
+        if matches!(
+            lower.as_str(),
+            "/run/dbus/system_bus_socket"
+                | "/var/run/dbus/system_bus_socket"
+                | "/run/systemd/private"
+                | "/var/run/systemd/private"
+        ) {
+            return Some("D-Bus/systemd control socket");
+        }
+        if let Some(rest) = lower
+            .strip_prefix("/run/user/")
+            .or_else(|| lower.strip_prefix("/var/run/user/"))
+            && let Some((uid_seg, tail)) = rest.split_once('/')
+            && !uid_seg.is_empty()
+            && (tail == "bus" || tail == "systemd/private")
+        {
+            return Some("D-Bus/systemd control socket");
+        }
+        if is_abstract && lower.starts_with("/tmp/dbus-") {
+            return Some("D-Bus session bus socket");
+        }
+
+        None
     }
 
     fn parse_sockaddr(raw: &[u8]) -> Option<SocketAddr> {
@@ -1034,16 +1590,57 @@ mod linux {
         }
     }
 
-    struct SupervisorCtx {
+    pub(super) struct SupervisorCtx {
         state_dir: PathBuf,
         session_id: String,
         cwd_str: String,
         policy: Policy,
         audit_only: bool,
+        trusted_exes: TrustedExeRegistry,
+        ssh_auth_socks: Vec<String>,
         net: Mutex<NetState>,
     }
 
     impl SupervisorCtx {
+        #[cfg(test)]
+        pub(super) fn new_for_test(
+            state_dir: PathBuf,
+            allow_loopback: bool,
+            allowed_patterns: Vec<String>,
+            dns_proxy_v4: SocketAddr,
+            dns_tcp_proxy_v4: SocketAddr,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                state_dir,
+                session_id: "test-supervise".to_string(),
+                cwd_str: "/tmp".to_string(),
+                policy: Policy::default(),
+                audit_only: false,
+                trusted_exes: TrustedExeRegistry::from_parts(HashMap::new(), HashSet::new(), None),
+                ssh_auth_socks: Vec::new(),
+                net: Mutex::new(NetState {
+                    allow_all_net: false,
+                    allow_loopback,
+                    proxy_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+                    dns_proxy_v4,
+                    dns_proxy_v6: None,
+                    dns_tcp_proxy_v4,
+                    dns_tcp_proxy_v6: None,
+                    allowed_patterns,
+                    static_v4: BTreeSet::new(),
+                    static_v6: BTreeSet::new(),
+                    cidr_v4: Vec::new(),
+                    cidr_v6: Vec::new(),
+                    dns_v4: BTreeSet::from([Ipv4Addr::new(127, 0, 0, 53)]),
+                    dns_v6: BTreeSet::new(),
+                    dynamic_v4: HashSet::new(),
+                    dynamic_v6: HashSet::new(),
+                    redirected_dns_peers: HashMap::new(),
+                    logged_blocks: HashSet::new(),
+                }),
+            })
+        }
+
         fn record_runtime_block(&self, target_host: Option<String>, reason: &str, detail: Option<String>) {
             let key = format!("{target_host:?}:{reason}");
             if let Ok(mut n) = self.net.lock()
@@ -1099,6 +1696,166 @@ mod linux {
             Ok(())
         }
 
+        fn check_unix_socket_dest(&self, pid: u32, raw_unix_path: &str) -> Result<(), i32> {
+            let check_one = |candidate: &str| -> Option<&'static str> {
+                if self.ssh_auth_socks.is_empty() {
+                    is_blocked_unix_socket_path(candidate, None)
+                } else {
+                    self.ssh_auth_socks
+                        .iter()
+                        .find_map(|s| is_blocked_unix_socket_path(candidate, Some(s.as_str())))
+                }
+            };
+
+            let mut blocked = check_one(raw_unix_path);
+            let mut display_path = raw_unix_path.to_string();
+            if blocked.is_none() && !raw_unix_path.starts_with('@') {
+                let (resolved, _) = resolve_child_path(pid, libc::AT_FDCWD, raw_unix_path);
+                let resolved_str = resolved.to_string_lossy().into_owned();
+                if let Some(why) = check_one(&resolved_str) {
+                    blocked = Some(why);
+                    display_path = resolved_str;
+                }
+            }
+
+            if let Some(why) = blocked {
+                let reason = format!(
+                    "agent-taint (runtime): BLOCKED AF_UNIX socket access ({why}: `{display_path}`)"
+                );
+                self.record_runtime_block(None, &reason, Some(raw_unix_path.to_string()));
+                if !self.audit_only {
+                    return Err(libc::EACCES);
+                }
+            }
+            Ok(())
+        }
+
+        fn handle_truncate_notif(
+            &self,
+            listener_fd: RawFd,
+            notif: &SeccompNotif,
+            path_ptr: u64,
+        ) {
+            let raw_path = match read_child_cstring(notif.pid, path_ptr, 4096) {
+                Ok(s) => s,
+                Err(errno) => {
+                    send_resp(listener_fd, notif.id, 0, -errno, 0);
+                    return;
+                }
+            };
+            if !notif_id_valid(listener_fd, notif.id) {
+                return;
+            }
+            let (resolved, child_cwd) = resolve_child_path(notif.pid, libc::AT_FDCWD, &raw_path);
+            let resolved_str = resolved.to_string_lossy();
+            let lex_raw = normalize_lexical_path(&raw_path);
+            let lex_resolved = normalize_lexical_path(&resolved_str);
+            let child_exe = self.trusted_exes.classify_child(notif.pid);
+
+            if (matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
+                || matches_persistence_write_path_with_cwd(&raw_path, Some(&child_cwd)))
+                && child_exe.trusted_guard.is_none()
+            {
+                let reason = format!(
+                    "agent-taint (runtime): BLOCKED `truncate` on protected persistence/guard path `{resolved_str}`"
+                );
+                self.record_runtime_block(None, &reason, Some(raw_path));
+                if !self.audit_only {
+                    send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
+                    return;
+                }
+            } else if let Some(why) =
+                matches_credential_path(&lex_resolved, Some(&child_cwd), &self.policy)
+                    .or_else(|| matches_credential_path(&lex_raw, Some(&child_cwd), &self.policy))
+                    .or_else(|| matches_credential_path(&raw_path, Some(&child_cwd), &self.policy))
+            {
+                let reason = format!(
+                    "agent-taint (runtime): BLOCKED `truncate` on credential path ({why}: `{lex_resolved}`)"
+                );
+                self.record_runtime_block(None, &reason, Some(raw_path));
+                if !self.audit_only {
+                    send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
+                    return;
+                }
+            }
+            if notif_id_valid(listener_fd, notif.id) {
+                send_resp(listener_fd, notif.id, 0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE);
+            }
+        }
+
+        fn handle_chmod_notif(
+            &self,
+            listener_fd: RawFd,
+            notif: &SeccompNotif,
+            dirfd: i32,
+            path_ptr: u64,
+            mode: u32,
+            op_name: &str,
+        ) {
+            let raw_path = match read_child_cstring(notif.pid, path_ptr, 4096) {
+                Ok(s) => s,
+                Err(errno) => {
+                    send_resp(listener_fd, notif.id, 0, -errno, 0);
+                    return;
+                }
+            };
+            if !notif_id_valid(listener_fd, notif.id) {
+                return;
+            }
+            let (resolved, child_cwd) = resolve_child_path(notif.pid, dirfd, &raw_path);
+            let resolved_str = resolved.to_string_lossy();
+
+            // Block setting setuid (`0o4000`) or setgid (`0o2000`) bits unconditionally.
+            if (mode & 0o6000) != 0 {
+                let reason = format!(
+                    "agent-taint (runtime): BLOCKED `{op_name}` setting setuid/setgid mode `0o{mode:o}` on `{resolved_str}`"
+                );
+                self.record_runtime_block(None, &reason, Some(raw_path));
+                if !self.audit_only {
+                    send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
+                    return;
+                }
+            } else {
+                let lex_raw = normalize_lexical_path(&raw_path);
+                let lex_resolved = normalize_lexical_path(&resolved_str);
+                let child_exe = self.trusted_exes.classify_child(notif.pid);
+
+                if (matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
+                    || matches_persistence_write_path_with_cwd(&raw_path, Some(&child_cwd)))
+                    && child_exe.trusted_guard.is_none()
+                {
+                    let reason = format!(
+                        "agent-taint (runtime): BLOCKED `{op_name}` on protected persistence/guard path `{resolved_str}`"
+                    );
+                    self.record_runtime_block(None, &reason, Some(raw_path));
+                    if !self.audit_only {
+                        send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
+                        return;
+                    }
+                } else if let Some(why) =
+                    matches_credential_path(&lex_resolved, Some(&child_cwd), &self.policy)
+                        .or_else(|| {
+                            matches_credential_path(&lex_raw, Some(&child_cwd), &self.policy)
+                        })
+                        .or_else(|| {
+                            matches_credential_path(&raw_path, Some(&child_cwd), &self.policy)
+                        })
+                {
+                    let reason = format!(
+                        "agent-taint (runtime): BLOCKED `{op_name}` on credential path ({why}: `{lex_resolved}`)"
+                    );
+                    self.record_runtime_block(None, &reason, Some(raw_path));
+                    if !self.audit_only {
+                        send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
+                        return;
+                    }
+                }
+            }
+            if notif_id_valid(listener_fd, notif.id) {
+                send_resp(listener_fd, notif.id, 0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE);
+            }
+        }
+
         fn handle_open_notif(
             &self,
             listener_fd: RawFd,
@@ -1126,13 +1883,12 @@ mod linux {
 
             let (resolved, child_cwd) = resolve_child_path(notif.pid, dirfd, &raw_path);
             let resolved_str = resolved.to_string_lossy();
-            let exe_base = child_exe_basename(notif.pid);
+            let child_exe = self.trusted_exes.classify_child(notif.pid);
 
             if write_intent
                 && (matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
                     || matches_persistence_write_path_with_cwd(&raw_path, Some(&child_cwd)))
-                && exe_base.as_deref() != Some("agent-taint")
-                && exe_base.as_deref() != Some("agent-gate")
+                && child_exe.trusted_guard.is_none()
             {
                 let reason = format!(
                     "agent-taint (runtime): BLOCKED write open to persistence/guard path `{resolved_str}`"
@@ -1161,7 +1917,7 @@ mod linux {
                     || lex_resolved.ends_with("/environ"));
             let proc_env_blocked = is_proc_environ
                 && !matches!(
-                    exe_base.as_deref(),
+                    child_exe.trusted_cli.as_deref(),
                     Some("ps" | "pgrep" | "pkill" | "pidof" | "htop" | "top")
                 );
 
@@ -1180,7 +1936,11 @@ mod linux {
                     .or_else(|| {
                         matches_credential_path(&raw_path, Some(&child_cwd), &self.policy)
                     })
-                && !client_allowed_own_config(exe_base.as_deref(), &proc_normalized, write_intent)
+                && !client_allowed_own_config(
+                    child_exe.trusted_cli.as_deref(),
+                    &proc_normalized,
+                    write_intent,
+                )
             {
                 let reason = format!(
                     "agent-taint (runtime): BLOCKED credential open ({why}: `{proc_normalized}`)"
@@ -1309,6 +2069,27 @@ mod linux {
             }
         }
 
+        fn record_redirected_dns_peer(&self, dup_fd: RawFd, dst: SocketAddr) {
+            let mut lss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut lslen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let rc_name = unsafe {
+                libc::getsockname(dup_fd, &mut lss as *mut _ as *mut libc::sockaddr, &mut lslen)
+            };
+            if rc_name == 0 {
+                let slice = unsafe {
+                    std::slice::from_raw_parts(
+                        &lss as *const _ as *const u8,
+                        (lslen as usize).min(std::mem::size_of::<libc::sockaddr_storage>()),
+                    )
+                };
+                if let Some(local_addr) = parse_sockaddr(slice)
+                    && let Ok(mut n) = self.net.lock()
+                {
+                    n.redirected_dns_peers.insert(local_addr, dst);
+                }
+            }
+        }
+
         fn maybe_redirect_dns_connect(
             &self,
             listener_fd: RawFd,
@@ -1319,16 +2100,24 @@ mod linux {
             if dst.port() != 53 {
                 return None;
             }
-            let (allow_all, is_sys_dns, proxy_v4, proxy_v6) = {
+            let (allow_all, is_sys_dns, udp_v4, udp_v6, tcp_v4, tcp_v6) = {
                 let n = self.net.lock().ok()?;
                 (
                     n.allow_all_net,
                     n.is_system_dns_server(dst.ip()),
                     n.dns_proxy_v4,
                     n.dns_proxy_v6,
+                    n.dns_tcp_proxy_v4,
+                    n.dns_tcp_proxy_v6,
                 )
             };
-            if allow_all || !is_sys_dns || dst == proxy_v4 || Some(dst) == proxy_v6 {
+            if allow_all
+                || !is_sys_dns
+                || dst == udp_v4
+                || Some(dst) == udp_v6
+                || dst == tcp_v4
+                || Some(dst) == tcp_v6
+            {
                 return None;
             }
             let dup_fd = dup_child_fd_via_pidfd(notif.pid as libc::pid_t, child_fd).ok()?;
@@ -1343,7 +2132,7 @@ mod linux {
                     &mut opt_len,
                 )
             };
-            if rc_opt != 0 || sock_type != libc::SOCK_DGRAM {
+            if rc_opt != 0 || (sock_type != libc::SOCK_DGRAM && sock_type != libc::SOCK_STREAM) {
                 unsafe {
                     libc::close(dup_fd);
                 }
@@ -1357,16 +2146,33 @@ mod linux {
             } == 0
                 && ss.ss_family as i32 == libc::AF_INET6;
 
-            let target = if is_sock_v6 {
-                let Some(p6) = proxy_v6 else {
+            let target = match (sock_type, is_sock_v6) {
+                (libc::SOCK_DGRAM, true) => match udp_v6 {
+                    Some(p6) => p6,
+                    None => {
+                        unsafe {
+                            libc::close(dup_fd);
+                        }
+                        return Some(Err(libc::EACCES));
+                    }
+                },
+                (libc::SOCK_DGRAM, false) => udp_v4,
+                (libc::SOCK_STREAM, true) => match tcp_v6 {
+                    Some(p6) => p6,
+                    None => {
+                        unsafe {
+                            libc::close(dup_fd);
+                        }
+                        return Some(Err(libc::EACCES));
+                    }
+                },
+                (libc::SOCK_STREAM, false) => tcp_v4,
+                _ => {
                     unsafe {
                         libc::close(dup_fd);
                     }
-                    return Some(Err(libc::EACCES));
-                };
-                p6
-            } else {
-                proxy_v4
+                    return None;
+                }
             };
             if !notif_id_valid(listener_fd, notif.id) {
                 unsafe {
@@ -1415,31 +2221,17 @@ mod linux {
                 let err = std::io::Error::last_os_error()
                     .raw_os_error()
                     .unwrap_or(libc::EACCES);
+                if err == libc::EINPROGRESS && sock_type == libc::SOCK_STREAM {
+                    self.record_redirected_dns_peer(dup_fd, dst);
+                }
                 unsafe {
                     libc::close(dup_fd);
                 }
                 return Some(Err(err));
             }
-            let mut lss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-            let mut lslen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            let rc_name = unsafe {
-                libc::getsockname(dup_fd, &mut lss as *mut _ as *mut libc::sockaddr, &mut lslen)
-            };
+            self.record_redirected_dns_peer(dup_fd, dst);
             unsafe {
                 libc::close(dup_fd);
-            }
-            if rc_name == 0 {
-                let slice = unsafe {
-                    std::slice::from_raw_parts(
-                        &lss as *const _ as *const u8,
-                        (lslen as usize).min(std::mem::size_of::<libc::sockaddr_storage>()),
-                    )
-                };
-                if let Some(local_addr) = parse_sockaddr(slice)
-                    && let Ok(mut n) = self.net.lock()
-                {
-                    n.redirected_dns_peers.insert(local_addr, dst);
-                }
             }
             Some(Ok(()))
         }
@@ -1503,7 +2295,7 @@ mod linux {
             }
         }
 
-        fn check_udp_dns_packet(&self, dst: SocketAddr, pkt: &[u8]) -> Result<(), i32> {
+        fn check_dns_packet(&self, dst: SocketAddr, pkt: &[u8], proto: &str) -> Result<(), i32> {
             let (allow_all, is_sys_dns, patterns) = {
                 let Ok(n) = self.net.lock() else {
                     return Err(libc::EACCES);
@@ -1520,7 +2312,7 @@ mod linux {
             if !is_sys_dns {
                 let host_str = dst.ip().to_string();
                 let reason = format!(
-                    "agent-taint (runtime): BLOCKED UDP DNS query to untrusted resolver `{host_str}:53`"
+                    "agent-taint (runtime): BLOCKED {proto} DNS query to untrusted resolver `{host_str}:53`"
                 );
                 self.record_runtime_block(Some(host_str), &reason, None);
                 return if self.audit_only {
@@ -1561,7 +2353,7 @@ mod linux {
                 Ok(())
             } else {
                 let reason = format!(
-                    "agent-taint (runtime): BLOCKED DNS resolution/query for unallowlisted host `{qname}`"
+                    "agent-taint (runtime): BLOCKED {proto} DNS resolution/query for unallowlisted host `{qname}`"
                 );
                 self.record_runtime_block(Some(qname), &reason, None);
                 if self.audit_only {
@@ -1572,7 +2364,11 @@ mod linux {
             }
         }
 
-        fn check_socket_dest(&self, dst: SocketAddr, udp_payload: Option<&[u8]>) -> Result<(), i32> {
+        pub(super) fn check_socket_dest(
+            &self,
+            dst: SocketAddr,
+            udp_payload: Option<&[u8]>,
+        ) -> Result<(), i32> {
             // 1. Always permit connections to our own `LocalEgressProxy` listener (which enforces
             //    HTTP `Host` and TLS `ClientHello` SNI hostname rules itself).
             {
@@ -1584,32 +2380,6 @@ mod linux {
                 }
             }
 
-            // 2. UDP DNS packet on port 53 with readable packet payload -> inspect QNAME!
-            if dst.port() == 53
-                && let Some(pkt) = udp_payload
-            {
-                return self.check_udp_dns_packet(dst, pkt);
-            }
-
-            // 3. System DNS `connect(udp_fd, resolver:53)` (glibc connects UDP socket before `send`/`sendmmsg`):
-            //    permit `connect()` to system loopback/configured DNS resolver on port 53 ONLY when the
-            //    resolver is loopback/`/etc/resolv.conf` (not arbitrary external `:53` servers!).
-            //    Wait: if glibc calls `connect()` on a UDP socket and then `sendto(NULL)`/`write()`,
-            //    `sendto(NULL)` wouldn't inspect QNAME unless `sendmmsg`/`sendmsg` or proxy is used,
-            //    so only allow direct `:53` `connect()` when destination IP itself is in `ip_allowed`
-            //    OR system loopback `127.0.0.53:53` (systemd-resolved local stub).
-            let allowed = {
-                let Ok(n) = self.net.lock() else {
-                    return Err(libc::EACCES);
-                };
-                (dst.port() == 53
-                    && dst.ip() == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)))
-                    || n.ip_allowed(dst.ip())
-            };
-            if allowed {
-                return Ok(());
-            }
-
             let ip_str = match dst.ip() {
                 IpAddr::V6(v6) => v6
                     .to_ipv4_mapped()
@@ -1617,6 +2387,40 @@ mod linux {
                     .unwrap_or_else(|| v6.to_string()),
                 IpAddr::V4(v4) => v4.to_string(),
             };
+
+            // 2. Port 53 (DNS) MUST ALWAYS undergo QNAME inspection:
+            //    - UDP `sendto`/`sendmsg` with readable payload -> inspect QNAME directly.
+            //    - Connected UDP/TCP `:53` to system resolvers is redirected by
+            //      `maybe_redirect_dns_connect` into `LocalDnsProxy` BEFORE reaching here.
+            //    - Any remaining port-53 connection (including `127.0.0.53:53`, loopback `:53`
+            //      when `allow_loopback` is true, or untrusted resolvers) fails closed so DNS
+            //      exfiltration via `dig +tcp @127.0.0.53` or direct TCP `:53` cannot bypass QNAME checks.
+            if dst.port() == 53 {
+                if let Some(pkt) = udp_payload {
+                    return self.check_dns_packet(dst, pkt, "UDP");
+                }
+                let reason = format!(
+                    "agent-taint (runtime): BLOCKED uninspected DNS connection to `{ip_str}:53`"
+                );
+                self.record_runtime_block(Some(ip_str), &reason, None);
+                return if self.audit_only {
+                    Ok(())
+                } else {
+                    Err(libc::EACCES)
+                };
+            }
+
+            // 3. Non-DNS connections must target an allowlisted IP/CIDR or dynamically learned DNS IP.
+            let allowed = {
+                let Ok(n) = self.net.lock() else {
+                    return Err(libc::EACCES);
+                };
+                n.ip_allowed(dst.ip())
+            };
+            if allowed {
+                return Ok(());
+            }
+
             let reason = format!(
                 "agent-taint (runtime): BLOCKED network connection to unallowlisted destination `{ip_str}:{}`",
                 dst.port()
@@ -1843,6 +2647,39 @@ mod linux {
                 return;
             }
 
+            if nr == libc::SYS_truncate {
+                self.handle_truncate_notif(listener_fd, notif, args[0]);
+                return;
+            }
+            if nr == libc::SYS_fchmodat || nr == SYS_FCHMODAT2 {
+                let op_name = if nr == SYS_FCHMODAT2 {
+                    "fchmodat2"
+                } else {
+                    "fchmodat"
+                };
+                self.handle_chmod_notif(
+                    listener_fd,
+                    notif,
+                    args[0] as i32,
+                    args[1],
+                    args[2] as u32,
+                    op_name,
+                );
+                return;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if nr == libc::SYS_chmod {
+                self.handle_chmod_notif(
+                    listener_fd,
+                    notif,
+                    libc::AT_FDCWD,
+                    args[0],
+                    args[1] as u32,
+                    "chmod",
+                );
+                return;
+            }
+
             if nr == libc::SYS_execve {
                 self.handle_exec_notif(listener_fd, notif, libc::AT_FDCWD, args[0], args[1], 0);
                 return;
@@ -1876,7 +2713,6 @@ mod linux {
                 if !notif_id_valid(listener_fd, notif.id) {
                     return;
                 }
-                // Non-IP socket families (`AF_UNIX`, `AF_NETLINK`, `AF_UNSPEC` UDP disconnect) proceed.
                 if let Some(dst) = parse_sockaddr(&sbuf[..addr_len]) {
                     if let Some(res) =
                         self.maybe_redirect_dns_connect(listener_fd, notif, child_fd, dst)
@@ -1895,6 +2731,11 @@ mod linux {
                         send_resp(listener_fd, notif.id, 0, -e, 0);
                         return;
                     }
+                } else if let Some(unix_path) = parse_unix_sockaddr(&sbuf[..addr_len])
+                    && let Err(e) = self.check_unix_socket_dest(notif.pid, &unix_path)
+                {
+                    send_resp(listener_fd, notif.id, 0, -e, 0);
+                    return;
                 }
                 if notif_id_valid(listener_fd, notif.id) {
                     send_resp(listener_fd, notif.id, 0, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE);
@@ -1927,8 +2768,13 @@ mod linux {
                 if !notif_id_valid(listener_fd, notif.id) {
                     return;
                 }
-                if let Some(dst) = parse_sockaddr(&sbuf[..addr_len])
-                    && let Err(e) = self.check_socket_dest(dst, pkt_slice)
+                if let Some(dst) = parse_sockaddr(&sbuf[..addr_len]) {
+                    if let Err(e) = self.check_socket_dest(dst, pkt_slice) {
+                        send_resp(listener_fd, notif.id, 0, -e, 0);
+                        return;
+                    }
+                } else if let Some(unix_path) = parse_unix_sockaddr(&sbuf[..addr_len])
+                    && let Err(e) = self.check_unix_socket_dest(notif.pid, &unix_path)
                 {
                     send_resp(listener_fd, notif.id, 0, -e, 0);
                     return;
@@ -1986,6 +2832,15 @@ mod linux {
                             continue;
                         }
                         let Some(dst) = parse_sockaddr(&sbuf[..name_len]) else {
+                            if let Some(unix_path) = parse_unix_sockaddr(&sbuf[..name_len]) {
+                                if !notif_id_valid(listener_fd, notif.id) {
+                                    return;
+                                }
+                                if let Err(e) = self.check_unix_socket_dest(notif.pid, &unix_path) {
+                                    send_resp(listener_fd, notif.id, 0, -e, 0);
+                                    return;
+                                }
+                            }
                             continue;
                         };
                         let mut pkt = [0u8; 512];
@@ -2100,6 +2955,11 @@ mod linux {
             .map(|c| parse_resolv_conf(&c))
             .unwrap_or_default();
 
+        // Capture trusted executable `(st_dev, st_ino)` identities and `$SSH_AUTH_SOCK` BEFORE
+        // spawning the untrusted child so the child cannot spoof exemptions.
+        let trusted_exes = TrustedExeRegistry::capture(opts.cwd);
+        let ssh_auth_socks = capture_ssh_auth_socks();
+
         // Start `LocalEgressProxy` and `LocalDnsProxy` in the supervisor process BEFORE forking so
         // their listener/forwarder threads never inherit the child's seccomp filter!
         let proxy = LocalEgressProxy::start(allowed_patterns.clone())
@@ -2107,9 +2967,11 @@ mod linux {
         let proxy_addr = proxy.local_addr();
         let proxy_url = proxy.proxy_url();
         let dns_proxy = LocalDnsProxy::start()
-            .context("starting local UDP DNS proxy for runtime supervisor")?;
+            .context("starting local UDP/TCP DNS proxy for runtime supervisor")?;
         let dns_proxy_v4 = dns_proxy.v4_addr;
         let dns_proxy_v6 = dns_proxy.v6_addr;
+        let dns_tcp_proxy_v4 = dns_proxy.tcp_v4_addr;
+        let dns_tcp_proxy_v6 = dns_proxy.tcp_v6_addr;
 
         let filter = build_seccomp_filter();
         let c_prog = CString::new(opts.cmd[0].as_str())
@@ -2288,12 +3150,16 @@ mod linux {
             cwd_str: opts.cwd.to_string_lossy().into_owned(),
             policy: eff.into_owned(),
             audit_only,
+            trusted_exes,
+            ssh_auth_socks,
             net: Mutex::new(NetState {
                 allow_all_net: opts.allow_all_net,
                 allow_loopback,
                 proxy_addr,
                 dns_proxy_v4,
                 dns_proxy_v6,
+                dns_tcp_proxy_v4,
+                dns_tcp_proxy_v6,
                 allowed_patterns,
                 static_v4: resolved_allow.ipv4,
                 static_v6: resolved_allow.ipv6,
@@ -2505,5 +3371,412 @@ mod tests {
             super::linux::normalize_lexical_path("/proc/thread-self/task/../environ"),
             "/proc/thread-self/environ"
         );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn seccomp_filter_blocks_io_uring_and_ptrace_and_notifies_truncate_chmod() {
+        use super::linux::{
+            BPF_JMP_JEQ_K, BPF_LD_W_ABS, BPF_RET_K, CURRENT_AUDIT_ARCH, SECCOMP_RET_ALLOW,
+            SECCOMP_RET_ERRNO, SECCOMP_RET_USER_NOTIF, SYS_FCHMODAT2, SockFilter,
+            build_seccomp_filter,
+        };
+
+        // Pure-Rust classic BPF VM over a 64-byte `seccomp_data` buffer.
+        fn eval_seccomp(insns: &[SockFilter], arch: u32, nr: libc::c_long, args: [u64; 6]) -> u32 {
+            let mut data = [0u8; 64];
+            data[0..4].copy_from_slice(&(nr as i32).to_ne_bytes());
+            data[4..8].copy_from_slice(&arch.to_ne_bytes());
+            for (i, arg) in args.iter().enumerate() {
+                let off = 16 + i * 8;
+                data[off..off + 8].copy_from_slice(&arg.to_ne_bytes());
+            }
+            let mut acc: u32 = 0;
+            let mut pc: usize = 0;
+            while pc < insns.len() {
+                let insn = insns[pc];
+                match insn.code {
+                    BPF_LD_W_ABS => {
+                        let off = insn.k as usize;
+                        acc = u32::from_ne_bytes(data[off..off + 4].try_into().unwrap());
+                        pc += 1;
+                    }
+                    BPF_JMP_JEQ_K => {
+                        let skip = if acc == insn.k { insn.jt } else { insn.jf } as usize;
+                        pc += 1 + skip;
+                    }
+                    BPF_RET_K => return insn.k,
+                    other => panic!("unexpected classic BPF opcode 0x{other:04x}"),
+                }
+            }
+            panic!("seccomp BPF program ran off end without returning");
+        }
+
+        let filter = build_seccomp_filter();
+        let enosys = SECCOMP_RET_ERRNO | (libc::ENOSYS as u32);
+        let eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+
+        // Wrong architecture is denied with EPERM
+        assert_eq!(eval_seccomp(&filter, 0xdead_beef, libc::SYS_read, [0; 6]), eperm);
+
+        // io_uring syscalls are blocked in-kernel with ENOSYS
+        for nr in [
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+        ] {
+            assert_eq!(
+                eval_seccomp(&filter, CURRENT_AUDIT_ARCH, nr, [0; 6]),
+                enosys,
+                "expected ENOSYS for io_uring syscall {nr}"
+            );
+        }
+
+        // Cross-process memory inspection/debugging syscalls are blocked in-kernel with EPERM
+        for nr in [
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+        ] {
+            assert_eq!(
+                eval_seccomp(&filter, CURRENT_AUDIT_ARCH, nr, [0; 6]),
+                eperm,
+                "expected EPERM for syscall {nr}"
+            );
+        }
+
+        // truncate, fchmodat, fchmodat2 (and chmod on x86_64) route to USER_NOTIF
+        for nr in [
+            libc::SYS_truncate,
+            libc::SYS_fchmodat,
+            SYS_FCHMODAT2,
+            libc::SYS_openat,
+            libc::SYS_connect,
+        ] {
+            assert_eq!(
+                eval_seccomp(&filter, CURRENT_AUDIT_ARCH, nr, [0; 6]),
+                SECCOMP_RET_USER_NOTIF,
+                "expected USER_NOTIF for syscall {nr}"
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            eval_seccomp(&filter, CURRENT_AUDIT_ARCH, libc::SYS_chmod, [0; 6]),
+            SECCOMP_RET_USER_NOTIF
+        );
+
+        // sendto with dest_addr == NULL fast-paths to ALLOW; non-NULL routes to USER_NOTIF
+        assert_eq!(
+            eval_seccomp(&filter, CURRENT_AUDIT_ARCH, libc::SYS_sendto, [0; 6]),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_seccomp(
+                &filter,
+                CURRENT_AUDIT_ARCH,
+                libc::SYS_sendto,
+                [0, 0, 0, 0, 0x7fff_1234_0000, 16]
+            ),
+            SECCOMP_RET_USER_NOTIF
+        );
+        assert_eq!(
+            eval_seccomp(
+                &filter,
+                CURRENT_AUDIT_ARCH,
+                libc::SYS_sendto,
+                [0, 0, 0, 0, 0x0000_0001_0000_0000, 16]
+            ),
+            SECCOMP_RET_USER_NOTIF
+        );
+
+        // Ordinary read syscall is allowed
+        assert_eq!(
+            eval_seccomp(&filter, CURRENT_AUDIT_ARCH, libc::SYS_read, [0; 6]),
+            SECCOMP_RET_ALLOW
+        );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn trusted_exe_registry_rejects_spoofed_tmp_binaries_and_allows_verified_exes() {
+        use std::collections::{HashMap, HashSet};
+        use std::os::unix::fs::MetadataExt;
+        use std::path::{Path, PathBuf};
+
+        use super::linux::{ChildExeTrust, TrustedExeRegistry};
+
+        let mut guard_exes = HashMap::new();
+        guard_exes.insert((10, 1001), "agent-taint");
+        guard_exes.insert((10, 1002), "agent-gate");
+
+        let mut path_cli_exes = HashSet::new();
+        path_cli_exes.insert(("gh".to_string(), 20, 2001));
+
+        let reg = TrustedExeRegistry::from_parts(
+            guard_exes,
+            path_cli_exes,
+            Some(PathBuf::from("/home/user/project")),
+        );
+
+        // Spoofed `/tmp/gh` (user-owned OR even root-owned) MUST be rejected
+        assert_eq!(
+            reg.classify_exe_meta(Path::new("/tmp/gh"), 30, 3001, 1000, 0o100755),
+            ChildExeTrust::default()
+        );
+        assert_eq!(
+            reg.classify_exe_meta(Path::new("/tmp/gh"), 30, 3001, 0, 0o100755),
+            ChildExeTrust::default()
+        );
+        // Spoofed `/tmp/agent-taint` with non-matching inode MUST be rejected
+        assert_eq!(
+            reg.classify_exe_meta(Path::new("/tmp/agent-taint"), 30, 9999, 1000, 0o100755),
+            ChildExeTrust::default()
+        );
+        // Spoofed workspace binary `<cwd>/gh` MUST be rejected
+        assert_eq!(
+            reg.classify_exe_meta(
+                Path::new("/home/user/project/gh"),
+                20,
+                2001,
+                1000,
+                0o100755
+            ),
+            ChildExeTrust::default()
+        );
+        // Deleted binary `/usr/bin/gh (deleted)` MUST be rejected
+        assert_eq!(
+            reg.classify_exe_meta(Path::new("/usr/bin/gh (deleted)"), 1, 1, 0, 0o100755),
+            ChildExeTrust::default()
+        );
+        // World-writable or group-writable `/usr/local/bin/gh` MUST be rejected
+        assert_eq!(
+            reg.classify_exe_meta(Path::new("/usr/local/bin/gh"), 1, 1, 0, 0o100777),
+            ChildExeTrust::default()
+        );
+        assert_eq!(
+            reg.classify_exe_meta(Path::new("/usr/local/bin/gh"), 1, 1, 0, 0o100775),
+            ChildExeTrust::default()
+        );
+        // Unverified non-root binary in `/usr/local/bin/gh` not in pre-resolved PATH MUST be rejected
+        assert_eq!(
+            reg.classify_exe_meta(Path::new("/usr/local/bin/gh"), 1, 999, 1000, 0o100755),
+            ChildExeTrust::default()
+        );
+
+        // Root-owned, non-group/world-writable `/usr/bin/gh` PASSES
+        assert_eq!(
+            reg.classify_exe_meta(Path::new("/usr/bin/gh"), 1, 500, 0, 0o100755),
+            ChildExeTrust {
+                trusted_guard: None,
+                trusted_cli: Some("gh".to_string()),
+            }
+        );
+
+        // Pre-resolved PATH executable `/home/user/.local/bin/gh` PASSES with exact inode, fails with wrong inode
+        assert_eq!(
+            reg.classify_exe_meta(
+                Path::new("/home/user/.local/bin/gh"),
+                20,
+                2001,
+                1000,
+                0o100755
+            ),
+            ChildExeTrust {
+                trusted_guard: None,
+                trusted_cli: Some("gh".to_string()),
+            }
+        );
+        assert_eq!(
+            reg.classify_exe_meta(
+                Path::new("/home/user/.local/bin/gh"),
+                20,
+                2002,
+                1000,
+                0o100755
+            ),
+            ChildExeTrust::default()
+        );
+
+        // Real `current_exe()` captured at startup matches by `(st_dev, st_ino)`
+        let captured = TrustedExeRegistry::capture(Path::new("/nonexistent-workspace-test"));
+        let cur_exe = std::env::current_exe().unwrap();
+        let meta = std::fs::metadata(&cur_exe).unwrap();
+        let trust = captured.classify_exe_meta(&cur_exe, meta.dev(), meta.ino(), meta.uid(), meta.mode());
+        assert_eq!(trust.trusted_guard, Some("agent-taint"));
+        assert_eq!(trust.trusted_cli.as_deref(), Some("agent-taint"));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn is_blocked_unix_socket_path_blocks_privileged_and_allows_benign_sockets() {
+        use super::linux::{is_blocked_unix_socket_path, parse_unix_sockaddr};
+
+        // Parse filesystem and abstract sockaddr_un buffers
+        let mut fs_sa = Vec::new();
+        fs_sa.extend_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
+        fs_sa.extend_from_slice(b"/var/run/docker.sock\0");
+        assert_eq!(
+            parse_unix_sockaddr(&fs_sa).as_deref(),
+            Some("/var/run/docker.sock")
+        );
+
+        let mut abs_sa = Vec::new();
+        abs_sa.extend_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
+        abs_sa.push(0); // abstract socket prefix
+        abs_sa.extend_from_slice(b"/tmp/dbus-AbCdEf1234");
+        assert_eq!(
+            parse_unix_sockaddr(&abs_sa).as_deref(),
+            Some("@/tmp/dbus-AbCdEf1234")
+        );
+
+        let custom_ssh_sock = Some("/home/user/.custom/agent.sock");
+
+        for blocked in [
+            "/var/run/docker.sock",
+            "/run/podman/podman.sock",
+            "/run/containerd/containerd.sock",
+            "/run/crio/crio.sock",
+            "/run/buildkit/buildkitd.sock",
+            "/run/nerdctl/nerdctl.sock",
+            "/tmp/../var/run/docker.sock",
+            "/tmp/ssh-XXXXXX1234/agent.9999",
+            "/run/user/1000/ssh-agent.socket",
+            "/run/user/1000/gnupg/S.gpg-agent",
+            "/run/user/1000/gnupg/S.gpg-agent.ssh",
+            "/run/user/1000/gnupg/S.scdaemon",
+            "/run/user/1000/keyring/ssh",
+            "/run/user/1000/keyring/pkcs11",
+            "/run/user/1000/keyring/control",
+            "/home/user/.custom/agent.sock",
+            "/run/dbus/system_bus_socket",
+            "/var/run/dbus/system_bus_socket",
+            "/run/user/1000/bus",
+            "/run/systemd/private",
+            "/run/user/1000/systemd/private",
+            "@/tmp/dbus-AbCdEf1234",
+        ] {
+            assert!(
+                is_blocked_unix_socket_path(blocked, custom_ssh_sock).is_some(),
+                "expected UNIX socket `{blocked}` to be blocked"
+            );
+        }
+
+        for allowed in [
+            "/tmp/.X11-unix/X0",
+            "@/tmp/.X11-unix/X0",
+            "/run/user/1000/wayland-0",
+            "/run/user/1000/pulse/native",
+            "/run/user/1000/pipewire-0",
+            "/run/systemd/journal/stdout",
+            "/tmp/rust-analyzer-1234.sock",
+            "/tmp/test-proxy.sock",
+            "/var/run/nscd/socket",
+        ] {
+            assert!(
+                is_blocked_unix_socket_path(allowed, custom_ssh_sock).is_none(),
+                "expected harmless UNIX socket `{allowed}` to be allowed"
+            );
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn check_socket_dest_blocks_uninspected_dns_and_tcp_dns_proxy_refuses_unallowlisted_qname() {
+        use std::io::{Read, Write};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+        use std::time::Duration;
+
+        use super::linux::{LocalDnsProxy, SupervisorCtx};
+
+        let tmp_state = std::env::temp_dir().join(format!(
+            "agent-taint-supervise-dns-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_state);
+
+        let dns_proxy = LocalDnsProxy::start().expect("start LocalDnsProxy");
+        // Even with allow_loopback = true, uninspected port-53 connections (including 127.0.0.53:53)
+        // MUST fail closed in `check_socket_dest`!
+        let ctx = SupervisorCtx::new_for_test(
+            tmp_state.clone(),
+            true,
+            vec!["api.github.com".to_string()],
+            dns_proxy.v4_addr,
+            dns_proxy.tcp_v4_addr,
+        );
+        dns_proxy.attach_ctx(&ctx);
+
+        assert_eq!(
+            ctx.check_socket_dest(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)), 53),
+                None
+            ),
+            Err(libc::EACCES)
+        );
+        assert_eq!(
+            ctx.check_socket_dest(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53),
+                None
+            ),
+            Err(libc::EACCES)
+        );
+        assert_eq!(
+            ctx.check_socket_dest(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+                None
+            ),
+            Err(libc::EACCES)
+        );
+        // Non-53 loopback remains allowed when allow_loopback = true
+        assert_eq!(
+            ctx.check_socket_dest(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+                None
+            ),
+            Ok(())
+        );
+
+        // Send a TCP length-prefixed DNS query for `secret.evil.com` to LocalDnsProxy's TCP listener
+        // and verify it returns RCODE=5 (REFUSED) instead of forwarding!
+        let mut query = vec![0x42, 0x24, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        for lbl in ["secret", "evil", "com"] {
+            query.push(lbl.len() as u8);
+            query.extend_from_slice(lbl.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+
+        let mut stream = TcpStream::connect(dns_proxy.tcp_v4_addr).expect("connect TCP DNS proxy");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .unwrap();
+        stream.write_all(&query).unwrap();
+
+        let mut rlen_buf = [0u8; 2];
+        stream.read_exact(&mut rlen_buf).unwrap();
+        let rlen = u16::from_be_bytes(rlen_buf) as usize;
+        let mut resp = vec![0u8; rlen];
+        stream.read_exact(&mut resp).unwrap();
+        assert_eq!(&resp[..2], &[0x42, 0x24], "DNS transaction ID must match");
+        assert_ne!(resp[2] & 0x80, 0, "QR=1 response flag must be set");
+        assert_eq!(resp[3] & 0x0f, 5, "RCODE must be 5 (REFUSED)");
+
+        drop(stream);
+        drop(dns_proxy);
+        let _ = std::fs::remove_dir_all(&tmp_state);
     }
 }

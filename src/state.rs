@@ -221,6 +221,7 @@ fn is_non_overridable_deny_reason(core_reason: &str) -> bool {
         || core_reason.contains("expanding agent-taint allowlist")
         || core_reason.contains("modifying agent-taint")
         || core_reason.contains("installing or removing agent-taint")
+        || core_reason.contains("uninstalling agent-taint")
         || core_reason.contains("removing untrusted repo")
         || core_reason.contains("applying discovered allowlists")
 }
@@ -320,16 +321,21 @@ pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Optio
     let norm_home = canonicalize_with_nonexistent_tail(trusted_home);
     let norm_cand = canonicalize_with_nonexistent_tail(candidate);
 
-    // Must live inside the user's trusted home directory (blocks `/tmp/evil`, `/var/tmp/...`, etc.).
-    if !norm_cand.starts_with(&norm_home) {
+    // Must live strictly inside the user's trusted home directory (blocks `/tmp/evil`, `/var/tmp/...`, and `$HOME` itself).
+    if !norm_cand.starts_with(&norm_home) || norm_cand == norm_home {
         return false;
     }
 
     // Reject if the override points inside the current working directory (e.g., an untrusted repo
-    // setting `XDG_CONFIG_HOME=$PWD/.evil`), unless cwd itself is the user's home directory.
+    // setting `XDG_CONFIG_HOME=$PWD/.evil`), ONLY when `cwd` is strictly inside `trusted_home`.
+    // When a GUI IDE spawns a hook with `cwd = /` (or an ancestor/directory outside `$HOME`),
+    // `norm_cwd` is not a subdirectory of `norm_home`, so valid `~/.custom-xdg` overrides remain accepted.
     if let Some(cwd_path) = cwd {
         let norm_cwd = canonicalize_with_nonexistent_tail(cwd_path);
-        if norm_cwd != norm_home && (norm_cand == norm_cwd || norm_cand.starts_with(&norm_cwd)) {
+        if norm_cwd.starts_with(&norm_home)
+            && norm_cwd != norm_home
+            && (norm_cand == norm_cwd || norm_cand.starts_with(&norm_cwd))
+        {
             return false;
         }
     }
@@ -357,6 +363,32 @@ pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Optio
     true
 }
 
+/// Resolve the trusted XDG config base directory (`$XDG_CONFIG_HOME` when valid under `home`,
+/// otherwise `home/.config`).
+pub fn trusted_config_base_dir(home: &Path, cwd: Option<&Path>) -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        let p = PathBuf::from(&xdg);
+        if is_trusted_xdg_override(&p, home, cwd) {
+            return p;
+        }
+    }
+    home.join(".config")
+}
+
+/// Resolve a named subdirectory (e.g. `"agent-taint"` or `"agent-gate"`) under the trusted XDG
+/// config base directory, ensuring neither the XDG root nor the subdirectory escapes `home` or
+/// points inside a repository `cwd`.
+pub fn trusted_config_subdir(home: &Path, cwd: Option<&Path>, app: &str) -> PathBuf {
+    let base = trusted_config_base_dir(home, cwd);
+    let sub = base.join(app);
+    if is_trusted_xdg_override(&sub, home, cwd) {
+        return sub;
+    }
+    home.join(".config").join(app)
+}
+
 pub fn default_state_dir() -> Result<PathBuf> {
     let home = trusted_home_dir()?;
     let cwd = std::env::current_dir().ok();
@@ -365,7 +397,9 @@ pub fn default_state_dir() -> Result<PathBuf> {
     {
         let p = PathBuf::from(&xdg);
         let at_dir = p.join("agent-taint");
-        if is_trusted_xdg_override(&at_dir, &home, cwd.as_deref()) {
+        if is_trusted_xdg_override(&p, &home, cwd.as_deref())
+            && is_trusted_xdg_override(&at_dir, &home, cwd.as_deref())
+        {
             return Ok(at_dir.join("sessions"));
         }
     }
@@ -725,6 +759,30 @@ mod tests {
             home,
             Some(repo)
         ));
+        // Candidate equal to home itself rejected.
+        assert!(!is_trusted_xdg_override(home, home, Some(repo)));
+
+        // GUI IDE spawning hook with `cwd = /`, `/home`, or `/tmp/external` must NOT reject valid `~/.custom-xdg`!
+        for ext_cwd in [Path::new("/"), Path::new("/home"), Path::new("/tmp/external-proj")] {
+            assert!(
+                is_trusted_xdg_override(
+                    Path::new("/home/alice/.custom-xdg/agent-taint"),
+                    home,
+                    Some(ext_cwd)
+                ),
+                "legitimate ~/.custom-xdg must be accepted when cwd is {}",
+                ext_cwd.display()
+            );
+            assert!(
+                !is_trusted_xdg_override(
+                    Path::new("/tmp/evil-xdg/agent-taint"),
+                    home,
+                    Some(ext_cwd)
+                ),
+                "/tmp/evil-xdg outside $HOME must still be rejected when cwd is {}",
+                ext_cwd.display()
+            );
+        }
     }
 
     #[test]

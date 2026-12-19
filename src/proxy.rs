@@ -14,10 +14,59 @@ const MAX_TLS_RECORD_PAYLOAD: usize = 16 * 1024 + 2048;
 const MAX_TLS_HANDSHAKE_STREAM: usize = 32 * 1024;
 const MAX_TLS_RECORDS_FOR_HELLO: usize = 8;
 
-/// Normalize a host or allowlist pattern into a lowercase hostname or literal IP
-/// (stripping `http(s)://`, `:port`, trailing `/...` path/query/fragment, `[...]` IPv6 brackets,
-/// and trailing FQDN dot).
-fn normalize_pattern_host(raw: &str) -> Option<String> {
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let decoded = ((hi << 4) | lo) as u8;
+            // Reject NUL, control bytes, and percent-encoded path separators (`%2f` / `%5c`) to block path smuggling.
+            if decoded <= 0x1f || decoded == 0x7f || decoded == b'/' || decoded == b'\\' {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] <= 0x1f || bytes[i] == 0x7f || bytes[i] == b'\\' {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Normalize a URL subpath or HTTP origin-form path into canonical `"/seg1/seg2"` (no trailing slash,
+/// `""` for root `/`), rejecting `..` parent traversal, backslashes, percent-encoded slashes, or control bytes.
+fn normalize_subpath_segments(raw_path: &str) -> Option<String> {
+    let path_only = raw_path.split(['?', '#']).next().unwrap_or("");
+    let decoded = percent_decode_path(path_only)?;
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        segs.push(seg);
+    }
+    if segs.is_empty() {
+        Some(String::new())
+    } else {
+        Some(format!("/{}", segs.join("/")))
+    }
+}
+
+/// Parse an allowlist pattern or raw authority into `(lowercase_host, optional_non_empty_subpath)`.
+fn parse_pattern_host_and_subpath(raw: &str) -> Option<(String, Option<String>)> {
     let mut s = raw.trim();
     if s.is_empty() {
         return None;
@@ -27,7 +76,22 @@ fn normalize_pattern_host(raw: &str) -> Option<String> {
     } else if s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://") {
         s = &s[7..];
     }
-    s = s.split(['/', '?', '#']).next().unwrap_or("");
+    if s.contains(['?', '#']) {
+        return None;
+    }
+    let (authority, subpath) = match s.split_once('/') {
+        Some((auth, rest)) => {
+            let norm_sub = normalize_subpath_segments(rest)?;
+            let opt_sub = if norm_sub.is_empty() {
+                None
+            } else {
+                Some(norm_sub)
+            };
+            (auth, opt_sub)
+        }
+        None => (s, None),
+    };
+    let s = authority;
     if s.is_empty() || s.contains('@') || s.chars().any(char::is_whitespace) {
         return None;
     }
@@ -41,40 +105,56 @@ fn normalize_pattern_host(raw: &str) -> Option<String> {
             }
         }
         let clean = ip_part.trim().to_ascii_lowercase();
-        return if clean.is_empty() { None } else { Some(clean) };
+        return if clean.is_empty() {
+            None
+        } else {
+            Some((clean, subpath))
+        };
     }
-    if s.matches(':').count() == 1 {
+    let host_part = if s.matches(':').count() == 1 {
         let (h_part, port_part) = s.split_once(':')?;
         let port = port_part.parse::<u16>().ok()?;
         if port == 0 {
             return None;
         }
-        s = h_part;
+        h_part
+    } else {
+        s
+    };
+    let clean = host_part.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        None
+    } else {
+        Some((clean, subpath))
     }
-    let clean = s.trim().trim_end_matches('.').to_ascii_lowercase();
-    if clean.is_empty() { None } else { Some(clean) }
 }
 
-/// Match a concrete hostname against an allowlist pattern (exact match, `*.example.com`,
-/// or a host+subpath entry like `raw.githubusercontent.com/org/repo/`).
-/// Loopback (`localhost`, `127.0.0.1`, `::1`) is NOT implicitly bypassed; it matches only
-/// when explicitly included in `patterns`.
-pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
-    let Some(h) = normalize_pattern_host(host) else {
-        return false;
-    };
+/// Normalize a pure host (with no non-empty `/subpath`) into a lowercase hostname or literal IP.
+fn normalize_pattern_host(raw: &str) -> Option<String> {
+    let (host, subpath) = parse_pattern_host_and_subpath(raw)?;
+    if subpath.is_some() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn normalized_host_matches(h: &str, p: &str) -> bool {
     if h.contains('*') {
         return false;
     }
-    let Some(p) = normalize_pattern_host(pattern) else {
-        return false;
-    };
     if let Some(suffix) = p.strip_prefix("*.") {
-        if suffix.is_empty() || suffix.contains('*') || h.parse::<IpAddr>().is_ok() {
+        // Require >= 2 DNS labels in suffix (rejecting `*` and single-TLD `*.com`), and match subdomains ONLY (never apex).
+        if suffix.is_empty()
+            || !suffix.contains('.')
+            || suffix.starts_with('.')
+            || suffix.contains('*')
+            || h.parse::<IpAddr>().is_ok()
+        {
             return false;
         }
-        // Matches `sub.example.com` and `a.b.example.com`, as well as apex `example.com`
-        h == suffix || h.ends_with(&format!(".{suffix}"))
+        let dot_suffix = format!(".{suffix}");
+        h.len() > dot_suffix.len() && h.ends_with(&dot_suffix)
     } else {
         if p.contains('*') {
             return false;
@@ -90,8 +170,47 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     }
 }
 
+/// Match a concrete `(host, optional_http_request_path)` against an allowlist pattern.
+/// - Patterns containing a `/subpath` (e.g. `raw.githubusercontent.com/myorg/myrepo/`) NEVER match
+///   when `request_path` is `None` (HTTPS `CONNECT`, TLS SNI, or DNS QNAME whole-host checks);
+///   for plain HTTP proxy requests (`Some(path)`), they match only when the normalized path equals
+///   or lies under the pattern's `/subpath` segment boundary.
+/// - Wildcards `*.example.com` require `suffix.contains('.')` and match subdomains only (not apex).
+pub fn target_matches_pattern(host: &str, request_path: Option<&str>, pattern: &str) -> bool {
+    let Some(h) = normalize_pattern_host(host) else {
+        return false;
+    };
+    let Some((p_host, p_subpath)) = parse_pattern_host_and_subpath(pattern) else {
+        return false;
+    };
+    if !normalized_host_matches(&h, &p_host) {
+        return false;
+    }
+    match p_subpath {
+        None => true,
+        Some(pat_prefix) => {
+            let Some(raw_req_path) = request_path else {
+                return false;
+            };
+            let Some(norm_req) = normalize_subpath_segments(raw_req_path) else {
+                return false;
+            };
+            norm_req == pat_prefix
+                || norm_req
+                    .strip_prefix(&pat_prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    }
+}
+
+pub fn target_is_allowed(host: &str, request_path: Option<&str>, patterns: &[String]) -> bool {
+    patterns
+        .iter()
+        .any(|p| target_matches_pattern(host, request_path, p))
+}
+
 pub fn host_is_allowed(host: &str, patterns: &[String]) -> bool {
-    patterns.iter().any(|p| host_matches_pattern(host, p))
+    target_is_allowed(host, None, patterns)
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -154,7 +273,12 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
 /// Non-public addresses (loopback, unspecified, link-local/IMDS, unique-local, RFC1918, and IPv4-mapped
 /// equivalents) are rejected unless a matching pattern itself is `"localhost"` (for loopback IPs) or
 /// a literal private/loopback IP equal to the resolved IP.
-fn resolved_ip_allowed_for_host(host: &str, ip: IpAddr, patterns: &[String]) -> bool {
+fn resolved_ip_allowed_for_target(
+    host: &str,
+    ip: IpAddr,
+    request_path: Option<&str>,
+    patterns: &[String],
+) -> bool {
     let canon = canonical_ip(ip);
     if !is_restricted_ip(canon) {
         return true;
@@ -175,10 +299,10 @@ fn resolved_ip_allowed_for_host(host: &str, ip: IpAddr, patterns: &[String]) -> 
     }
 
     for pat in patterns {
-        if !host_matches_pattern(host, pat) {
+        if !target_matches_pattern(host, request_path, pat) {
             continue;
         }
-        let Some(norm_pat) = normalize_pattern_host(pat) else {
+        let Some((norm_pat, _)) = parse_pattern_host_and_subpath(pat) else {
             continue;
         };
         if norm_pat == "localhost" && is_loopback_ip(canon) {
@@ -195,6 +319,11 @@ fn resolved_ip_allowed_for_host(host: &str, ip: IpAddr, patterns: &[String]) -> 
     false
 }
 
+#[cfg(test)]
+fn resolved_ip_allowed_for_host(host: &str, ip: IpAddr, patterns: &[String]) -> bool {
+    resolved_ip_allowed_for_target(host, ip, None, patterns)
+}
+
 enum ResolvedUpstream {
     Allowed(Vec<SocketAddr>),
     BlockedIp(IpAddr),
@@ -204,6 +333,7 @@ enum ResolvedUpstream {
 fn resolve_and_validate_upstream(
     host: &str,
     port: u16,
+    request_path: Option<&str>,
     patterns: &[String],
 ) -> ResolvedUpstream {
     let addrs: Vec<SocketAddr> = match (host, port).to_socket_addrs() {
@@ -214,7 +344,7 @@ fn resolve_and_validate_upstream(
         return ResolvedUpstream::ResolveError("DNS returned no addresses".into());
     }
     for sa in &addrs {
-        if !resolved_ip_allowed_for_host(host, sa.ip(), patterns) {
+        if !resolved_ip_allowed_for_target(host, sa.ip(), request_path, patterns) {
             return ResolvedUpstream::BlockedIp(canonical_ip(sa.ip()));
         }
     }
@@ -789,7 +919,7 @@ fn handle_client(
         return Ok(());
     };
 
-    if !is_connect {
+    let http_path = if !is_connect {
         if saw_transfer_encoding {
             write_http_error(
                 &mut client,
@@ -808,20 +938,28 @@ fn handle_client(
             );
             return Ok(());
         }
-    }
+        let Some(p) = extract_origin_form_path(target) else {
+            write_http_error(&mut client, "400 Bad Request", "", "Invalid HTTP request path\n");
+            return Ok(());
+        };
+        Some(p)
+    } else {
+        None
+    };
 
-    if !host_is_allowed(&host, patterns) {
+    if !target_is_allowed(&host, http_path.as_deref(), patterns) {
         if let Ok(mut g) = blocked_hosts.lock()
             && !g.contains(&host)
         {
             g.push(host.clone());
         }
-        let body = format!("Blocked by agent-taint egress proxy: host `{host}` is not allowlisted\n");
+        let body = format!("Blocked by agent-taint egress proxy: target on `{host}` is not allowlisted\n");
         write_http_error(&mut client, "403 Forbidden", "X-Agent-Taint-Blocked: 1\r\n", &body);
         return Ok(());
     }
 
-    let upstream_addrs = match resolve_and_validate_upstream(&host, port, patterns) {
+    let upstream_addrs =
+        match resolve_and_validate_upstream(&host, port, http_path.as_deref(), patterns) {
         ResolvedUpstream::Allowed(addrs) => addrs,
         ResolvedUpstream::BlockedIp(ip) => {
             let body = format!(
@@ -876,10 +1014,7 @@ fn handle_client(
         let _ = client.shutdown(std::net::Shutdown::Write);
         let _ = t1.join();
     } else {
-        let Some(path) = extract_origin_form_path(target) else {
-            write_http_error(&mut client, "400 Bad Request", "", "Invalid HTTP request path\n");
-            return Ok(());
-        };
+        let path = http_path.expect("validated for non-CONNECT requests above");
         let mut upstream = match connect_any(&upstream_addrs) {
             Ok(s) => s,
             Err(e) => {
@@ -983,18 +1118,56 @@ mod tests {
     }
 
     #[test]
-    fn host_matching_supports_exact_wildcard_and_does_not_implicitly_bypass_loopback() {
+    fn host_matching_enforces_subpath_scope_subdomain_only_wildcards_and_no_implicit_loopback() {
         let pats = vec![
             "api.github.com".into(),
             "*.crates.io".into(),
+            "*.com".into(),
             "https://raw.githubusercontent.com:443/org/repo/".into(),
         ];
         assert!(host_is_allowed("api.github.com", &pats));
         assert!(host_is_allowed("API.GITHUB.COM.", &pats));
         assert!(host_is_allowed("static.crates.io", &pats));
         assert!(host_is_allowed("a.b.crates.io", &pats));
-        assert!(host_is_allowed("crates.io", &pats));
-        assert!(host_is_allowed("raw.githubusercontent.com", &pats));
+        // Wildcard `*.crates.io` must match subdomains ONLY, NOT apex `crates.io`!
+        assert!(!host_is_allowed("crates.io", &pats));
+        // Single-TLD wildcard `*.com` must be rejected!
+        assert!(!host_is_allowed("example.com", &pats));
+        assert!(!host_is_allowed("sub.example.com", &pats));
+        // Subpath entry `raw.githubusercontent.com/org/repo/` MUST NOT turn into whole-host allowlist on CONNECT!
+        assert!(!host_is_allowed("raw.githubusercontent.com", &pats));
+        // Plain HTTP with visible request path matches ONLY under `/org/repo` prefix (blocking traversal & sibling paths)!
+        assert!(target_is_allowed(
+            "raw.githubusercontent.com",
+            Some("/org/repo/main/README.md"),
+            &pats
+        ));
+        assert!(target_is_allowed(
+            "raw.githubusercontent.com",
+            Some("/org/repo"),
+            &pats
+        ));
+        assert!(!target_is_allowed(
+            "raw.githubusercontent.com",
+            Some("/org/repo-evil/secret"),
+            &pats
+        ));
+        assert!(!target_is_allowed(
+            "raw.githubusercontent.com",
+            Some("/other-org/exfil"),
+            &pats
+        ));
+        assert!(!target_is_allowed(
+            "raw.githubusercontent.com",
+            Some("/org/repo/../../other-org/exfil"),
+            &pats
+        ));
+        assert!(!target_is_allowed(
+            "raw.githubusercontent.com",
+            Some("/org/repo/%2e%2e/%2e%2e/other-org/exfil"),
+            &pats
+        ));
+
         // Loopback is NOT allowed unless explicitly listed
         assert!(!host_is_allowed("127.0.0.1", &pats));
         assert!(!host_is_allowed("localhost", &pats));
@@ -1006,6 +1179,65 @@ mod tests {
         assert!(host_is_allowed("localhost", &with_loopback));
         assert!(host_is_allowed("127.0.0.1", &with_loopback));
         assert!(!host_is_allowed("::1", &with_loopback));
+    }
+
+    #[test]
+    fn local_egress_proxy_enforces_subpath_for_plain_http_and_blocks_connect_on_subpath_pattern() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = upstream.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                );
+            }
+        });
+
+        let proxy = LocalEgressProxy::start(vec![format!("127.0.0.1:{}/allowed/prefix/", up_addr.port())]).unwrap();
+
+        // 1. HTTPS CONNECT on subpath-only entry MUST be rejected with 403!
+        {
+            let mut c = TcpStream::connect(proxy.addr).unwrap();
+            write!(
+                c,
+                "CONNECT {up_addr} HTTP/1.1\r\nHost: {up_addr}\r\n\r\n"
+            )
+            .unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "got: {resp}");
+        }
+
+        // 2. Plain HTTP to disallowed path on same host MUST be rejected with 403!
+        {
+            let mut c = TcpStream::connect(proxy.addr).unwrap();
+            write!(
+                c,
+                "GET http://{up_addr}/other/exfil HTTP/1.1\r\nHost: {up_addr}\r\n\r\n"
+            )
+            .unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "got: {resp}");
+        }
+
+        // 3. Plain HTTP matching `/allowed/prefix/...` succeeds!
+        {
+            let mut c = TcpStream::connect(proxy.addr).unwrap();
+            write!(
+                c,
+                "GET http://{up_addr}/allowed/prefix/data.json HTTP/1.1\r\nHost: {up_addr}\r\n\r\n"
+            )
+            .unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+        }
+
+        let _ = up_thread.join();
     }
 
     #[test]

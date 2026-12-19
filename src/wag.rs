@@ -327,7 +327,7 @@ pub fn verify_wag_jwt(
 pub fn fetch_jwks_url(url: &str) -> Result<JwksDocument> {
     let is_https = validate_wag_http_url(url, "JWKS")?;
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsS", "--max-time", "10", "--max-redirs", "0"]);
+    cmd.args(["-sS", "--fail-with-body", "--max-time", "10", "--max-redirs", "0"]);
     if is_https {
         cmd.args(["--proto", "=https"]);
     } else {
@@ -337,7 +337,9 @@ pub fn fetch_jwks_url(url: &str) -> Result<JwksDocument> {
     let out = cmd.output().context("running curl to fetch JWKS")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("fetching JWKS from {url} failed: {}", err.trim());
+        let body = String::from_utf8_lossy(&out.stdout);
+        let detail = crate::sync::format_curl_failure_detail(err.trim(), body.trim());
+        bail!("fetching JWKS from {url} failed: {detail}");
     }
     serde_json::from_slice(&out.stdout).context("parsing fetched JWKS JSON")
 }
@@ -373,7 +375,8 @@ pub fn exchange_wag_for_token(
 ) -> Result<WagTokenResponse> {
     let is_https = validate_wag_http_url(token_endpoint, "WAG token endpoint")?;
     let mut args = vec![
-        "-fsS".to_string(),
+        "-sS".to_string(),
+        "--fail-with-body".to_string(),
         "--max-time".to_string(),
         "15".to_string(),
         "--max-redirs".to_string(),
@@ -406,10 +409,9 @@ pub fn exchange_wag_for_token(
         .context("running curl for RFC 7523 WAG token exchange")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "WAG token exchange at {token_endpoint} failed: {}",
-            err.trim()
-        );
+        let body = String::from_utf8_lossy(&out.stdout);
+        let detail = crate::sync::format_curl_failure_detail(err.trim(), body.trim());
+        bail!("WAG token exchange at {token_endpoint} failed: {detail}");
     }
     serde_json::from_slice(&out.stdout).context("parsing OAuth token response JSON")
 }

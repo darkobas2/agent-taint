@@ -1035,6 +1035,22 @@ pub fn run_hook(
                 decision.reason = None;
             }
 
+            let is_headless_agent = eff.non_interactive
+                || policy.non_interactive
+                || crate::policy::is_cloud_managed_agent(policy_path);
+            if !is_audit_only
+                && !is_eff_audit
+                && matches!(decision.verdict, Verdict::Ask)
+                && is_headless_agent
+            {
+                decision.verdict = Verdict::Deny;
+                let suffix = " [headless agent: interactive prompt denied]";
+                decision.reason = Some(match decision.reason.take() {
+                    Some(r) if !r.is_empty() => format!("{r}{suffix}"),
+                    _ => format!("agent-taint: BLOCKED{suffix}"),
+                });
+            }
+
             if decision.verdict != Verdict::Allow {
                 let action = match decision.verdict {
                     Verdict::Ask => "ask",
@@ -1066,7 +1082,7 @@ pub fn run_hook(
                     } else if harness == HookHarness::Cursor {
                         println!("{}", json!({ "permission": "allow", "decision": "allow" }));
                     } else if harness == HookHarness::Vscode {
-                        println!("{}", vscode_pre_output("allow", None));
+                        println!("{{}}");
                     }
                     return ExitCode::SUCCESS;
                 }
@@ -1075,7 +1091,14 @@ pub fn run_hook(
             match harness {
                 HookHarness::Vscode => match decision.verdict {
                     Verdict::Allow => {
-                        println!("{}", vscode_pre_output("allow", None));
+                        let defer_for_plan = harness_plan_mode
+                            && (is_write_tool_name(&inv.tool_name)
+                                || is_shell_tool_name(&inv.tool_name));
+                        if is_taintd_mode && !is_audit_only && !is_eff_audit && !defer_for_plan {
+                            println!("{}", vscode_pre_output("allow", None));
+                        } else {
+                            println!("{{}}");
+                        }
                         ExitCode::SUCCESS
                     }
                     Verdict::Ask => {
@@ -1218,7 +1241,28 @@ pub fn run_hook(
                 },
                 HookHarness::Opencode => match decision.verdict {
                     Verdict::Allow => ExitCode::SUCCESS,
-                    Verdict::Ask | Verdict::Deny => {
+                    Verdict::Ask => {
+                        if !is_headless_agent
+                            && crate::policy::is_opencode_untainted_taintd_deferrable_ask(
+                                &state, &inv, policy,
+                            )
+                        {
+                            ExitCode::SUCCESS
+                        } else {
+                            let base_reason = decision.reason.unwrap_or_default();
+                            let hint = if let Some(cmd_hint) =
+                                crate::policy::suggest_allow_cmd_hint(&inv)
+                            {
+                                format!(
+                                    " (OpenCode hooks cannot prompt interactively; if safe, run `agent-taint allow-cmd add {cmd_hint}`)"
+                                )
+                            } else {
+                                " (OpenCode hooks cannot prompt interactively; if safe, allow via `agent-taint allow-cmd add <cmd>` or policy)".to_string()
+                            };
+                            emit_pre_deny(harness, &format!("{base_reason}{hint}"))
+                        }
+                    }
+                    Verdict::Deny => {
                         let reason = decision.reason.unwrap_or_default();
                         emit_pre_deny(harness, &reason)
                     }

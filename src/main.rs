@@ -33,7 +33,10 @@ use crate::config_cmd::{
 };
 use crate::discover::run_discover;
 use crate::hooks::{HookHarness, HookPhase, run_hook};
-use crate::install::{Harness, install_harness, install_system_managed, run_interactive_setup};
+use crate::install::{
+    Harness, install_system_managed, install_targets, run_interactive_setup,
+    uninstall_system_managed, uninstall_targets,
+};
 use crate::policy::{
     Policy, PolicyMode, default_policy_path, fleet_policy_path_for, load_policy, save_policy,
     update_policy,
@@ -328,7 +331,7 @@ enum Cmd {
         #[arg(long)]
         nudge: bool,
     },
-    /// Switch enforcement mode (enforce, confirm, guard, audit) in policy.json
+    /// Switch enforcement mode (taintd, enforce, confirm, guard, audit) in policy.json
     Mode {
         #[arg(value_enum)]
         mode: RunMode,
@@ -355,11 +358,14 @@ enum Cmd {
     },
     /// Run the interactive guided setup walkthrough to configure mode, folders, MCPs, and hosts
     Setup,
-    /// Install user-level (or --system managed) PreToolUse + PostToolUse hooks and /taint-review, /taint-setup commands
+    /// Install or refresh user-level (or --system managed) PreToolUse + PostToolUse hooks and /taint-review, /taint-setup commands
     Install {
-        /// Target AI coding harness
+        /// Target AI coding harness (omit to refresh installed harnesses, or pass `all` / `--all` for all detected harnesses)
         #[arg(value_enum)]
-        harness: Harness,
+        harness: Option<Harness>,
+        /// Install/refresh hooks across all detected AI coding harnesses on this machine
+        #[arg(long)]
+        all: bool,
         /// Enable --strict mode in the installed hooks
         #[arg(long)]
         strict: bool,
@@ -375,6 +381,21 @@ enum Cmd {
         /// Skip the interactive guided setup wizard after installing
         #[arg(long)]
         no_setup: bool,
+    },
+    /// Remove user-level (or --system managed) agent-taint hooks and plugins while preserving co-installed agent-gate or user settings
+    Uninstall {
+        /// Target AI coding harness (omit or pass `all` / `--all` to remove from all installed harnesses)
+        #[arg(value_enum)]
+        harness: Option<Harness>,
+        /// Remove agent-taint hooks from all installed AI coding harnesses on this machine
+        #[arg(long)]
+        all: bool,
+        /// Remove from root-owned system-wide managed settings (e.g. /etc/claude-code/managed-settings.json)
+        #[arg(long)]
+        system: bool,
+        /// Custom target path for --system managed settings
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
     },
     /// Enroll this endpoint with a one-time join token and store its Ed25519 device key in OS secret storage
     Enroll {
@@ -1679,6 +1700,16 @@ fn real_main() -> Result<ExitCode> {
                 st.ok(),
                 st.dim(&policy_path.display().to_string())
             );
+            let merged = load_policy(&policy_path)?;
+            let eff_mode = merged.effective_mode();
+            if eff_mode != policy_mode {
+                println!(
+                    "  {} Warning: fleet-policy.json enforces a stricter mode floor (`{}`); effective mode remains `{}`",
+                    st.warn(),
+                    eff_mode.as_str(),
+                    eff_mode.as_str()
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Config {
@@ -1822,6 +1853,7 @@ fn real_main() -> Result<ExitCode> {
         }
         Cmd::Install {
             harness,
+            all,
             strict,
             auto_sandbox,
             system,
@@ -1829,9 +1861,32 @@ fn real_main() -> Result<ExitCode> {
             no_setup,
         } => {
             if system {
-                install_system_managed(harness, strict, output.as_deref())?;
+                let Some(h) = harness.filter(|&h| h != Harness::All && !all) else {
+                    anyhow::bail!(
+                        "--system requires an explicit target harness (`claude`, `cursor`, or `vscode`)"
+                    );
+                };
+                install_system_managed(h, strict, output.as_deref())?;
             } else {
-                install_harness(harness, strict, auto_sandbox, &policy_path, no_setup)?;
+                install_targets(harness, all, strict, auto_sandbox, &policy_path, no_setup)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Uninstall {
+            harness,
+            all,
+            system,
+            output,
+        } => {
+            if system {
+                let Some(h) = harness.filter(|&h| h != Harness::All && !all) else {
+                    anyhow::bail!(
+                        "--system requires an explicit target harness (`claude`, `cursor`, or `vscode`)"
+                    );
+                };
+                uninstall_system_managed(h, output.as_deref())?;
+            } else {
+                uninstall_targets(harness, all)?;
             }
             Ok(ExitCode::SUCCESS)
         }

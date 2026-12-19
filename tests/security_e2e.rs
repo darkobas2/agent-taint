@@ -152,12 +152,15 @@ fn parse_verdict(harness: &str, out: &Output) -> HookVerdict {
         }
         "vscode" => {
             assert_eq!(code, 0, "vscode unexpected exit {code}: stderr={stderr}");
+            if stdout.trim().is_empty() {
+                return HookVerdict::Allow;
+            }
             let v: Value = serde_json::from_str(stdout.trim())
                 .unwrap_or_else(|e| panic!("vscode invalid json ({e}): {stdout:?}"));
             match v["permissionDecision"].as_str() {
                 Some("deny") => HookVerdict::Deny,
                 Some("ask") => HookVerdict::Ask,
-                Some("allow") => HookVerdict::Allow,
+                Some("allow") | None => HookVerdict::Allow,
                 other => panic!("vscode unexpected decision {other:?}: {v}"),
             }
         }

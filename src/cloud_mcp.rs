@@ -250,10 +250,12 @@ fn store_cloud_mcp_token(
                 .args([
                     "encrypt",
                     "--user",
+                    "--no-ask-password",
                     &format!("--name={SYSTEMD_CRED_NAME}"),
                     "-",
                 ])
                 .arg(&dest)
+                .env("SYSTEMD_ASK_PASSWORD", "0")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -341,11 +343,13 @@ fn decrypt_systemd_cred_file(src: &Path) -> Result<String> {
         .args([
             "decrypt",
             "--user",
+            "--no-ask-password",
             "--refuse-null",
             &format!("--name={SYSTEMD_CRED_NAME}"),
         ])
         .arg(src)
         .arg("-")
+        .env("SYSTEMD_ASK_PASSWORD", "0")
         .output()
         .context("executing systemd-creds decrypt")?;
     if !out.status.success() {

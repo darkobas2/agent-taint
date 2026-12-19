@@ -31,6 +31,150 @@ pub enum Harness {
     Codex,
     /// Google Gemini CLI (~/.gemini/settings.json BeforeTool + AfterTool hooks)
     Gemini,
+    /// All detected AI coding harnesses on this machine
+    All,
+}
+
+impl Harness {
+    pub const CONCRETE: [Harness; 7] = [
+        Harness::Claude,
+        Harness::Cursor,
+        Harness::Vscode,
+        Harness::Agy,
+        Harness::Opencode,
+        Harness::Codex,
+        Harness::Gemini,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Cursor => "cursor",
+            Harness::Vscode => "vscode",
+            Harness::Agy => "agy",
+            Harness::Opencode => "opencode",
+            Harness::Codex => "codex",
+            Harness::Gemini => "gemini",
+            Harness::All => "all",
+        }
+    }
+}
+
+fn file_contains_str(path: &Path, needle: &str) -> bool {
+    fs::read_to_string(path)
+        .map(|s| s.contains(needle))
+        .unwrap_or(false)
+}
+
+fn bin_on_path(bin_name: &str) -> bool {
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_os).any(|dir| {
+        let cand = dir.join(bin_name);
+        cand.is_file()
+    })
+}
+
+pub fn is_taint_installed_in_home(harness: Harness, home: &Path) -> bool {
+    match harness {
+        Harness::Claude => file_contains_str(&home.join(".claude").join("settings.json"), "agent-taint hook "),
+        Harness::Cursor => file_contains_str(&home.join(".cursor").join("hooks.json"), "agent-taint hook "),
+        Harness::Vscode => home.join(".copilot").join("hooks").join("agent-taint.json").exists(),
+        Harness::Agy => home
+            .join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join("agent-taint")
+            .exists(),
+        Harness::Opencode => home
+            .join(".config")
+            .join("opencode")
+            .join("plugins")
+            .join("agent-taint.ts")
+            .exists(),
+        Harness::Codex => file_contains_str(&home.join(".codex").join("hooks.json"), "agent-taint"),
+        Harness::Gemini => file_contains_str(&home.join(".gemini").join("settings.json"), "agent-taint"),
+        Harness::All => false,
+    }
+}
+
+pub fn is_harness_detected_in_home(harness: Harness, home: &Path, check_path_bins: bool) -> bool {
+    if is_taint_installed_in_home(harness, home) {
+        return true;
+    }
+    match harness {
+        Harness::Claude => {
+            home.join(".claude").exists()
+                || home.join(".claude.json").exists()
+                || (check_path_bins && bin_on_path("claude"))
+        }
+        Harness::Cursor => {
+            home.join(".cursor").exists() || (check_path_bins && bin_on_path("cursor"))
+        }
+        Harness::Vscode => {
+            home.join(".copilot").exists()
+                || home.join(".vscode").exists()
+                || (check_path_bins && bin_on_path("code"))
+        }
+        Harness::Agy => {
+            home.join(".gemini").join("antigravity").exists()
+                || home.join(".gemini").join("antigravity-cli").exists()
+                || home.join(".gemini").join("config").join("plugins").exists()
+                || (check_path_bins && bin_on_path("agy"))
+        }
+        Harness::Opencode => {
+            home.join(".config").join("opencode").exists()
+                || (check_path_bins && bin_on_path("opencode"))
+        }
+        Harness::Codex => {
+            home.join(".codex").exists() || (check_path_bins && bin_on_path("codex"))
+        }
+        Harness::Gemini => {
+            home.join(".gemini").join("settings.json").exists()
+                || (check_path_bins && bin_on_path("gemini"))
+        }
+        Harness::All => false,
+    }
+}
+
+/// Resolve target concrete harnesses and whether this operation is a refresh of an existing install.
+pub fn resolve_install_harnesses_in_home(
+    requested: Option<Harness>,
+    all_flag: bool,
+    home: &Path,
+    check_path_bins: bool,
+) -> Result<(Vec<Harness>, bool)> {
+    if !all_flag
+        && let Some(h) = requested
+        && h != Harness::All
+    {
+        let already = is_taint_installed_in_home(h, home);
+        return Ok((vec![h], already));
+    }
+
+    let installed: Vec<Harness> = Harness::CONCRETE
+        .into_iter()
+        .filter(|&h| is_taint_installed_in_home(h, home))
+        .collect();
+
+    // Bare `agent-taint install` refreshes already-installed harnesses when at least one exists.
+    if requested.is_none() && !all_flag && !installed.is_empty() {
+        return Ok((installed, true));
+    }
+
+    let detected: Vec<Harness> = Harness::CONCRETE
+        .into_iter()
+        .filter(|&h| is_harness_detected_in_home(h, home, check_path_bins))
+        .collect();
+
+    if detected.is_empty() {
+        anyhow::bail!(
+            "no AI coding harnesses detected on this machine; specify one explicitly (e.g. `agent-taint install claude`)"
+        );
+    }
+
+    Ok((detected, !installed.is_empty()))
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -277,6 +421,368 @@ fn ensure_claude_event(
     Ok(true)
 }
 
+fn remove_cursor_agent_taint_hooks(hooks: &mut serde_json::Map<String, Value>) -> bool {
+    let mut changed = false;
+    let keys: Vec<String> = hooks.keys().cloned().collect();
+    for key in keys {
+        let mut drop_key = false;
+        if let Some(arr) = hooks.get_mut(&key).and_then(Value::as_array_mut) {
+            let before = arr.len();
+            arr.retain(|item| {
+                !item
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_agent_taint_hook_cmd)
+            });
+            if arr.len() != before {
+                changed = true;
+            }
+            drop_key = arr.is_empty();
+        }
+        if drop_key && changed {
+            hooks.remove(&key);
+        }
+    }
+    changed
+}
+
+fn remove_claude_style_agent_taint_hooks(hooks: &mut serde_json::Map<String, Value>) -> bool {
+    let mut changed = false;
+    let keys: Vec<String> = hooks.keys().cloned().collect();
+    for key in keys {
+        let mut drop_key = false;
+        if let Some(arr) = hooks.get_mut(&key).and_then(Value::as_array_mut) {
+            let mut event_changed = false;
+            for group in arr.iter_mut() {
+                if let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                    let before = inner.len();
+                    inner.retain(|h| {
+                        !h.get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_agent_taint_hook_cmd)
+                    });
+                    if inner.len() != before {
+                        event_changed = true;
+                    }
+                }
+            }
+            if event_changed {
+                arr.retain(|group| {
+                    group
+                        .get("hooks")
+                        .and_then(Value::as_array)
+                        .is_none_or(|inner| !inner.is_empty())
+                });
+                changed = true;
+            }
+            drop_key = arr.is_empty();
+        }
+        if drop_key && changed {
+            hooks.remove(&key);
+        }
+    }
+    changed
+}
+
+pub fn resolve_uninstall_harnesses_in_home(
+    requested: Option<Harness>,
+    all_flag: bool,
+    home: &Path,
+) -> Vec<Harness> {
+    if !all_flag
+        && let Some(h) = requested
+        && h != Harness::All
+    {
+        return vec![h];
+    }
+    Harness::CONCRETE
+        .into_iter()
+        .filter(|&h| {
+            is_taint_installed_in_home(h, home)
+                || (h == Harness::Claude
+                    && (home.join(".claude/commands/taint-review.md").exists()
+                        || home.join(".claude/commands/taint-setup.md").exists()))
+        })
+        .collect()
+}
+
+pub fn uninstall_system_managed(harness: Harness, output_override: Option<&Path>) -> Result<()> {
+    let target = output_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_system_managed_path(harness));
+    if !target.exists() {
+        println!(
+            "No system-wide managed {} hooks found at {}",
+            harness.as_str(),
+            target.display()
+        );
+        return Ok(());
+    }
+    match harness {
+        Harness::Claude => {
+            let mut doc = read_existing_json_or_default(&target, || json!({}))?;
+            let changed = doc
+                .as_object_mut()
+                .and_then(|o| o.get_mut("hooks"))
+                .and_then(Value::as_object_mut)
+                .is_some_and(remove_claude_style_agent_taint_hooks);
+            if changed {
+                if doc
+                    .get("hooks")
+                    .and_then(Value::as_object)
+                    .is_some_and(|h| h.is_empty())
+                    && let Some(obj) = doc.as_object_mut()
+                {
+                    obj.remove("hooks");
+                }
+                write_config_atomic(&target, serde_json::to_vec_pretty(&doc)?, true)?;
+                println!("Removed system-wide Claude Code agent-taint hooks from {}", target.display());
+            } else {
+                println!("No agent-taint hooks present in {}", target.display());
+            }
+        }
+        Harness::Cursor => {
+            let mut doc = read_existing_json_or_default(&target, || json!({}))?;
+            let changed = doc
+                .as_object_mut()
+                .and_then(|o| o.get_mut("hooks"))
+                .and_then(Value::as_object_mut)
+                .is_some_and(remove_cursor_agent_taint_hooks);
+            if changed {
+                write_config_atomic(&target, serde_json::to_vec_pretty(&doc)?, true)?;
+                println!("Removed system-wide Cursor agent-taint hooks from {}", target.display());
+            } else {
+                println!("No agent-taint hooks present in {}", target.display());
+            }
+        }
+        Harness::Vscode => {
+            fs::remove_file(&target)
+                .with_context(|| format!("removing {}", target.display()))?;
+            println!("Removed system-wide VS Code / Copilot hooks at {}", target.display());
+        }
+        Harness::Agy | Harness::Opencode | Harness::Codex | Harness::Gemini | Harness::All => {
+            anyhow::bail!(
+                "--system uninstall is supported for `claude`, `cursor`, and `vscode`"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn uninstall_targets(requested: Option<Harness>, all_flag: bool) -> Result<()> {
+    let home = home_dir()?;
+    let targets = resolve_uninstall_harnesses_in_home(requested, all_flag, &home);
+    if targets.is_empty() {
+        println!("No agent-taint harness hooks are currently installed.");
+        return Ok(());
+    }
+    let is_multi_or_auto = all_flag || requested.is_none() || requested == Some(Harness::All);
+    if is_multi_or_auto {
+        let names: Vec<&str> = targets.iter().map(|h| h.as_str()).collect();
+        println!(
+            "Uninstalling agent-taint from {} harness(es): {}",
+            targets.len(),
+            names.join(", ")
+        );
+    }
+    for h in targets {
+        uninstall_single_harness_in_home(h, &home)?;
+    }
+    Ok(())
+}
+
+pub fn uninstall_single_harness_in_home(harness: Harness, home: &Path) -> Result<()> {
+    match harness {
+        Harness::Claude => {
+            let settings_path = home.join(".claude").join("settings.json");
+            let mut removed_any = false;
+            if settings_path.exists() {
+                let mut doc = read_existing_json_or_default(&settings_path, || json!({}))?;
+                let changed = doc
+                    .as_object_mut()
+                    .context("~/.claude/settings.json must be a JSON object")?
+                    .get_mut("hooks")
+                    .and_then(Value::as_object_mut)
+                    .is_some_and(remove_claude_style_agent_taint_hooks);
+                if changed {
+                    if doc
+                        .get("hooks")
+                        .and_then(Value::as_object)
+                        .is_some_and(|h| h.is_empty())
+                        && let Some(obj) = doc.as_object_mut()
+                    {
+                        obj.remove("hooks");
+                    }
+                    write_config_atomic(&settings_path, serde_json::to_vec_pretty(&doc)?, false)?;
+                    removed_any = true;
+                }
+            }
+            let cmds_dir = home.join(".claude").join("commands");
+            for cmd_file in ["taint-review.md", "taint-setup.md"] {
+                let p = cmds_dir.join(cmd_file);
+                if p.exists() {
+                    fs::remove_file(&p)
+                        .with_context(|| format!("removing {}", p.display()))?;
+                    removed_any = true;
+                }
+            }
+            if removed_any {
+                println!(
+                    "Uninstalled Claude Code agent-taint hooks and slash commands from {}",
+                    home.join(".claude").display()
+                );
+            } else {
+                println!("Claude Code agent-taint hooks were not installed.");
+            }
+        }
+        Harness::Cursor => {
+            let hooks_path = home.join(".cursor").join("hooks.json");
+            if hooks_path.exists() {
+                let mut doc = read_existing_json_or_default(&hooks_path, || json!({}))?;
+                let changed = doc
+                    .as_object_mut()
+                    .context("~/.cursor/hooks.json must be a JSON object")?
+                    .get_mut("hooks")
+                    .and_then(Value::as_object_mut)
+                    .is_some_and(remove_cursor_agent_taint_hooks);
+                if changed {
+                    write_config_atomic(&hooks_path, serde_json::to_vec_pretty(&doc)?, false)?;
+                    println!("Uninstalled Cursor agent-taint hooks from {}", hooks_path.display());
+                } else {
+                    println!("Cursor agent-taint hooks were not installed.");
+                }
+            } else {
+                println!("Cursor agent-taint hooks were not installed.");
+            }
+        }
+        Harness::Vscode => {
+            let hooks_path = home.join(".copilot").join("hooks").join("agent-taint.json");
+            if hooks_path.exists() {
+                let mut doc = read_existing_json_or_default(&hooks_path, || json!({}))?;
+                let mut has_other_hooks = false;
+                if let Some(hooks_obj) = doc.get_mut("hooks").and_then(Value::as_object_mut) {
+                    for arr_val in hooks_obj.values_mut() {
+                        if let Some(arr) = arr_val.as_array_mut() {
+                            arr.retain(|item| {
+                                let cmd = item
+                                    .get("bash")
+                                    .or_else(|| item.get("command"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                !is_agent_taint_hook_cmd(cmd)
+                            });
+                            if !arr.is_empty() {
+                                has_other_hooks = true;
+                            }
+                        }
+                    }
+                }
+                if has_other_hooks {
+                    write_config_atomic(&hooks_path, serde_json::to_vec_pretty(&doc)?, false)?;
+                } else {
+                    fs::remove_file(&hooks_path)
+                        .with_context(|| format!("removing {}", hooks_path.display()))?;
+                }
+                println!(
+                    "Uninstalled VS Code / Copilot agent-taint hooks at {}",
+                    hooks_path.display()
+                );
+            } else {
+                println!("VS Code / Copilot agent-taint hooks were not installed.");
+            }
+        }
+        Harness::Agy => {
+            let dir = home
+                .join(".gemini")
+                .join("config")
+                .join("plugins")
+                .join("agent-taint");
+            if dir.exists() {
+                fs::remove_dir_all(&dir)
+                    .with_context(|| format!("removing {}", dir.display()))?;
+                println!("Uninstalled Antigravity agent-taint plugin at {}", dir.display());
+            } else {
+                println!("Antigravity agent-taint plugin was not installed.");
+            }
+        }
+        Harness::Opencode => {
+            let plugin_path = home
+                .join(".config")
+                .join("opencode")
+                .join("plugins")
+                .join("agent-taint.ts");
+            if plugin_path.exists() {
+                fs::remove_file(&plugin_path)
+                    .with_context(|| format!("removing {}", plugin_path.display()))?;
+                println!("Uninstalled OpenCode agent-taint plugin at {}", plugin_path.display());
+            } else {
+                println!("OpenCode agent-taint plugin was not installed.");
+            }
+        }
+        Harness::Codex => {
+            let hooks_path = home.join(".codex").join("hooks.json");
+            if hooks_path.exists() {
+                let mut doc = read_existing_json_or_default(&hooks_path, || json!({}))?;
+                let changed = doc
+                    .as_object_mut()
+                    .context("~/.codex/hooks.json must be a JSON object")?
+                    .get_mut("hooks")
+                    .and_then(Value::as_object_mut)
+                    .is_some_and(remove_claude_style_agent_taint_hooks);
+                if changed {
+                    if doc
+                        .get("hooks")
+                        .and_then(Value::as_object)
+                        .is_some_and(|h| h.is_empty())
+                        && let Some(obj) = doc.as_object_mut()
+                    {
+                        obj.remove("hooks");
+                    }
+                    write_config_atomic(&hooks_path, serde_json::to_vec_pretty(&doc)?, false)?;
+                    println!("Uninstalled Codex CLI agent-taint hooks from {}", hooks_path.display());
+                } else {
+                    println!("Codex CLI agent-taint hooks were not installed.");
+                }
+            } else {
+                println!("Codex CLI agent-taint hooks were not installed.");
+            }
+        }
+        Harness::Gemini => {
+            let settings_path = home.join(".gemini").join("settings.json");
+            if settings_path.exists() {
+                let mut doc = read_existing_json_or_default(&settings_path, || json!({}))?;
+                let changed = doc
+                    .as_object_mut()
+                    .context("~/.gemini/settings.json must be a JSON object")?
+                    .get_mut("hooks")
+                    .and_then(Value::as_object_mut)
+                    .is_some_and(remove_claude_style_agent_taint_hooks);
+                if changed {
+                    if doc
+                        .get("hooks")
+                        .and_then(Value::as_object)
+                        .is_some_and(|h| h.is_empty())
+                        && let Some(obj) = doc.as_object_mut()
+                    {
+                        obj.remove("hooks");
+                    }
+                    write_config_atomic(&settings_path, serde_json::to_vec_pretty(&doc)?, false)?;
+                    println!(
+                        "Uninstalled Gemini CLI agent-taint hooks from {}",
+                        settings_path.display()
+                    );
+                } else {
+                    println!("Gemini CLI agent-taint hooks were not installed.");
+                }
+            } else {
+                println!("Gemini CLI agent-taint hooks were not installed.");
+            }
+        }
+        Harness::All => anyhow::bail!("internal error: uninstall_single_harness_in_home called with Harness::All"),
+    }
+    Ok(())
+}
+
 pub fn default_system_managed_path(harness: Harness) -> PathBuf {
     match harness {
         Harness::Claude => {
@@ -313,6 +819,7 @@ pub fn default_system_managed_path(harness: Harness) -> PathBuf {
         Harness::Opencode => PathBuf::from("/etc/opencode/plugins/agent-taint.ts"),
         Harness::Codex => PathBuf::from("/etc/codex/hooks.json"),
         Harness::Gemini => PathBuf::from("/etc/gemini-cli/settings.json"),
+        Harness::All => PathBuf::from("/etc/claude-code/managed-settings.json"),
     }
 }
 
@@ -419,7 +926,7 @@ pub fn install_system_managed(
             });
             serde_json::to_vec_pretty(&doc)?
         }
-        Harness::Agy | Harness::Opencode | Harness::Codex | Harness::Gemini => {
+        Harness::Agy | Harness::Opencode | Harness::Codex | Harness::Gemini | Harness::All => {
             anyhow::bail!(
                 "--system managed-settings install is supported for `claude`, `cursor`, and `vscode` (pass --output <path> to generate an MDM template)"
             );
@@ -445,13 +952,67 @@ pub fn install_system_managed(
     Ok(())
 }
 
-pub fn install_harness(
-    harness: Harness,
+pub fn install_targets(
+    requested: Option<Harness>,
+    all_flag: bool,
     strict: bool,
     auto_sandbox: bool,
     policy_path: &Path,
     no_setup: bool,
 ) -> Result<()> {
+    let home = home_dir()?;
+    let (targets, had_existing) =
+        resolve_install_harnesses_in_home(requested, all_flag, &home, true)?;
+    let is_multi_or_auto = all_flag || requested.is_none() || requested == Some(Harness::All);
+    if is_multi_or_auto {
+        let names: Vec<&str> = targets.iter().map(|h| h.as_str()).collect();
+        if requested.is_none() && !all_flag && had_existing {
+            println!(
+                "Refreshing {} installed agent-taint harness(es): {}",
+                targets.len(),
+                names.join(", ")
+            );
+        } else {
+            println!(
+                "Installing agent-taint across {} detected harness(es): {}",
+                targets.len(),
+                names.join(", ")
+            );
+        }
+    }
+
+    for (idx, h) in targets.iter().copied().enumerate() {
+        install_single_harness_in_home(
+            h,
+            strict,
+            auto_sandbox && idx == 0,
+            policy_path,
+            &home,
+        )?;
+    }
+
+    let skip_setup = no_setup || (is_multi_or_auto && (had_existing || policy_path.exists()));
+    if !skip_setup && io::stdin().is_terminal() {
+        run_interactive_setup(policy_path)?;
+    } else if !skip_setup {
+        println!(
+            "\nTip: run `/taint-setup` inside your harness (or `agent-taint discover`) to configure allowlists."
+        );
+    }
+
+    Ok(())
+}
+
+fn install_single_harness_in_home(
+    harness: Harness,
+    strict: bool,
+    auto_sandbox: bool,
+    policy_path: &Path,
+    home: &Path,
+) -> Result<()> {
+    if harness == Harness::All {
+        anyhow::bail!("internal error: install_single_harness_in_home called with Harness::All");
+    }
     if auto_sandbox {
         let updated = update_policy(policy_path, |pol| {
             if !pol.auto_sandbox_on_taint {
@@ -468,7 +1029,6 @@ pub fn install_harness(
             );
         }
     }
-    let home = home_dir()?;
     let strict_flag = if strict { " --strict" } else { "" };
 
     match harness {
@@ -822,14 +1382,7 @@ export default {{
                 );
             }
         }
-    }
-
-    if !no_setup && io::stdin().is_terminal() {
-        run_interactive_setup(policy_path)?;
-    } else if !no_setup {
-        println!(
-            "\nTip: run `/taint-setup` inside your harness (or `agent-taint discover`) to configure allowlists."
-        );
+        Harness::All => unreachable!("handled by install_targets"),
     }
 
     Ok(())
@@ -1199,6 +1752,55 @@ mod tests {
         // Cloud-managed standalone agent (`kind: "agent"`) must reject local setup/install policy mutations.
         fs::write(dir.join("cloud.json"), r#"{"kind":"agent"}"#).unwrap();
         assert!(run_interactive_setup(&policy_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_install_harnesses_refreshes_installed_by_default_and_expands_all() {
+        let dir = std::env::temp_dir().join(format!("agent-taint-multi-inst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".claude")).unwrap();
+        fs::create_dir_all(dir.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(dir.join(".config/opencode")).unwrap();
+
+        // 1. Fresh machine (no agent-taint hooks installed yet): bare `install` detects all 3 present harnesses.
+        let (fresh_targets, had_existing) =
+            resolve_install_harnesses_in_home(None, false, &dir, false).unwrap();
+        assert!(!had_existing);
+        assert_eq!(
+            fresh_targets,
+            vec![Harness::Claude, Harness::Agy, Harness::Opencode]
+        );
+
+        // 2. Once `claude` and `agy` have agent-taint installed, bare `install` refreshes ONLY those 2,
+        //    whereas `install all` / `install --all` includes unhooked `opencode` too.
+        fs::write(
+            dir.join(".claude/settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"agent-taint hook claude pre"}]}]}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join(".gemini/config/plugins/agent-taint")).unwrap();
+
+        let (refresh_targets, refresh_existing) =
+            resolve_install_harnesses_in_home(None, false, &dir, false).unwrap();
+        assert!(refresh_existing);
+        assert_eq!(refresh_targets, vec![Harness::Claude, Harness::Agy]);
+
+        let (all_flag_targets, all_existing) =
+            resolve_install_harnesses_in_home(None, true, &dir, false).unwrap();
+        assert!(all_existing);
+        assert_eq!(
+            all_flag_targets,
+            vec![Harness::Claude, Harness::Agy, Harness::Opencode]
+        );
+
+        let (all_arg_targets, _) =
+            resolve_install_harnesses_in_home(Some(Harness::All), false, &dir, false).unwrap();
+        assert_eq!(
+            all_arg_targets,
+            vec![Harness::Claude, Harness::Agy, Harness::Opencode]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

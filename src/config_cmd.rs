@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::ebpf;
 use crate::policy::{
-    Policy, PolicyMode, fleet_policy_path_for, is_cloud_managed_agent, load_policy,
+    Policy, PolicyMode, fleet_policy_path_for, is_cloud_managed_agent, load_policy_for_context,
     load_policy_raw, path_pattern_matches_cwd, update_policy,
 };
 use crate::ui::Style;
@@ -246,15 +246,22 @@ pub fn build_core_config_view(
     policy_path: &Path,
     project_scope: Option<&str>,
 ) -> Result<(CoreConfigView, Policy)> {
-    let eff_pol = load_policy(policy_path)?;
+    let fallback_cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    let context_cwd = project_scope.or(fallback_cwd.as_deref());
+    let resolved = load_policy_for_context(policy_path, context_cwd, None, false)?;
+    let eff_pol = resolved.policy;
     let local_pol = load_policy_raw(policy_path)?;
     let fleet_path = fleet_policy_path_for(policy_path);
     let has_fleet = policy_path
         .file_name()
         .and_then(|s| s.to_str())
         .is_none_or(|n| n != "fleet-policy.json")
-        && fleet_path.exists();
-    let cloud_locked = is_cloud_managed_agent(policy_path) || eff_pol.lock_local_policy;
+        && fleet_path.exists()
+        && resolved.fleet_managed;
+    let cloud_locked = is_cloud_managed_agent(policy_path)
+        || (resolved.fleet_managed && eff_pol.lock_local_policy);
 
     let (_, sandbox_backend) = describe_sandbox_backend();
     let egress_backend = describe_egress_backend();
@@ -723,7 +730,7 @@ pub fn run_interactive_config_with_io<R: BufRead, W: Write>(
 
     loop {
         let (view, eff_pol) = build_core_config_view(policy_path, project_scope)?;
-        if eff_pol.lock_local_policy {
+        if view.cloud_locked {
             bail!("local policy changes are locked by fleet-policy.json (`lock_local_policy: true`)");
         }
         write!(writer, "\n{}", format_core_config(&view, &eff_pol, st))?;

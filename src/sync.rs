@@ -178,10 +178,11 @@ fn generate_ed25519_seed() -> Result<[u8; 32]> {
 
 fn probe_systemd_creds_user() -> bool {
     let Ok(mut child) = Command::new("systemd-creds")
-        .args(["encrypt", "--user", "--name=probe", "-", "-"])
+        .args(["encrypt", "--user", "--no-ask-password", "--name=probe", "-", "-"])
+        .env("SYSTEMD_ASK_PASSWORD", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
     else {
         return false;
@@ -203,12 +204,12 @@ pub(crate) fn command_exists(bin: &str) -> bool {
 
 /// Detect the best available OS-native secret storage prerequisite for the device Ed25519 key.
 pub fn detect_key_backend(allow_file_key: bool) -> Result<KeyBackend> {
+    if allow_file_key {
+        return Ok(KeyBackend::File);
+    }
     if cfg!(target_os = "macos") {
         if Path::new("/usr/bin/security").exists() || command_exists("security") {
             return Ok(KeyBackend::MacosKeychain);
-        }
-        if allow_file_key {
-            return Ok(KeyBackend::File);
         }
         bail!(
             "Prerequisite missing: macOS Keychain CLI (`/usr/bin/security`) not found.\n\
@@ -221,9 +222,6 @@ pub fn detect_key_backend(allow_file_key: bool) -> Result<KeyBackend> {
     }
     if command_exists("secret-tool") {
         return Ok(KeyBackend::SecretTool);
-    }
-    if allow_file_key {
-        return Ok(KeyBackend::File);
     }
     bail!(
         "Prerequisite missing: no OS-native secret store available for the Ed25519 device key.\n\
@@ -280,8 +278,9 @@ fn store_device_seed(
         KeyBackend::SystemdCreds => {
             let dest = device_cred_path(config_dir);
             let mut child = Command::new("systemd-creds")
-                .args(["encrypt", "--user", "--name=device_key", "-"])
+                .args(["encrypt", "--user", "--no-ask-password", "--name=device_key", "-"])
                 .arg(&dest)
+                .env("SYSTEMD_ASK_PASSWORD", "0")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -381,9 +380,10 @@ fn load_device_signing_key(
         KeyBackend::SystemdCreds => {
             let src = device_cred_path(config_dir);
             let out = Command::new("systemd-creds")
-                .args(["decrypt", "--user", "--name=device_key"])
+                .args(["decrypt", "--user", "--no-ask-password", "--name=device_key"])
                 .arg(&src)
                 .arg("-")
+                .env("SYSTEMD_ASK_PASSWORD", "0")
                 .output()
                 .context("executing systemd-creds decrypt")?;
             if !out.status.success() {
@@ -499,7 +499,7 @@ fn default_profile() -> String {
     "default".to_string()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedPolicyEnvelope {
     #[serde(default = "default_profile")]
     pub profile: String,
@@ -757,15 +757,11 @@ struct OrgGatePinsMeta {
 pub fn default_agent_gate_dir() -> Result<PathBuf> {
     let home = crate::state::trusted_home_dir()?;
     let cwd = std::env::current_dir().ok();
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        let cand = PathBuf::from(&xdg).join("agent-gate");
-        if crate::state::is_trusted_xdg_override(&cand, &home, cwd.as_deref()) {
-            return Ok(cand);
-        }
-    }
-    Ok(home.join(".config").join("agent-gate"))
+    Ok(crate::state::trusted_config_subdir(
+        &home,
+        cwd.as_deref(),
+        "agent-gate",
+    ))
 }
 
 pub fn org_gate_pins_file_path(gate_dir: &Path) -> PathBuf {
@@ -938,14 +934,22 @@ fn curl_request(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = format_curl_failure_detail(stderr.trim(), stdout.trim());
         bail!(
-            "sync request {method} {url} failed ({}): {}{}",
-            out.status,
-            stderr.trim(),
-            stdout.trim()
+            "sync request {method} {url} failed ({}): {detail}",
+            out.status
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+pub(crate) fn format_curl_failure_detail(stderr: &str, stdout: &str) -> String {
+    match (stderr.is_empty(), stdout.is_empty()) {
+        (false, false) => format!("{stderr} — response body: {stdout}"),
+        (false, true) => stderr.to_string(),
+        (true, false) => format!("response body: {stdout}"),
+        (true, true) => "HTTP request failed with no response body".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1360,6 +1364,14 @@ fn policy_meta_path(policy_path: &Path) -> PathBuf {
     policy_path.with_file_name(format!("{name}.version"))
 }
 
+fn policy_sig_path(policy_path: &Path) -> PathBuf {
+    let name = policy_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("policy.json");
+    policy_path.with_file_name(format!("{name}.sig"))
+}
+
 #[cfg(test)]
 fn load_policy_meta(path: &Path) -> Option<PolicyMeta> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
@@ -1611,6 +1623,9 @@ pub fn run_sync(
         );
     } else {
         save_policy(policy_path, &verified_policy)?;
+        let sig_path = policy_sig_path(policy_path);
+        write_private_atomic(&sig_path, &serde_json::to_vec_pretty(&env)?)
+            .with_context(|| format!("writing {}", sig_path.display()))?;
         save_policy_meta(
             &meta_path,
             &PolicyMeta {
@@ -1904,7 +1919,8 @@ pub fn request_wag_mint(
     let sig = sign_device_request(&signing_key, "POST", path_only, ts, &nonce, &req_body);
 
     let args = vec![
-        "-fsS".to_string(),
+        "-sS".to_string(),
+        "--fail-with-body".to_string(),
         "--max-time".to_string(),
         "15".to_string(),
         "--max-redirs".to_string(),
@@ -1946,7 +1962,9 @@ pub fn request_wag_mint(
     let out = child.wait_with_output()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("WAG mint at {url} failed: {}", err.trim());
+        let body = String::from_utf8_lossy(&out.stdout);
+        let detail = format_curl_failure_detail(err.trim(), body.trim());
+        bail!("WAG mint at {url} failed: {detail}");
     }
     let resp: Value =
         serde_json::from_slice(&out.stdout).context("parsing /api/v1/wag/mint response JSON")?;

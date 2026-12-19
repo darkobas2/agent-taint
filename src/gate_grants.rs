@@ -346,25 +346,9 @@ fn resolve_gate_paths(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
     #[cfg(not(test))]
     {
         let home = crate::state::trusted_home_dir().ok()?;
-        let mut gate_dir = home.join(".config").join("agent-gate");
-        let mut cloud_json = home
-            .join(".config")
-            .join("agent-taint")
-            .join("cloud.json");
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
-        {
-            let xdg_path = PathBuf::from(&xdg);
-            let cand_gate = xdg_path.join("agent-gate");
-            if crate::state::is_trusted_xdg_override(&cand_gate, &home, Some(cwd)) {
-                gate_dir = cand_gate;
-            }
-            let cand_taint = xdg_path.join("agent-taint");
-            if crate::state::is_trusted_xdg_override(&cand_taint, &home, Some(cwd)) {
-                cloud_json = cand_taint.join("cloud.json");
-            }
-        }
-        Some((gate_dir, cloud_json))
+        let gate_dir = crate::state::trusted_config_subdir(&home, Some(cwd), "agent-gate");
+        let taint_dir = crate::state::trusted_config_subdir(&home, Some(cwd), "agent-taint");
+        Some((gate_dir, taint_dir.join("cloud.json")))
     }
 }
 

@@ -126,12 +126,28 @@ impl PolicyMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatePolicyMode {
+    /// Local `agent-gate approve` allowed (0 HIGH findings) + org `gate-pins:v1`; `--force` disabled.
+    Hybrid,
+    /// Allows local GPG/SSH-signed `agent-gate approve --force` on developer workstations.
+    AllowGpgForce,
+    /// Disables local `agent-gate approve`; only org-signed `gate-pins:v1` pins permitted.
+    OrgLocked,
+    /// Non-blocking `agent-gate` hook audit mode during onboarding (logs drift without blocking).
+    Audit,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
     /// Enforcement mode: `enforce` (default), `confirm`, `guard`, or `audit`.
     /// When omitted in older policy files, derived from `audit_only`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PolicyMode>,
+    /// Cloud `agent-gate` enforcement mode (`hybrid`, `allow_gpg_force`, `org_locked`, `audit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_mode: Option<GatePolicyMode>,
     /// Audit/learn mode: log would-be blocks to audit.jsonl without blocking execution
     #[serde(default)]
     pub audit_only: bool,
@@ -198,6 +214,10 @@ pub struct Policy {
     /// When true in `fleet-policy.json`, ignore local `policy.json` inside managed scopes (strict cloud lockdown).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_local_policy: bool,
+    /// Headless / non-interactive bot mode: fail closed by upgrading `Verdict::Ask` to `Verdict::Deny`
+    /// whenever effective mode is not `audit`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_interactive: bool,
 }
 
 fn default_true() -> bool {
@@ -372,6 +392,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             mode: None,
+            gate_mode: None,
             audit_only: false,
             audit_omit_detail: false,
             taint_all_mcp: true,
@@ -393,6 +414,7 @@ impl Default for Policy {
             managed_paths: Vec::new(),
             managed_remotes: Vec::new(),
             lock_local_policy: false,
+            non_interactive: false,
         }
     }
 }
@@ -694,6 +716,11 @@ impl Policy {
         self.audit_only = mode == PolicyMode::Audit;
     }
 
+    /// True if this policy defines BYOD scope boundaries (`managed_paths` or `managed_remotes`).
+    pub fn has_managed_scope(&self) -> bool {
+        !self.managed_paths.is_empty() || !self.managed_remotes.is_empty()
+    }
+
     /// Resolve the effective policy for a given working directory by cumulatively folding all
     /// matching entries from `repo_profiles` from least-specific to most-specific (by expanded
     /// path length, with exact/prefix matches outranking glob wildcards of equal base length),
@@ -857,16 +884,10 @@ impl Policy {
 pub fn default_policy_path() -> Result<PathBuf> {
     let home = crate::state::trusted_home_dir()?;
     let cwd = std::env::current_dir().ok();
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        let p = PathBuf::from(&xdg);
-        let at_dir = p.join("agent-taint");
-        if crate::state::is_trusted_xdg_override(&at_dir, &home, cwd.as_deref()) {
-            return Ok(at_dir.join("policy.json"));
-        }
-    }
-    Ok(home.join(".config").join("agent-taint").join("policy.json"))
+    Ok(
+        crate::state::trusted_config_subdir(&home, cwd.as_deref(), "agent-taint")
+            .join("policy.json"),
+    )
 }
 
 pub fn fleet_policy_path_for(policy_path: &Path) -> PathBuf {
@@ -887,6 +908,24 @@ pub fn merge_policy_json(base: &Value, overlay: &Value) -> Value {
                     None => o_val.clone(),
                 };
                 merged.insert(k.clone(), next);
+            }
+            if o_map.contains_key("mode") && !o_map.contains_key("audit_only") {
+                let is_audit = o_map
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("audit"));
+                merged.insert("audit_only".to_string(), Value::Bool(is_audit));
+            } else if o_map.contains_key("audit_only") && !o_map.contains_key("mode") {
+                if o_map.get("audit_only").and_then(|v| v.as_bool()) == Some(true) {
+                    merged.insert("mode".to_string(), Value::String("audit".to_string()));
+                } else if o_map.get("audit_only").and_then(|v| v.as_bool()) == Some(false)
+                    && merged
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("audit"))
+                {
+                    merged.insert("mode".to_string(), Value::String("enforce".to_string()));
+                }
             }
             Value::Object(merged)
         }
@@ -1010,6 +1049,7 @@ fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
     merged.runtime_supervise = merged.runtime_supervise || fleet.runtime_supervise;
     merged.taint_all_mcp = merged.taint_all_mcp || fleet.taint_all_mcp;
     merged.audit_omit_detail = merged.audit_omit_detail || fleet.audit_omit_detail;
+    merged.non_interactive |= fleet.non_interactive;
     // `false` here means "deny instead of ask", the stricter of the two.
     merged.ask_on_git_push = merged.ask_on_git_push && fleet.ask_on_git_push;
 
@@ -1095,6 +1135,7 @@ fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
     merged.managed_paths = fleet.managed_paths.clone();
     merged.managed_remotes = fleet.managed_remotes.clone();
     merged.lock_local_policy = fleet.lock_local_policy;
+    merged.gate_mode = fleet.gate_mode;
 }
 
 fn strip_case_insensitive_prefix<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
@@ -1622,6 +1663,21 @@ where
             "Refused: this endpoint is enrolled as a cloud-managed standalone agent (`kind: agent`). \
              Local policy changes are disabled — manage allowlists and modes from the control plane."
         );
+    }
+    let is_fleet_file = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == "fleet-policy.json");
+    if !is_fleet_file {
+        let fleet_path = fleet_policy_path_for(path);
+        if fleet_path.exists() {
+            let fleet = load_policy_raw(&fleet_path)?;
+            if fleet.lock_local_policy && !fleet.has_managed_scope() {
+                anyhow::bail!(
+                    "Refused: local policy changes are locked globally by fleet-policy.json (`lock_local_policy: true`)."
+                );
+            }
+        }
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -12625,8 +12681,10 @@ fn segment_weakens_agent_gate(seg: &[String]) -> Option<&'static str> {
         .skip(1)
         .find(|t| !t.starts_with('-'))
         .map(String::as_str);
-    if base == "agent-gate" && matches!(sub, Some("approve" | "install" | "refresh-guards")) {
-        return Some("approving agent config, refreshing guard pins, or installing agent-gate requires confirmation");
+    if base == "agent-gate"
+        && matches!(sub, Some("approve" | "install" | "uninstall" | "refresh-guards"))
+    {
+        return Some("approving agent config, refreshing guard pins, or installing/uninstalling agent-gate requires confirmation");
     }
     if base == "cargo"
         && matches!(sub, Some("install" | "uninstall"))
@@ -12860,6 +12918,9 @@ fn segment_weakens_agent_taint(seg: &[String]) -> Option<&'static str> {
                 .any(|a| a == "--apply-local-mcp" || a == "--apply-ssh") =>
         {
             Some("applying discovered allowlists requires confirmation")
+        }
+        ("uninstall", _) if !sub_rest.iter().any(|a| a == "--help" || a == "-h") => {
+            Some("uninstalling agent-taint hooks requires confirmation")
         }
         ("init-policy" | "install" | "setup" | "enroll", _)
             if !sub_rest.iter().any(|a| a == "--help" || a == "-h") =>
@@ -13816,6 +13877,65 @@ fn evaluate_pre_tool_inner(
     }
 
     Decision::allow()
+}
+
+/// True when a `Verdict::Ask` in `mode: "taintd"` on OpenCode came solely from `taintd`'s baseline
+/// untainted "unlisted command/tool requires confirmation" gate (so OpenCode's native permission
+/// dialog can handle it instead of hard-blocking), rather than self-tamper, `git push` / `ask_commands`,
+/// mutating `gh api`, `git config --global`, nested agent launch, dynamic command execution, or taint.
+pub fn is_opencode_untainted_taintd_deferrable_ask(
+    state: &SessionState,
+    inv: &ToolInvocation,
+    policy: &Policy,
+) -> bool {
+    let eff = policy.effective_for_cwd_and_skills(inv.cwd.as_deref(), &state.active_skill_list());
+    if eff.effective_mode() != PolicyMode::Taintd || eff.strict_shell || eff.non_interactive {
+        return false;
+    }
+    if state.tainted
+        || state.secrets_accessed
+        || cwd_is_untrusted_repo(inv.cwd.as_deref(), eff.as_ref()).is_some()
+    {
+        return false;
+    }
+    let name_lower = inv.tool_name.to_ascii_lowercase();
+    if guard_self_protection(inv, &name_lower).is_some() {
+        return false;
+    }
+    if is_shell_tool(&name_lower)
+        && let Some(raw_cmd) = extract_command(&inv.args)
+    {
+        let expanded = with_nested_commands(&raw_cmd);
+        let cmd = expanded.as_str();
+        if shell_sets_global_git_config(cmd)
+            || shell_launches_agent(cmd).is_some()
+            || shell_has_dynamic_command(cmd)
+            || shell_has_gh_api_ask(cmd, eff.as_ref()).is_some()
+            || shell_has_ask_command(cmd, eff.as_ref()).is_some()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract a concise shell command hint (e.g. `"npm test"` or `"whoami"`) for user-facing allowlist tips.
+pub fn suggest_allow_cmd_hint(inv: &ToolInvocation) -> Option<String> {
+    if !is_shell_tool(&inv.tool_name.to_ascii_lowercase()) {
+        return None;
+    }
+    let raw = extract_command(&inv.args)?;
+    let first_seg = split_shell_segments(&raw).into_iter().next()?;
+    let stripped = strip_segment_prefix(&first_seg);
+    let first = stripped.first()?;
+    let base = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+    if base.is_empty() || base.chars().any(|c| c.is_control() || matches!(c, '$' | '`' | '\'' | '"')) {
+        return None;
+    }
+    Some(base.to_string())
 }
 
 /// True when an already-allowed shell `ToolInvocation` consists solely of host-authenticated /

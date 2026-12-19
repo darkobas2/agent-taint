@@ -48,7 +48,9 @@ cargo install agent-taint
 # Or prebuilt binary (Linux/macOS x86_64 & arm64, SHA256-verified):
 curl -fsSL https://taintd.dev/install.sh | bash
 
-# Install global PreToolUse + PostToolUse hooks for your harness:
+# Install or refresh global PreToolUse + PostToolUse hooks across detected harnesses:
+agent-taint install                   # refresh all already-installed harnesses (or auto-detect on first install)
+agent-taint install --all             # install/refresh across all detected harnesses on this machine
 agent-taint install claude            # merges into ~/.claude/settings.json
 agent-taint install cursor            # merges into ~/.cursor/hooks.json (failClosed)
 agent-taint install vscode            # installs ~/.copilot/hooks/agent-taint.json (VS Code / Copilot)
@@ -95,9 +97,10 @@ agent-taint discover --json   # structured JSON output for MDM / fleet inventory
 # Optionally trust discovered local MCPs and/or explicit SSH hosts
 agent-taint discover --apply-local-mcp --apply-ssh
 
-# 2. Switch enforcement mode (`enforce`, `confirm`, `guard`, or `audit`)
+# 2. Switch enforcement mode (`taintd`, `enforce`, `confirm`, `guard`, or `audit`)
 agent-taint mode audit      # learn mode — log without blocking
 agent-taint review          # shows which MCPs/hosts/gh-api prefixes your workflow hit
+agent-taint mode taintd     # full permission authority — overrides harness Allow-All/Auto/Ask modes (respects plan mode)
 agent-taint mode enforce    # session taint tracking + hard blocking (default)
 agent-taint mode confirm    # session taint tracking + inline Ask for egress/web/MCP/credentials
 agent-taint mode guard      # stateless per-call blocking (no session tainting)

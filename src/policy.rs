@@ -2265,12 +2265,20 @@ const FILE_WRITE_COMMANDS: &[&str] = &[
     "unlink", "rmdir", "touch", "rsync",
 ];
 
-const UNTRUSTED_PATH_PATTERNS: &[&str] = &[
-    "/node_modules/",
-    "node_modules/",
+/// Shared, world-writable temp roots. Matched as a prefix of the normalized path only: a `tmp`
+/// folder inside `$HOME` (e.g. Gemini CLI's `~/.gemini/tmp/<hash>/` tool output, or `~/proj/tmp/`)
+/// is user-owned and must not taint just because its path contains `/tmp/`.
+const UNTRUSTED_TEMP_ROOTS: &[&str] = &[
     "/tmp/",
     "/var/tmp/",
     "/dev/shm/",
+    "/private/tmp/",
+    "/private/var/tmp/",
+];
+
+const UNTRUSTED_PATH_PATTERNS: &[&str] = &[
+    "/node_modules/",
+    "node_modules/",
     "/vendor/",
     "site-packages/",
     ".cargo/registry/",
@@ -2593,9 +2601,10 @@ fn matches_untrusted_path_single(path: &str, policy: &Policy) -> bool {
     if is_user_downloads_path(&lower) {
         return true;
     }
-    if UNTRUSTED_PATH_PATTERNS
-        .iter()
-        .any(|pat| lower.contains(pat))
+    if UNTRUSTED_TEMP_ROOTS.iter().any(|root| lower.starts_with(root))
+        || UNTRUSTED_PATH_PATTERNS
+            .iter()
+            .any(|pat| lower.contains(pat))
     {
         return true;
     }
@@ -2605,7 +2614,43 @@ fn matches_untrusted_path_single(path: &str, policy: &Policy) -> bool {
         .any(|pat| !pat.is_empty() && lower.contains(&pat.to_ascii_lowercase()))
 }
 
+/// Claude Code writes background-task output to `/tmp/claude-<uid>/<project>/<session>/tasks/<id>.output`.
+/// That is the harness relaying a command it already classified at launch (a fetching command taints
+/// on its own), so reading it back must not taint via the blanket `/tmp/` rule. Only the current
+/// user's private (owned, mode `0700`-style) `claude-<uid>` dir and that exact shape are exempt.
+fn is_harness_task_output_path(normalized: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let segs: Vec<&str> = normalized.split('/').collect();
+        let ["", "tmp", dir, project, session, "tasks", file] = segs.as_slice() else {
+            return false;
+        };
+        let uid = unsafe { libc::getuid() };
+        if *dir != format!("claude-{uid}")
+            || [project, session, file]
+                .iter()
+                .any(|seg| seg.is_empty() || seg.starts_with('.'))
+            || !file.ends_with(".output")
+        {
+            return false;
+        }
+        std::fs::symlink_metadata(Path::new("/tmp").join(dir)).is_ok_and(|m| {
+            m.file_type().is_dir() && m.uid() == uid && m.mode() & 0o077 == 0
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = normalized;
+        false
+    }
+}
+
 fn matches_untrusted_path(path: &str, cwd: Option<&str>, policy: &Policy) -> bool {
+    let candidates = normalize_tool_path_candidates(path, cwd);
+    if !candidates.is_empty() && candidates.iter().all(|c| is_harness_task_output_path(c)) {
+        return false;
+    }
     if matches_untrusted_path_single(path, policy) {
         return true;
     }
@@ -15065,6 +15110,46 @@ pub fn shell_requires_unsandboxed_host_access(inv: &ToolInvocation, _policy: &Po
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn harness_task_output_reads_do_not_taint_but_other_tmp_paths_do() {
+        use std::os::unix::fs::PermissionsExt;
+        let uid = unsafe { libc::getuid() };
+        let root = format!("/tmp/claude-{uid}");
+        if !Path::new(&root).exists() {
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let pol = Policy::default();
+        let ok = format!("{root}/-home-u-proj/0b1c-sess/tasks/bx12.output");
+        let private = fs::metadata(&root).unwrap().permissions().mode() & 0o077 == 0;
+        assert_eq!(!matches_untrusted_path(&ok, None, &pol), private, "{ok}");
+        for bad in [
+            format!("/tmp/claude-{}/p/s/tasks/x.output", uid + 1),
+            format!("{root}/p/s/tasks/../../../../etc/evil.output"),
+            format!("{root}/p/s/tasks/sub/x.output"),
+            format!("{root}/p/s/tasks/x.txt"),
+            format!("{root}/p/s/scratchpad/download.html"),
+            format!("{root}/p/../s/tasks/x.output"),
+            "/tmp/evil/tasks/x.output".to_string(),
+            "/tmp/opencode/dl.html".to_string(),
+            "/var/tmp/x".to_string(),
+            "/dev/shm/x".to_string(),
+            "file:///tmp/x.html".to_string(),
+            "../../../../../../tmp/x.html".to_string(),
+        ] {
+            assert!(matches_untrusted_path(&bad, Some("/home/u/proj"), &pol), "{bad}");
+        }
+        // User-owned `tmp` folders under $HOME (Gemini CLI tool output, project scratch) are not
+        // the shared system temp dir. (Relative `tmp/x` still taints: candidates also try `/tmp/x`.)
+        for home_tmp in [
+            "/home/u/.gemini/tmp/3f2a/shell_history",
+            "/home/u/proj/tmp/notes.md",
+        ] {
+            assert!(!matches_untrusted_path(home_tmp, Some("/home/u/proj"), &pol), "{home_tmp}");
+        }
+    }
 
     #[test]
     fn clean_session_allows_normal_and_egress() {

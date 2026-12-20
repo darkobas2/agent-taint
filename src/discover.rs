@@ -354,8 +354,9 @@ pub fn is_ignored_config_cache_rel_path(rel_path: &str) -> bool {
 /// Harness runtime state (transcripts, caches, backups, marketplace clones) that lives under a
 /// harness config dir but is never loaded as agent config. Scanning it bloated discover snapshots
 /// past 2 MB (~17k files, mostly `~/.gemini/antigravity-cli/brain` and `~/.claude/plugins/marketplaces`).
-/// Works on repo-relative dir or file paths. `.claude/projects/<p>/memory/` is kept: memory files are
-/// injected into agent context. Installed plugin code (`.claude/plugins/cache`) is kept.
+/// Works on repo-relative dir or file paths. Also skipped: session memory (`.claude/projects`, changes
+/// every session) and installed plugin code (`.claude/plugins/cache`): agent-gate doesn't check them,
+/// so pinning them in the cloud only adds noise. Plugin manifests (`installed_plugins.json`) stay.
 pub fn is_harness_runtime_state_rel_path(rel_path: &str) -> bool {
     const CLAUDE_STATE: &[&str] = &[
         "file-history",
@@ -385,13 +386,13 @@ pub fn is_harness_runtime_state_rel_path(rel_path: &str) -> bool {
         .filter(|s| !s.is_empty())
         .collect();
     match segs.as_slice() {
-        [".claude", "projects", _, sub, ..] => *sub != "memory",
-        [".claude", "plugins", "marketplaces", ..] => true,
+        [".claude", "projects", ..] => true,
+        [".claude", "plugins", "marketplaces" | "cache", ..] => true,
         [".claude", d, ..] => CLAUDE_STATE.contains(d) || d.starts_with("backup-"),
         [
             ".gemini",
             "antigravity-cli",
-            "brain" | "conversations" | "presence" | "annotations" | "implicit",
+            "brain" | "conversations" | "presence" | "annotations" | "implicit" | "log",
             ..,
         ] => true,
         [".gemini", "tmp" | "history", ..] => true,
@@ -1440,6 +1441,9 @@ mod tests {
             ".gemini/antigravity-cli/brain/uuid/step.md",
             ".gemini/antigravity-cli/conversations/uuid.pb",
             ".codex/sessions/2026/x.jsonl",
+            ".claude/projects/-home-x/memory/MEMORY.md",
+            ".claude/plugins/cache/acme/p/1.0/hooks/hooks.json",
+            ".gemini/antigravity-cli/log/cli.log",
         ] {
             assert!(is_harness_runtime_state_rel_path(state), "{state}");
         }
@@ -1451,8 +1455,6 @@ mod tests {
             ".claude/commands/x.md",
             ".claude/hooks/pre.sh",
             ".claude/agents/a.md",
-            ".claude/projects/-home-x/memory/MEMORY.md",
-            ".claude/plugins/cache/acme/p/1.0/hooks/hooks.json",
             ".claude/plugins/installed_plugins.json",
             ".gemini/settings.json",
             ".gemini/antigravity-cli/mcp/servers.json",

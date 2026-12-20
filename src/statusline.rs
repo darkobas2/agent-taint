@@ -29,6 +29,8 @@ pub struct Snapshot {
     pub last_deny: Option<String>,
     /// Syscall-level denials by `agent-taint supervise` (one command can cause many).
     pub sandboxed: usize,
+    /// Distinct grants (`agent-taint allow …`) that would remember the recent sandbox denials.
+    pub rememberable: usize,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -36,6 +38,7 @@ struct RecentDenies {
     hook: usize,
     last_hook: Option<String>,
     sandbox: usize,
+    rememberable: std::collections::BTreeSet<(String, String, bool)>,
 }
 
 pub fn run(state_dir: &Path, policy_path: &Path, color: bool) -> String {
@@ -69,6 +72,7 @@ pub fn snapshot(state_dir: &Path, policy_path: &Path, session_id: &str, cwd: Opt
         denies: recent.hook,
         last_deny: recent.last_hook,
         sandboxed: recent.sandbox,
+        rememberable: recent.rememberable.len(),
     }
 }
 
@@ -100,6 +104,14 @@ fn session_denies(path: &Path, session_id: &str, since_unix: u64) -> RecentDenie
         {
             if e.harness.as_deref() == Some("supervise") {
                 out.sandbox += 1;
+                if let Some(sug) = crate::grants::suggestion_for_block(
+                    e.harness.as_deref(),
+                    e.target_host.as_deref(),
+                    &e.reason,
+                    e.detail.as_deref(),
+                ) {
+                    out.rememberable.insert(sug);
+                }
             } else {
                 out.hook += 1;
                 out.last_hook = Some(short_reason(&e.reason));
@@ -150,7 +162,12 @@ pub fn render(s: &Snapshot, color: bool) -> String {
         parts.push(paint("31", &format!("{} {label}{last}", s.denies)));
     }
     if s.sandboxed > 0 {
-        parts.push(paint("2", &format!("{} sandboxed", s.sandboxed)));
+        let rem = if s.rememberable > 0 {
+            format!(" ({} rememberable)", s.rememberable)
+        } else {
+            String::new()
+        };
+        parts.push(paint("2", &format!("{} sandboxed{rem}", s.sandboxed)));
     }
     parts.join(" · ")
 }
@@ -176,6 +193,8 @@ mod tests {
             render(&s, false),
             "🛡 taintd · ● tainted via WebFetch · secrets read · 2 blocks: UDP DNS query for `x.local` · 40 sandboxed"
         );
+        s.rememberable = 3;
+        assert!(render(&s, false).ends_with("· 40 sandboxed (3 rememberable)"));
         assert!(render(&s, true).contains("\x1b[31m● tainted via WebFetch\x1b[0m"));
         s.mode = "guard".into();
         assert!(!render(&s, false).contains("tainted"));
@@ -218,7 +237,8 @@ mod tests {
             entry("s1", "taint", false, "tainted"),
             "not json".to_string(),
             entry("s1", "deny", false, "agent-taint: BLOCKED second"),
-            entry("s1", "deny", false, "rt credential open"),
+            entry("s1", "deny", false, "rt credential open (x: `/tmp/at-key-1/id_rsa`)"),
+            entry("s1", "deny", false, "rt credential open (x: `/tmp/at-key-2/id_rsa`)"),
             entry("s1", "deny", false, "rt dns"),
         ]
         .join("\n");
@@ -226,7 +246,12 @@ mod tests {
         let recent = |sid: &str, since: u64| session_denies(&log, sid, since);
         assert_eq!(
             recent("s1", 60),
-            RecentDenies { hook: 2, last_hook: Some("second".into()), sandbox: 2 }
+            RecentDenies {
+                hook: 2,
+                last_hook: Some("second".into()),
+                sandbox: 3,
+                rememberable: [("path".to_string(), "/tmp/at-key-".to_string(), false)].into(),
+            }
         );
         assert_eq!(recent("s1", 0).hook, 3);
         assert_eq!(recent("nope", 0), RecentDenies::default());

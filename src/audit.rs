@@ -397,6 +397,22 @@ pub struct SkillActivityItem {
     pub hosts: Vec<String>,
 }
 
+/// A runtime block that an operator grant could remember (`agent-taint allow …`, clean sessions only).
+#[derive(Debug, Clone, Serialize)]
+pub struct RememberableItem {
+    /// `egress:<host>` or `path:<prefix>`
+    pub spec: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub write: bool,
+    pub count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// Command the operator runs themselves (the agent can't add grants).
+    pub command: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub configured: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReviewSummary {
     pub audit_log: String,
@@ -412,6 +428,89 @@ pub struct ReviewSummary {
     pub other_blocks: Vec<BlockItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skill_activity: Vec<SkillActivityItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rememberable: Vec<RememberableItem>,
+}
+
+fn rememberable_items(entries: &[AuditEntry]) -> Vec<RememberableItem> {
+    let mut agg: BTreeMap<(String, String, bool), (usize, BTreeSet<String>)> = BTreeMap::new();
+    for e in entries {
+        if e.action != "deny" || e.audit_only {
+            continue;
+        }
+        let Some(key) = crate::grants::suggestion_for_block(
+            e.harness.as_deref(),
+            e.target_host.as_deref(),
+            &e.reason,
+            e.detail.as_deref(),
+        ) else {
+            continue;
+        };
+        let slot = agg.entry(key).or_default();
+        slot.0 += 1;
+        if let Some(cwd) = e.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+            slot.1.insert(shorten_home(&collapse_project_cwd(cwd)));
+        }
+    }
+    // Merge sibling fixture prefixes (`/tmp/agent-taint-cat`, `/tmp/agent-taint-wrap-`, …) into their
+    // longest common prefix ending at a `-`/`_` boundary, when that prefix is still grantable.
+    let mut merged: BTreeMap<(String, String, bool), (usize, BTreeSet<String>)> = BTreeMap::new();
+    type Agg = ((String, String, bool), (usize, BTreeSet<String>));
+    let mut paths: Vec<Agg> = Vec::new();
+    for (k, v) in agg {
+        if k.0 == "path" {
+            paths.push((k, v));
+        } else {
+            merged.insert(k, v);
+        }
+    }
+    paths.sort_by(|a, b| a.0.1.cmp(&b.0.1));
+    let mut groups: Vec<(String, bool, usize, BTreeSet<String>)> = Vec::new();
+    for ((_, target, write), (count, projects)) in paths {
+        if let Some(last) = groups.last_mut() {
+            let lcp: String = last
+                .0
+                .chars()
+                .zip(target.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect();
+            let cut = lcp.rfind(['-', '_']).map(|i| &lcp[..=i]).unwrap_or("");
+            if !cut.is_empty() && crate::grants::validate("path", cut).is_ok() {
+                last.0 = cut.to_string();
+                last.1 |= write;
+                last.2 += count;
+                last.3.extend(projects);
+                continue;
+            }
+        }
+        groups.push((target, write, count, projects));
+    }
+    for (target, write, count, projects) in groups {
+        merged.insert(("path".to_string(), target, write), (count, projects));
+    }
+    let mut items: Vec<RememberableItem> = merged
+        .into_iter()
+        .map(|((kind, target, write), (count, projects))| {
+            let projects: Vec<String> = projects.into_iter().collect();
+            let w = if write { " --write" } else { "" };
+            let spec = format!("{kind}:{target}");
+            let command = match projects.as_slice() {
+                [one] => format!("cd {} && agent-taint allow {spec}{w}", shell_project_arg(one)),
+                _ => format!("agent-taint allow {spec}{w} --global"),
+            };
+            RememberableItem {
+                spec,
+                write,
+                count,
+                projects,
+                command,
+                configured: false,
+            }
+        })
+        .collect();
+    items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.spec.cmp(&b.spec)));
+    items
 }
 
 fn format_example(cwd: Option<&str>, detail: Option<&str>) -> Option<String> {
@@ -686,6 +785,7 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
         strict_shell_commands: to_sorted_counts(strict_cmd_counts),
         other_blocks: other_block_items,
         skill_activity: skill_items,
+        rememberable: rememberable_items(entries),
     }
 }
 
@@ -725,6 +825,11 @@ pub fn summarize_review_with_policy(
     annotate(&mut summary.blocked_gh_api_prefixes, ReviewKind::GhApi);
     annotate(&mut summary.asked_commands, ReviewKind::AskedCmd);
     annotate(&mut summary.strict_shell_commands, ReviewKind::StrictCmd);
+    for item in &mut summary.rememberable {
+        if let Some((kind, target)) = item.spec.split_once(':') {
+            item.configured = crate::grants::is_granted(&pol.grants, kind, target, item.write);
+        }
+    }
     summary
 }
 
@@ -941,6 +1046,7 @@ fn format_review_with_style(
         });
 
         let _ = writeln!(out, "{}", st.section("Policy & Guard Blocks"));
+        // (rememberable sandbox blocks are listed again under "Allow Forever" below)
         for ((action, reason), grp) in rows {
             let badge = match action.as_str() {
                 "deny" => st.red_bold("[DENY]"),
@@ -958,6 +1064,22 @@ fn format_review_with_style(
             for ex in &grp.examples {
                 let _ = writeln!(out, "               {}", st.dim(&format!("e.g. {ex}")));
             }
+        }
+        out.push('\n');
+    }
+
+    let pending: Vec<&RememberableItem> =
+        summary.rememberable.iter().filter(|r| !r.configured).collect();
+    if !pending.is_empty() {
+        let _ = writeln!(out, "{}", st.section("Allow Forever (clean sessions only)"));
+        let _ = writeln!(
+            out,
+            "  {}",
+            st.dim("Rememberable sandbox blocks. Run these yourself; agents can't add grants.")
+        );
+        for r in pending {
+            let count_col = st.yellow(&format!("{:>4}", format!("{}x", r.count)));
+            let _ = writeln!(out, "  {count_col}  {}", st.bold(&r.command));
         }
         out.push('\n');
     }

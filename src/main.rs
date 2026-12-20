@@ -13,6 +13,7 @@ mod policy;
 mod proxy;
 mod sandbox;
 mod state;
+mod statusline;
 mod supervise;
 mod sync;
 mod ui;
@@ -93,6 +94,12 @@ enum Cmd {
         /// Only show sessions whose last working directory is under the current directory
         #[arg(long)]
         here: bool,
+    },
+    /// One-line live status for harness status bars (reads Claude Code `statusLine` JSON on stdin)
+    Statusline {
+        /// Print without ANSI colors
+        #[arg(long)]
+        no_color: bool,
     },
     /// Manually mark a session as tainted (e.g. after pasting untrusted text)
     Taint {
@@ -758,6 +765,10 @@ fn real_main() -> Result<ExitCode> {
             strict,
             audit,
         } => Ok(run_hook(harness, phase, &state_dir, &policy_path, strict, audit)),
+        Cmd::Statusline { no_color } => {
+            println!("{}", statusline::run(&state_dir, &policy_path, !no_color));
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Status { session_id, here } => {
             let st = ui::Style::stdout();
             let now = now_unix();

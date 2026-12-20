@@ -421,6 +421,46 @@ fn ensure_claude_event(
     Ok(true)
 }
 
+fn is_agent_taint_statusline_cmd(cmd: &str) -> bool {
+    cmd.contains("agent-taint") && cmd.contains("statusline")
+}
+
+/// Point Claude Code's `statusLine` at `agent-taint statusline`. Returns `Some(true)` when changed,
+/// `Some(false)` when already set, and `None` when the user has their own status line (left alone).
+fn ensure_claude_statusline(doc: &mut Value, cmd: &str) -> Option<bool> {
+    let obj = doc.as_object_mut()?;
+    let want = json!({ "type": "command", "command": cmd, "padding": 0 });
+    match obj.get("statusLine") {
+        None => {
+            obj.insert("statusLine".into(), want);
+            Some(true)
+        }
+        Some(cur) => {
+            let cur_cmd = cur.get("command").and_then(Value::as_str).unwrap_or("");
+            if !is_agent_taint_statusline_cmd(cur_cmd) {
+                None
+            } else if cur_cmd == cmd {
+                Some(false)
+            } else {
+                obj.insert("statusLine".into(), want);
+                Some(true)
+            }
+        }
+    }
+}
+
+fn remove_claude_statusline(doc: &mut Value) -> bool {
+    let Some(obj) = doc.as_object_mut() else {
+        return false;
+    };
+    let ours = obj
+        .get("statusLine")
+        .and_then(|v| v.get("command"))
+        .and_then(Value::as_str)
+        .is_some_and(is_agent_taint_statusline_cmd);
+    ours && obj.remove("statusLine").is_some()
+}
+
 fn remove_cursor_agent_taint_hooks(hooks: &mut serde_json::Map<String, Value>) -> bool {
     let mut changed = false;
     let keys: Vec<String> = hooks.keys().cloned().collect();
@@ -598,12 +638,13 @@ pub fn uninstall_single_harness_in_home(harness: Harness, home: &Path) -> Result
             let mut removed_any = false;
             if settings_path.exists() {
                 let mut doc = read_existing_json_or_default(&settings_path, || json!({}))?;
-                let changed = doc
+                let mut changed = doc
                     .as_object_mut()
                     .context("~/.claude/settings.json must be a JSON object")?
                     .get_mut("hooks")
                     .and_then(Value::as_object_mut)
                     .is_some_and(remove_claude_style_agent_taint_hooks);
+                changed |= remove_claude_statusline(&mut doc);
                 if changed {
                     if doc
                         .get("hooks")
@@ -1055,8 +1096,15 @@ fn install_single_harness_in_home(
             let added_start = ensure_claude_event(hooks, "SessionStart", &start_cmd)?;
             let added_pre = ensure_claude_event(hooks, "PreToolUse", &pre_cmd)?;
             let added_post = ensure_claude_event(hooks, "PostToolUse", &post_cmd)?;
+            let statusline_cmd = format!("{bin} statusline");
+            let statusline = ensure_claude_statusline(&mut doc, &statusline_cmd);
+            if statusline.is_none() {
+                println!(
+                    "Kept your existing Claude Code statusLine; add `{statusline_cmd}` to it to show taint status"
+                );
+            }
 
-            if added_start || added_pre || added_post {
+            if added_start || added_pre || added_post || statusline == Some(true) {
                 write_config_atomic(&settings_path, serde_json::to_vec_pretty(&doc)?, false)?;
                 println!(
                     "Installed Claude Code SessionStart + PreToolUse + PostToolUse hooks in {}",
@@ -1620,6 +1668,25 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_statusline_is_added_kept_updated_and_removed_only_when_ours() {
+        let mut doc = json!({});
+        assert_eq!(ensure_claude_statusline(&mut doc, "agent-taint statusline"), Some(true));
+        assert_eq!(doc["statusLine"]["command"], "agent-taint statusline");
+        assert_eq!(ensure_claude_statusline(&mut doc, "agent-taint statusline"), Some(false));
+        assert_eq!(
+            ensure_claude_statusline(&mut doc, "/opt/bin/agent-taint statusline"),
+            Some(true)
+        );
+        assert!(remove_claude_statusline(&mut doc));
+        assert!(doc.get("statusLine").is_none());
+
+        let mut theirs = json!({ "statusLine": { "type": "command", "command": "~/my-status.sh" } });
+        assert_eq!(ensure_claude_statusline(&mut theirs, "agent-taint statusline"), None);
+        assert!(!remove_claude_statusline(&mut theirs));
+        assert_eq!(theirs["statusLine"]["command"], "~/my-status.sh");
+    }
 
     #[test]
     fn claude_managed_settings_sets_allow_managed_hooks_only_and_fail_closed_pre() {

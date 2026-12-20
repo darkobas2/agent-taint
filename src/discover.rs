@@ -351,6 +351,55 @@ pub fn is_ignored_config_cache_rel_path(rel_path: &str) -> bool {
             .any(|seg| is_ignored_config_cache_dir_name(seg))
 }
 
+/// Harness runtime state (transcripts, caches, backups, marketplace clones) that lives under a
+/// harness config dir but is never loaded as agent config. Scanning it bloated discover snapshots
+/// past 2 MB (~17k files, mostly `~/.gemini/antigravity-cli/brain` and `~/.claude/plugins/marketplaces`).
+/// Works on repo-relative dir or file paths. `.claude/projects/<p>/memory/` is kept: memory files are
+/// injected into agent context. Installed plugin code (`.claude/plugins/cache`) is kept.
+pub fn is_harness_runtime_state_rel_path(rel_path: &str) -> bool {
+    const CLAUDE_STATE: &[&str] = &[
+        "file-history",
+        "cache",
+        "paste-cache",
+        "shell-snapshots",
+        "session-env",
+        "sessions",
+        "telemetry",
+        "todos",
+        "statsig",
+        "debug",
+        "downloads",
+        "backups",
+        "jobs",
+        "chrome",
+        "feedback",
+        "plans",
+        "learnings-backups",
+        "history.jsonl",
+        "daemon.log",
+        "daemon.lock",
+        "daemon.status.json",
+    ];
+    let segs: Vec<&str> = rel_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    match segs.as_slice() {
+        [".claude", "projects", _, sub, ..] => *sub != "memory",
+        [".claude", "plugins", "marketplaces", ..] => true,
+        [".claude", d, ..] => CLAUDE_STATE.contains(d) || d.starts_with("backup-"),
+        [
+            ".gemini",
+            "antigravity-cli",
+            "brain" | "conversations" | "presence" | "annotations" | "implicit",
+            ..,
+        ] => true,
+        [".gemini", "tmp" | "history", ..] => true,
+        [".codex", "sessions" | "archived_sessions" | "log", ..] => true,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_global_dir_files(
     home: &Path,
@@ -452,6 +501,7 @@ fn is_safe_repo_rel_path(clean_path: &str) -> bool {
         || clean_path.starts_with('/')
         || clean_path.chars().any(char::is_control)
         || is_ignored_config_cache_rel_path(clean_path)
+        || is_harness_runtime_state_rel_path(clean_path)
     {
         return false;
     }
@@ -540,6 +590,12 @@ fn collect_repo_dir_files(
         if is_dir {
             let dir_name = entry.file_name();
             if is_ignored_config_cache_dir_name(&dir_name.to_string_lossy()) {
+                continue;
+            }
+            if path
+                .strip_prefix(repo_root)
+                .is_ok_and(|rel| is_harness_runtime_state_rel_path(&rel.to_string_lossy()))
+            {
                 continue;
             }
             collect_repo_dir_files(
@@ -1370,6 +1426,40 @@ mod tests {
         assert!(!is_ignored_config_cache_rel_path(".opencode/package.json"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn harness_runtime_state_is_skipped_but_agent_config_is_kept() {
+        for state in [
+            ".claude/projects/-home-x/abc.jsonl",
+            ".claude/projects/-home-x/abc/tool-results/1.txt",
+            ".claude/file-history/abc/1",
+            ".claude/plugins/marketplaces/acme/README.md",
+            ".claude/history.jsonl",
+            ".claude/backup-pre-plur-1/settings.json",
+            ".gemini/antigravity-cli/brain/uuid/step.md",
+            ".gemini/antigravity-cli/conversations/uuid.pb",
+            ".codex/sessions/2026/x.jsonl",
+        ] {
+            assert!(is_harness_runtime_state_rel_path(state), "{state}");
+        }
+        for config in [
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".claude/CLAUDE.md",
+            ".claude/skills/x/SKILL.md",
+            ".claude/commands/x.md",
+            ".claude/hooks/pre.sh",
+            ".claude/agents/a.md",
+            ".claude/projects/-home-x/memory/MEMORY.md",
+            ".claude/plugins/cache/acme/p/1.0/hooks/hooks.json",
+            ".claude/plugins/installed_plugins.json",
+            ".gemini/settings.json",
+            ".gemini/antigravity-cli/mcp/servers.json",
+            ".codex/config.toml",
+        ] {
+            assert!(!is_harness_runtime_state_rel_path(config), "{config}");
+        }
     }
 
     #[test]

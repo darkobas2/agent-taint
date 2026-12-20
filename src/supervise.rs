@@ -170,7 +170,9 @@ fn gpg_env_allowed(environ: &[u8]) -> bool {
     environ.split(|&b| b == 0).all(|kv| {
         let key = kv.split(|&b| b == b'=').next().unwrap_or(kv);
         let key = String::from_utf8_lossy(key).to_ascii_uppercase();
-        !(key.starts_with("LD_")
+        // LD_LIBRARY_PATH is common in dev setups (conda, CUDA, nix); a library it pulls in
+        // from a non-system dir still shows up in /proc/<pid>/maps and is refused there.
+        !((key.starts_with("LD_") && key != "LD_LIBRARY_PATH")
             || matches!(key.as_str(), "GNUPGHOME" | "GPG_AGENT_INFO" | "GCONV_PATH" | "MALLOC_CONF"))
     })
 }
@@ -3529,10 +3531,10 @@ mod tests {
     #[test]
     fn gpg_signing_refuses_loader_overrides_and_foreign_mappings() {
         assert!(super::gpg_env_allowed(b"HOME=/home/u\0PATH=/usr/bin\0GPG_TTY=/dev/pts/1\0"));
+        assert!(super::gpg_env_allowed(b"LD_LIBRARY_PATH=/opt/cuda/lib64\0"));
         for bad in [
             &b"HOME=/home/u\0LD_PRELOAD=/tmp/x.so\0"[..],
             b"ld_preload=./x.so\0",
-            b"LD_LIBRARY_PATH=/tmp\0",
             b"LD_AUDIT=/tmp/a.so\0",
             b"GNUPGHOME=/tmp/evil\0",
         ] {

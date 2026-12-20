@@ -144,8 +144,13 @@ fn secret_label(reason: &str) -> Option<String> {
 
 fn short_reason(reason: &str) -> String {
     let mut r = reason;
-    for prefix in ["agent-taint (runtime): ", "agent-taint: "] {
-        r = r.strip_prefix(prefix).unwrap_or(r);
+    // `agent-taint: `, `agent-taint (runtime): `, `agent-taint (taintd): `, …
+    if let Some(rest) = r.strip_prefix("agent-taint") {
+        let rest = match rest.strip_prefix(" (") {
+            Some(inner) => inner.split_once("): ").map_or(rest, |(_, after)| after),
+            None => rest.strip_prefix(": ").unwrap_or(rest),
+        };
+        r = rest;
     }
     r = r.strip_prefix("BLOCKED ").unwrap_or(r);
     let clean: String = r.chars().filter(|c| !c.is_control()).collect();
@@ -234,6 +239,10 @@ mod tests {
             "UDP DNS for `h`"
         );
         assert_eq!(short_reason("a\x1b[2Jb"), "a[2Jb");
+        assert_eq!(
+            short_reason("agent-taint (taintd): BLOCKED file write outside project workspace"),
+            "file write outside project workspace"
+        );
         let long = short_reason(&"x".repeat(200));
         assert_eq!(long.chars().count(), MAX_REASON_CHARS);
         assert!(long.ends_with('…'));

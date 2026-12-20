@@ -51,6 +51,10 @@ pub struct SessionState {
     /// Last working directory observed for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cwd: Option<String>,
+    /// Directory the session started in (first observed cwd). Writes under it count as the session's
+    /// workspace even after the agent `cd`s into a sibling or nested repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
     /// Harness name (`claude`, `agy`, `cursor`, `vscode`, `opencode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,

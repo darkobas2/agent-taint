@@ -2547,6 +2547,21 @@ fn is_home_or_above_with_cwd(path: &str, cwd: Option<&str>) -> bool {
 }
 
 /// True when `cwd` is a concrete project directory (not `$HOME` or `/`) and `path` resolves inside it.
+/// A harness's own per-project memory note (`~/.claude/projects/<project>/memory/*.md`). Memory is fed
+/// into future sessions, so only clean sessions may write it without confirmation.
+fn is_harness_memory_note(path: &str) -> bool {
+    let norm = normalize_tool_path(path, None);
+    let Ok(home) = crate::state::trusted_home_dir() else {
+        return false;
+    };
+    let Ok(rel) = Path::new(&norm).strip_prefix(home.join(".claude").join("projects")) else {
+        return false;
+    };
+    let parts: Vec<&str> = rel.iter().filter_map(|c| c.to_str()).collect();
+    matches!(parts.as_slice(), [project, "memory", file]
+        if !project.starts_with('.') && file.ends_with(".md") && !file.starts_with('.'))
+}
+
 fn path_is_within_safe_workspace(path: &str, cwd: Option<&str>) -> bool {
     let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -13663,6 +13678,18 @@ fn shell_invokes_cloud_mcp(cmd: &str) -> bool {
 /// Checks that hold in every session, tainted or not, so a clean agent can't switch the guards off before it
 /// reads anything untrusted. A tainted session denies these paths outright instead.
 fn guard_self_protection(inv: &ToolInvocation, name_lower: &str) -> Option<Decision> {
+    guard_self_protection_with(inv, name_lower, false)
+}
+
+/// `supervised_shell`: the shell command runs under `agent-taint supervise`, which hard-denies actual
+/// write opens/renames/truncates of every persistence/guard path at syscall level
+/// (`matches_persistence_write_path` is a superset of the paths checked here). Guessing writes from
+/// the command text then only produces false prompts on reads (e.g. `python3 -c` reading audit.jsonl).
+fn guard_self_protection_with(
+    inv: &ToolInvocation,
+    name_lower: &str,
+    supervised_shell: bool,
+) -> Option<Decision> {
     let cwd = inv.cwd.as_deref();
     if is_mutating_cloud_control_mcp_tool(name_lower) {
         return Some(Decision::ask(format!(
@@ -13684,7 +13711,9 @@ fn guard_self_protection(inv: &ToolInvocation, name_lower: &str) -> Option<Decis
     {
         let cmd = with_nested_commands(&raw_cmd);
         let cmd = cmd.as_str();
-        if let Some(p) = shell_writes_guard_path(cmd, cwd) {
+        if !supervised_shell
+            && let Some(p) = shell_writes_guard_path(cmd, cwd)
+        {
             return Some(Decision::ask(format!(
                 "agent-taint: changing agent/guard file `{p}` from the shell requires confirmation"
             )));
@@ -14247,10 +14276,14 @@ fn evaluate_taintd_untainted(
                 inv.tool_name
             ));
         }
-        if let Some(outside) = paths
-            .iter()
-            .find(|p| !path_is_within_safe_workspace(p, cwd))
-        {
+        if let Some(outside) = paths.iter().find(|p| {
+            !path_is_within_safe_workspace(p, cwd)
+                && !state
+                    .workspace_root
+                    .as_deref()
+                    .is_some_and(|root| path_is_within_safe_workspace(p, Some(root)))
+                && !(!state.tainted && is_harness_memory_note(p))
+        }) {
             return Decision::ask(format!(
                 "agent-taint (taintd): writing `{outside}` outside project workspace requires confirmation"
             ));
@@ -14316,7 +14349,7 @@ fn evaluate_taintd_untainted(
     //    prompt (`Ask`) on `ask_commands` / unapproved egress / unlisted host commands, and auto-allow
     //    `allow_commands` (or runtime-supervised commands when `strict_shell` is false).
     if is_shell_tool(name_lower) {
-        if let Some(dec) = guard_self_protection(inv, name_lower) {
+        if let Some(dec) = guard_self_protection_with(inv, name_lower, supervised_shell_exec) {
             return dec;
         }
         let expanded = extract_command(&inv.args).map(|c| with_nested_commands(&c));
@@ -14390,7 +14423,9 @@ fn evaluate_taintd_untainted(
                 };
             }
             let in_allowlist = shell_all_segments_allowed(cmd, policy);
-            if in_allowlist || (supervised_shell_exec && !policy.strict_shell) {
+            // `strict_shell` means "confirm every shell command while tainted"; a clean session's
+            // unlisted commands run under `supervise`, which enforces file/egress rules at syscall level.
+            if in_allowlist || (supervised_shell_exec && (!policy.strict_shell || !state.tainted)) {
                 return Decision::allow();
             }
             return Decision::ask(
@@ -17934,6 +17969,79 @@ done"####;
                 Verdict::Deny,
                 "expected taintd Deny for credential write {cred_path}"
             );
+        }
+    }
+
+    #[test]
+    fn taintd_clean_supervised_sessions_skip_text_guesses_but_tainted_keep_them() {
+        let mut taintd = Policy::default();
+        taintd.set_mode(PolicyMode::Taintd);
+        taintd.strict_shell = true;
+        let clean = SessionState {
+            session_id: "s-clean".into(),
+            workspace_root: Some("/work/mono".into()),
+            ..Default::default()
+        };
+        let tainted = SessionState {
+            session_id: "s-taint".into(),
+            tainted: true,
+            workspace_root: Some("/work/mono".into()),
+            ..Default::default()
+        };
+        let sh = |cmd: &str, cwd: &str| ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({ "command": cmd }),
+            cwd: Some(cwd.into()),
+        };
+        let v = |st: &SessionState, inv: &ToolInvocation, supervised: bool| {
+            evaluate_pre_tool_supervised(st, inv, &taintd, supervised).verdict
+        };
+
+        // strict_shell: unlisted read-only pipeline under supervise asks only when tainted.
+        let pipeline = sh("R=/work/mono/src; sed -n 1,40p $R/x.rs | grep -v use", "/work/mono");
+        assert_eq!(v(&clean, &pipeline, true), Verdict::Allow);
+        assert_eq!(v(&tainted, &pipeline, true), Verdict::Ask);
+
+        // Guard-file text guess: skipped when supervise enforces writes, kept otherwise.
+        let reads_guard = sh(
+            "python3 -I -c 'import json;json.load(open(\"/home/u/.cache/agent-taint/audit.jsonl\"))' > ~/.claude/settings.json",
+            "/work/mono",
+        );
+        assert_ne!(v(&clean, &reads_guard, false), Verdict::Allow);
+
+        // Edits: inside the session's starting workspace after `cd` into a sibling repo.
+        let edit = |path: &str, cwd: &str| ToolInvocation {
+            tool_name: "Edit".into(),
+            args: json!({ "file_path": path, "old_string": "a", "new_string": "b" }),
+            cwd: Some(cwd.into()),
+        };
+        let sibling = edit("/work/mono/agent-gate/src/guards.rs", "/work/mono/agent-taint");
+        assert_eq!(v(&clean, &sibling, true), Verdict::Allow);
+        let elsewhere = edit("/work/other/x.rs", "/work/mono/agent-taint");
+        assert_eq!(v(&clean, &elsewhere, true), Verdict::Ask);
+
+        // A home-dir workspace root never widens the workspace.
+        if let Ok(home) = crate::state::trusted_home_dir() {
+            let home_root = SessionState {
+                session_id: "s-home".into(),
+                workspace_root: Some(home.display().to_string()),
+                ..Default::default()
+            };
+            let anywhere = edit(&format!("{}/notes/x.md", home.display()), "/work/mono");
+            assert_eq!(v(&home_root, &anywhere, true), Verdict::Ask);
+
+            // Harness memory notes: clean sessions write freely, tainted sessions are asked.
+            let mem = edit(
+                &format!("{}/.claude/projects/-work-mono/memory/feedback_x.md", home.display()),
+                "/work/mono",
+            );
+            assert_eq!(v(&clean, &mem, true), Verdict::Allow);
+            assert_ne!(v(&tainted, &mem, true), Verdict::Allow);
+            let not_mem = edit(
+                &format!("{}/.claude/projects/-work-mono/abc.jsonl", home.display()),
+                "/work/mono",
+            );
+            assert_eq!(v(&clean, &not_mem, true), Verdict::Ask);
         }
     }
 

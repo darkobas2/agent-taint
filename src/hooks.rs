@@ -1339,6 +1339,9 @@ pub fn run_hook(
         state.harness = Some(harness.as_str().to_string());
         if !cwd.is_empty() {
             state.last_cwd = Some(cwd.clone());
+            if state.workspace_root.is_none() {
+                state.workspace_root = Some(cwd.clone());
+            }
         }
         let _ = save_session(state_dir, &state);
     }
@@ -1433,6 +1436,9 @@ pub fn run_hook(
                     && !cwd.is_empty()
                 {
                     state.last_cwd = Some(cwd.clone());
+                    if state.workspace_root.is_none() {
+                        state.workspace_root = Some(cwd.clone());
+                    }
                 }
                 let _ = save_session(state_dir, &state);
             }
@@ -1464,6 +1470,9 @@ pub fn run_hook(
                     && !cwd.is_empty()
                 {
                     state.last_cwd = Some(cwd.clone());
+                    if state.workspace_root.is_none() {
+                        state.workspace_root = Some(cwd.clone());
+                    }
                 }
                 let _ = save_session(state_dir, &state);
             }

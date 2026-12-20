@@ -745,15 +745,15 @@ enum WagAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunMode {
-    /// Decides allow/ask/deny itself (instead of the harness Ask / Auto / Allow All setting), based on policy and session taint tracking
+    /// Full control (recommended): agent-taint decides every tool call instead of the harness Ask/Auto setting; strict only after untrusted input
     Taintd,
-    /// Session taint tracking + hard deny on credential reads and untrusted egress when tainted
+    /// Block after untrusted input: normal harness permissions until the session reads untrusted content, then risky actions are blocked
     Enforce,
-    /// Session taint tracking + inline confirmation (`Ask`) for egress, web, MCP, and credential reads
+    /// Ask after untrusted input: like enforce, but asks for confirmation instead of blocking
     Confirm,
-    /// Stateless per-call guard (no session tainting; blocks disallowed actions on every call)
+    /// Always strict: no taint tracking; risky actions are blocked on every call, even in a clean session
     Guard,
-    /// Log would-be blocks to audit.jsonl without blocking (day-1 learning)
+    /// Log only: records what would be blocked, never blocks
     Audit,
 }
 

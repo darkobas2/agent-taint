@@ -187,11 +187,11 @@ fn describe_egress_backend() -> String {
 
 fn mode_description(mode: PolicyMode) -> &'static str {
     match mode {
-        PolicyMode::Taintd => "agent-taint decides allow/ask/deny (replaces harness Ask / Auto / Allow All); taint tracking stays on",
-        PolicyMode::Enforce => "Session taint tracking + hard block when tainted",
-        PolicyMode::Confirm => "Session taint tracking + inline Ask prompts when tainted",
-        PolicyMode::Guard => "Stateless per-call guard (no session tainting)",
-        PolicyMode::Audit => "Log-only learning mode (no blocks)",
+        PolicyMode::Taintd => "Full control (recommended): agent-taint decides every tool call instead of the harness Ask/Auto setting; strict only after untrusted input",
+        PolicyMode::Enforce => "Block after untrusted input: normal harness permissions until the session reads untrusted content, then risky actions are blocked",
+        PolicyMode::Confirm => "Ask after untrusted input: like enforce, but asks for confirmation instead of blocking",
+        PolicyMode::Guard => "Always strict: no taint tracking; risky actions are blocked on every call, even in a clean session",
+        PolicyMode::Audit => "Log only: records what would be blocked, never blocks",
     }
 }
 

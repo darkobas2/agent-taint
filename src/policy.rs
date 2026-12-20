@@ -97,20 +97,20 @@ pub struct RepoProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PolicyMode {
-    /// Full permission authority: overrides harness built-in permission modes (Ask / Auto / Allow All),
+    /// Full control: agent-taint decides every tool call instead of the harness Ask / Auto / Allow All mode,
     /// auto-approving policy-trusted workspace edits, reads, MCPs, and `allow_commands` (or supervised
     /// shell execution), prompting (`Ask`) on unlisted/out-of-workspace operations, and hard-denying
     /// secrets, persistence tampering, `deny_commands`, and post-taint exfiltration.
     Taintd,
-    /// Session taint tracking + hard deny on disallowed actions when tainted (default)
+    /// Block after untrusted input: harness permissions until tainted, then risky actions are denied (default)
     #[default]
     Enforce,
-    /// Session taint tracking + inline confirmation (`Ask`) for egress, web, MCP, and credential reads
+    /// Ask after untrusted input: like `Enforce`, but `Ask` for egress, web, MCP, and credential reads
     /// (persistence writes, obfuscated exec, and `deny_commands` stay hard-denied)
     Confirm,
-    /// Stateless per-call guard (no session tainting; blocks disallowed actions on every call)
+    /// Always strict: no taint tracking; disallowed actions are blocked on every call, even when clean
     Guard,
-    /// Log would-be blocks to audit.jsonl without blocking (day-1 learning)
+    /// Log only: record would-be blocks to audit.jsonl without blocking (day-1 learning)
     Audit,
 }
 

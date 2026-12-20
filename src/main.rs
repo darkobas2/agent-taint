@@ -1479,14 +1479,17 @@ fn real_main() -> Result<ExitCode> {
                 None,
                 false,
             )?;
-            // Operator grants apply to clean sessions only (egress grants also need no credential access).
-            let (tainted, secrets) = session_id
-                .as_deref()
-                .map(|sid| {
+            // Operator grants and gpg signing apply to clean sessions only (egress grants also need
+            // no credential access). Fail closed: without a hook-supplied session id, or when this
+            // supervisor was itself started inside a seccomp-filtered (supervised) process, the
+            // caller's taint state is unknown, so treat it as tainted.
+            let (tainted, secrets) = match session_id.as_deref() {
+                Some(sid) if !already_seccomp_filtered() => {
                     let s = load_session(&state_dir, sid);
                     (s.tainted, s.secrets_accessed)
-                })
-                .unwrap_or((false, false));
+                }
+                _ => (true, true),
+            };
             let (grant_hosts, path_grants) =
                 grants::active(&resolved.policy.grants, &cwd, tainted, secrets);
             for h in grant_hosts {
@@ -2218,6 +2221,21 @@ fn format_age(ts_unix: u64, now: u64) -> String {
     }
 }
 
+/// True when this process already runs under a seccomp filter (`Seccomp: 2` in
+/// `/proc/self/status`), i.e. it was started from inside `agent-taint supervise`.
+fn already_seccomp_filtered() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .map(|s| seccomp_mode_is_filter(&s))
+        .unwrap_or(false)
+}
+
+fn seccomp_mode_is_filter(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp:"))
+        .is_some_and(|v| v.trim() == "2")
+}
+
 fn repo_scope_for_cwd() -> Result<String> {
     let cwd = std::env::current_dir()?;
     let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
@@ -2389,5 +2407,15 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod supervise_guard_tests {
+    #[test]
+    fn seccomp_filter_mode_detection() {
+        assert!(super::seccomp_mode_is_filter("Name:\tsh\nSeccomp:\t2\nSeccomp_filters:\t1\n"));
+        assert!(!super::seccomp_mode_is_filter("Name:\tsh\nSeccomp:\t0\n"));
+        assert!(!super::seccomp_mode_is_filter("Name:\tsh\n"));
     }
 }

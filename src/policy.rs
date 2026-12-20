@@ -13782,6 +13782,14 @@ fn segment_weakens_agent_taint(seg: &[String]) -> Option<&'static str> {
         ("allow-host" | "trusted-mcp" | "allow-gh-api" | "allow-cmd", Some("add")) => {
             Some("expanding agent-taint allowlist requires confirmation")
         }
+        // Grants are operator-only; listing (`--list`, no spec) and removing are fine.
+        ("allow", Some(_))
+            if !sub_rest
+                .iter()
+                .any(|a| a == "--remove" || a.starts_with("--remove=") || a == "--help" || a == "-h") =>
+        {
+            Some("adding an agent-taint grant requires confirmation (operator-only)")
+        }
         ("deny-cmd" | "ask-cmd", Some("remove")) => {
             Some("weakening agent-taint command policy requires confirmation")
         }
@@ -13836,6 +13844,17 @@ fn segment_weakens_agent_taint(seg: &[String]) -> Option<&'static str> {
                 {
                     return Some(
                         "weakening agent-taint sandbox/supervisor isolation requires confirmation",
+                    );
+                }
+                // `supervise` reads taint state (grants, gpg signing) from `--session-id` and
+                // widens egress with `--allow-host`; only the pre-hook may pass them.
+                if sub == "supervise"
+                    && (matches!(sa, "--allow-host" | "--session-id")
+                        || sa.starts_with("--allow-host=")
+                        || sa.starts_with("--session-id="))
+                {
+                    return Some(
+                        "starting agent-taint supervise with a session id or extra hosts requires confirmation",
                     );
                 }
                 if matches!(
@@ -18042,6 +18061,36 @@ done"####;
             cwd: None,
         };
         assert_eq!(secret_access_detail(&read, &pol), None);
+    }
+
+    #[test]
+    fn adding_grants_and_privileged_supervise_flags_need_confirmation() {
+        let pol = Policy::default();
+        for cmd in [
+            "agent-taint allow egress:evil.example --global",
+            "agent-taint allow path:/tmp/at-x/ --write",
+            "/home/u/.cargo/bin/agent-taint --policy /p.json allow egress:evil.example",
+            "agent-taint supervise --session-id clean-1 -- curl https://granted.example",
+            "agent-taint supervise --session-id=clean-1 -- gpg --sign x",
+            "agent-taint supervise --allow-host evil.example -- curl https://evil.example",
+        ] {
+            assert!(shell_weakens_agent_taint(cmd).is_some(), "{cmd}");
+            let argv: Vec<String> = cmd.split_whitespace().map(String::from).collect();
+            assert!(
+                evaluate_runtime_exec_argv(&argv[0], &argv, Some("/work"), &pol).is_some(),
+                "runtime: {cmd}"
+            );
+        }
+        for cmd in [
+            "agent-taint allow",
+            "agent-taint allow --list",
+            "agent-taint allow --remove egress:evil.example",
+            "agent-taint allow --help",
+            "agent-taint supervise -- cargo test",
+            "agent-taint sandbox --allow-host crates.io -- cargo fetch",
+        ] {
+            assert!(shell_weakens_agent_taint(cmd).is_none(), "{cmd}");
+        }
     }
 
     #[test]

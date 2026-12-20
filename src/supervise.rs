@@ -164,6 +164,31 @@ fn gpg_home_path_allowed(path: &str, write_intent: bool) -> bool {
     true
 }
 
+/// Environment of a gpg client allowed to sign: no dynamic-loader overrides and no redirected
+/// GnuPG home / agent (which would load another config or talk to another agent).
+fn gpg_env_allowed(environ: &[u8]) -> bool {
+    environ.split(|&b| b == 0).all(|kv| {
+        let key = kv.split(|&b| b == b'=').next().unwrap_or(kv);
+        let key = String::from_utf8_lossy(key).to_ascii_uppercase();
+        !(key.starts_with("LD_")
+            || matches!(key.as_str(), "GNUPGHOME" | "GPG_AGENT_INFO" | "GCONV_PATH" | "MALLOC_CONF"))
+    })
+}
+
+const SYSTEM_LIB_DIRS: &[&str] = &["/usr/", "/lib/", "/lib64/", "/nix/store/", "/gnu/store/"];
+
+/// Every file-backed mapping of the gpg process comes from the system library dirs.
+fn gpg_maps_allowed(maps: &str) -> bool {
+    maps.lines().all(|line| {
+        // address perms offset dev inode [path]
+        let path = line.split_whitespace().nth(5).unwrap_or("");
+        // glibc keeps the root-owned loader cache mapped for the life of the process.
+        !path.starts_with('/')
+            || path == "/etc/ld.so.cache"
+            || (SYSTEM_LIB_DIRS.iter().any(|d| path.starts_with(d)) && !path.contains("/../"))
+    })
+}
+
 /// The gpg-agent / keyboxd sockets a signing client talks to (not the ssh/extra/browser ones).
 fn is_gpg_signing_socket(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -1761,7 +1786,20 @@ mod linux {
                 .filter(|a| !a.is_empty())
                 .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect();
-            gpg_signing_argv_allowed(&argv)
+            if !gpg_signing_argv_allowed(&argv) {
+                return false;
+            }
+            // A trusted binary only does what its argv says if its code is unmodified: refuse
+            // loader overrides (`LD_PRELOAD=./x.so gpg --sign` would get raw agent access) and
+            // any shared object mapped from outside the system library dirs.
+            let Ok(env) = fs::read(format!("/proc/{pid}/environ")) else {
+                return false;
+            };
+            if !gpg_env_allowed(&env) {
+                return false;
+            }
+            fs::read_to_string(format!("/proc/{pid}/maps"))
+                .is_ok_and(|maps| gpg_maps_allowed(&maps))
         }
 
         /// Operator grant check: every absolute form of the path must sit under a granted prefix.
@@ -3485,6 +3523,33 @@ mod tests {
             "gpg -c file",
         ] {
             assert!(!super::gpg_signing_argv_allowed(&argv(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn gpg_signing_refuses_loader_overrides_and_foreign_mappings() {
+        assert!(super::gpg_env_allowed(b"HOME=/home/u\0PATH=/usr/bin\0GPG_TTY=/dev/pts/1\0"));
+        for bad in [
+            &b"HOME=/home/u\0LD_PRELOAD=/tmp/x.so\0"[..],
+            b"ld_preload=./x.so\0",
+            b"LD_LIBRARY_PATH=/tmp\0",
+            b"LD_AUDIT=/tmp/a.so\0",
+            b"GNUPGHOME=/tmp/evil\0",
+        ] {
+            assert!(!super::gpg_env_allowed(bad), "{}", String::from_utf8_lossy(bad));
+        }
+        let ok = "55d0-55d1 r--p 0 fd:00 1 /usr/bin/gpg2\n\
+                  7f00-7f01 r-xp 0 fd:00 2 /usr/lib64/libgcrypt.so.20\n\
+                  7f01-7f02 r--p 0 fd:00 3 /etc/ld.so.cache\n\
+                  7f02-7f03 rw-p 0 00:00 0 \n\
+                  7ffd-7ffe r-xp 0 00:00 0 [vdso]\n";
+        assert!(super::gpg_maps_allowed(ok));
+        for bad in [
+            "7f00-7f01 r-xp 0 fd:00 2 /tmp/x.so",
+            "7f00-7f01 r-xp 0 fd:00 2 /home/u/proj/evil.so",
+            "7f00-7f01 r-xp 0 fd:00 2 /usr/lib64/../../tmp/x.so",
+        ] {
+            assert!(!super::gpg_maps_allowed(bad), "{bad}");
         }
     }
 

@@ -565,12 +565,25 @@ fn is_safe_already_sandboxed(cmd: &str) -> bool {
 /// Whether a completed shell call ran under `agent-taint supervise`: either its command carries the
 /// pre-hook's supervise wrapper, or the pre-hook's own conditions for wrapping held (`would_supervise`)
 /// and the harness wasn't in plan mode (where the rewrite is deferred).
-fn post_shell_ran_supervised(inv: &ToolInvocation, payload: &Value, would_supervise: bool) -> bool {
+/// Only the exact wrapper this hook builds for this session counts: a command that merely contains
+/// wrapper-looking text (`cat ~/.aws/credentials; : supervise --session-id x -- sh -c 'y'`) ran
+/// unsupervised.
+fn post_shell_ran_supervised(
+    inv: &ToolInvocation,
+    payload: &Value,
+    would_supervise: bool,
+    state_dir: &Path,
+    policy_path: &Path,
+    session_id: &str,
+) -> bool {
     if !is_shell_tool_name(&inv.tool_name) {
         return false;
     }
-    let wrapped = extract_shell_cmd_key_and_str(&inv.args)
-        .is_some_and(|(_, c)| unwrap_supervised_command(c).is_some());
+    let wrapped = extract_shell_cmd_key_and_str(&inv.args).is_some_and(|(_, c)| {
+        unwrap_supervised_command(c).is_some_and(|inner| {
+            build_supervise_wrapped_cmd(&inner, state_dir, policy_path, session_id) == c
+        })
+    });
     let plan_mode = payload
         .get("permission_mode")
         .or_else(|| payload.get("permissionMode"))
@@ -1451,15 +1464,24 @@ pub fn run_hook(
                 };
                 // A supervised shell command can only *mention* a credential path: `supervise`
                 // denies (and audits) actual credential opens at syscall level.
+                // Mirror the pre-hook's decision with the state it saw: `was_tainted`, not a taint
+                // this same call just added (the pre-hook didn't supervise because of it).
                 let would_supervise = harness == HookHarness::Claude
                     && eff_post.runtime_supervise
                     && crate::supervise::is_supported()
                     && !is_audit_only
                     && post_mode != PolicyMode::Audit
                     && (matches!(post_mode, PolicyMode::Taintd | PolicyMode::Guard)
-                        || state.tainted
+                        || was_tainted
                         || state.secrets_accessed);
-                let ran_supervised = post_shell_ran_supervised(&inv, &payload, would_supervise);
+                let ran_supervised = post_shell_ran_supervised(
+                    &inv,
+                    &payload,
+                    would_supervise,
+                    state_dir,
+                    policy_path,
+                    &session_id,
+                );
                 if ran_supervised {
                     state.record_secret_ref(ev);
                 } else {
@@ -1926,31 +1948,38 @@ mod tests {
     #[test]
     fn post_shell_supervised_detection() {
         let raw = "grep -n 'admin.token.cred' src/*.rs";
-        let wrapped = build_supervise_wrapped_cmd(
-            raw,
-            Path::new("/tmp/st"),
-            Path::new("/tmp/policy.json"),
-            "sess-1",
-        );
+        let (sd, pp, sid) = (Path::new("/tmp/st"), Path::new("/tmp/policy.json"), "sess-1");
+        let wrapped = build_supervise_wrapped_cmd(raw, sd, pp, sid);
         assert_eq!(unwrap_supervised_command(&wrapped).as_deref(), Some(raw));
         let bash = |cmd: &str| ToolInvocation {
             tool_name: "Bash".into(),
             args: json!({ "command": cmd }),
             cwd: Some("/work".into()),
         };
+        let ran = |inv: &ToolInvocation, p: &Value, would: bool| {
+            post_shell_ran_supervised(inv, p, would, sd, pp, sid)
+        };
         let none = json!({});
         let plan = json!({ "permission_mode": "plan" });
-        assert!(post_shell_ran_supervised(&bash(&wrapped), &none, false));
-        assert!(post_shell_ran_supervised(&bash(&wrapped), &plan, false));
-        assert!(post_shell_ran_supervised(&bash(raw), &none, true));
-        assert!(!post_shell_ran_supervised(&bash(raw), &plan, true));
-        assert!(!post_shell_ran_supervised(&bash(raw), &none, false));
+        assert!(ran(&bash(&wrapped), &none, false));
+        assert!(ran(&bash(&wrapped), &plan, false));
+        assert!(ran(&bash(raw), &none, true));
+        assert!(!ran(&bash(raw), &plan, true));
+        assert!(!ran(&bash(raw), &none, false));
+        // Wrapper-looking text appended to an unsupervised read is not the hook's wrapper.
+        for spoof in [
+            "cat ~/.aws/credentials; : supervise --session-id x -- sh -c 'y'".to_string(),
+            format!("cat ~/.aws/credentials; : {wrapped}"),
+            build_supervise_wrapped_cmd("cat ~/.aws/credentials", sd, pp, "other-session"),
+        ] {
+            assert!(!ran(&bash(&spoof), &none, false), "{spoof}");
+        }
         let read = ToolInvocation {
             tool_name: "Read".into(),
             args: json!({ "file_path": "/home/u/.ssh/id_rsa" }),
             cwd: Some("/work".into()),
         };
-        assert!(!post_shell_ran_supervised(&read, &none, true));
+        assert!(!ran(&read, &none, true));
     }
 
     #[test]

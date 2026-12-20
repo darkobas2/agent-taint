@@ -29,6 +29,8 @@ pub struct SuperviseOptions<'a> {
     pub extra_allow_hosts: &'a [String],
     /// Operator path grants active for this (clean) session; see `grants::active`.
     pub path_grants: &'a [crate::grants::PathGrant],
+    /// Let trusted `gpg` clients sign/verify with `~/.gnupg` + the agent socket (untainted sessions).
+    pub allow_gpg_signing: bool,
     pub allow_all_net: bool,
     pub audit_only: bool,
     pub cmd: &'a [String],
@@ -71,6 +73,102 @@ pub fn run_supervise(opts: SuperviseOptions<'_>) -> Result<ExitCode> {
         let _ = opts;
         bail!("`agent-taint supervise` requires Linux x86_64 or aarch64 with `seccomp_unotify` (Linux >= 5.5)")
     }
+}
+
+/// GnuPG client binaries that may use `~/.gnupg` and the agent socket for signing in an
+/// untainted session. `gpg-connect-agent` is deliberately absent: it speaks raw agent commands.
+const GPG_CLIENT_EXES: &[&str] = &["gpg", "gpg2", "gpgsm"];
+
+fn is_gpg_client_exe(base: Option<&str>) -> bool {
+    base.is_some_and(|b| GPG_CLIENT_EXES.contains(&b))
+}
+
+/// True when a `gpg` argv only signs, verifies or lists keys — what `git commit -S`, `git tag -s`
+/// and `git log --show-signature` run. Anything that could decrypt, export secret keys or change
+/// keys is refused, including gpg's unambiguous long-option abbreviations (`--dec`, `--export-se`)
+/// and the implicit decrypt of a bare `gpg <file>`.
+fn gpg_signing_argv_allowed(argv: &[String]) -> bool {
+    const SAFE_LONG: &[&str] = &[
+        "sign",
+        "detach-sign",
+        "clearsign",
+        "clear-sign",
+        "verify",
+        "list-keys",
+        "list-public-keys",
+        "list-secret-keys",
+        "list-signatures",
+        "list-sigs",
+        "check-signatures",
+        "check-sigs",
+        "fingerprint",
+        "list-config",
+        "version",
+    ];
+    const BAD_LONG_PREFIXES: &[&str] = &[
+        "dec", "export", "edit", "gen", "full-gen", "quick-", "passwd", "change-passphrase",
+        "delete", "card", "import", "recv", "fetch", "refresh", "send", "symmetric", "encrypt",
+        "store", "options", "homedir", "exec", "agent-program", "command-file", "pinentry",
+        "override-session-key", "show-session-key", "try-secret-key", "multifile",
+    ];
+    // Short options that take a value; letters after them in a bundle are that value.
+    const SHORT_WITH_VALUE: &[char] = &['u', 'r', 'R', 'o', 'z', 'f'];
+    let mut has_safe_cmd = false;
+    for arg in argv.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long).to_ascii_lowercase();
+            if BAD_LONG_PREFIXES.iter().any(|p| name.starts_with(p)) {
+                return false;
+            }
+            if SAFE_LONG.contains(&name.as_str()) {
+                has_safe_cmd = true;
+            }
+        } else if let Some(shorts) = arg.strip_prefix('-') {
+            for c in shorts.chars() {
+                match c {
+                    's' | 'b' | 'k' | 'K' => has_safe_cmd = true,
+                    'a' | 'v' | 'q' | 'n' => {}
+                    c if SHORT_WITH_VALUE.contains(&c) => break,
+                    _ => return false,
+                }
+            }
+        }
+    }
+    has_safe_cmd
+}
+
+/// `~/.gnupg` paths a signing `gpg` client may open. Secret key material is held by the
+/// (unsupervised) agent and is never opened directly; config files stay read-only because
+/// `gpg.conf`/`gpg-agent.conf` can name programs to execute.
+fn gpg_home_path_allowed(path: &str, write_intent: bool) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let Some(idx) = lower.find("/.gnupg") else {
+        return false;
+    };
+    let rest = &lower[idx + "/.gnupg".len()..];
+    if !(rest.is_empty() || rest.starts_with('/')) || rest.contains("/..") {
+        return false;
+    }
+    if rest.contains("private-keys") || rest.contains("secring") || rest.contains("openpgp-revocs")
+    {
+        return false;
+    }
+    if write_intent
+        && (rest.ends_with(".conf") || rest.ends_with("sshcontrol") || rest.ends_with("trustlist.txt"))
+    {
+        return false;
+    }
+    true
+}
+
+/// The gpg-agent / keyboxd sockets a signing client talks to (not the ssh/extra/browser ones).
+fn is_gpg_signing_socket(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(name, "s.gpg-agent" | "s.keyboxd") && lower.contains("gnupg")
 }
 
 #[cfg(all(
@@ -1602,6 +1700,7 @@ mod linux {
         ssh_auth_socks: Vec<String>,
         net: Mutex<NetState>,
         path_grants: Vec<crate::grants::PathGrant>,
+        allow_gpg_signing: bool,
         hinted: Mutex<HashSet<String>>,
     }
 
@@ -1643,8 +1742,26 @@ mod linux {
                     logged_blocks: HashSet::new(),
                 }),
                 path_grants: Vec::new(),
+                allow_gpg_signing: false,
                 hinted: Mutex::new(HashSet::new()),
             })
+        }
+
+        /// True when `pid` is a trusted gpg client whose live argv only signs/verifies/lists.
+        /// Reads `/proc/<pid>/cmdline` after exec, so an argv swapped during `execve` can't pass.
+        fn gpg_signing_client(&self, pid: u32, trusted_cli: Option<&str>) -> bool {
+            if !self.allow_gpg_signing || !is_gpg_client_exe(trusted_cli) {
+                return false;
+            }
+            let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+                return false;
+            };
+            let argv: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            gpg_signing_argv_allowed(&argv)
         }
 
         /// Operator grant check: every absolute form of the path must sit under a granted prefix.
@@ -1760,6 +1877,12 @@ mod linux {
                 }
             }
 
+            if blocked.is_some()
+                && is_gpg_signing_socket(&display_path)
+                && self.gpg_signing_client(pid, self.trusted_exes.classify_child(pid).trusted_cli.as_deref())
+            {
+                blocked = None;
+            }
             if let Some(why) = blocked {
                 let reason = format!(
                     "agent-taint (runtime): BLOCKED AF_UNIX socket access ({why}: `{display_path}`)"
@@ -1990,6 +2113,9 @@ mod linux {
                     write_intent,
                 )
                 && !self.path_granted(&proc_normalized, &raw_path, write_intent)
+                && !(gpg_home_path_allowed(&proc_normalized, write_intent)
+                    && gpg_home_path_allowed(&lex_resolved, write_intent)
+                    && self.gpg_signing_client(notif.pid, child_exe.trusted_cli.as_deref()))
             {
                 self.hint_path(&proc_normalized, write_intent);
                 let reason = format!(
@@ -3203,6 +3329,7 @@ mod linux {
             trusted_exes,
             ssh_auth_socks,
             path_grants: opts.path_grants.to_vec(),
+            allow_gpg_signing: opts.allow_gpg_signing,
             hinted: Mutex::new(HashSet::new()),
             net: Mutex::new(NetState {
                 allow_all_net: opts.allow_all_net,
@@ -3331,6 +3458,55 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn gpg_signing_argv_allows_only_sign_verify_list() {
+        for ok in [
+            "gpg --status-fd=2 -bsau ABCDEF0123456789",
+            "gpg --status-fd=1 --keyid-format=long --verify sig.txt -",
+            "gpg2 --list-secret-keys --keyid-format=long",
+            "gpg --clearsign notes.txt",
+            "gpg -k",
+        ] {
+            assert!(super::gpg_signing_argv_allowed(&argv(ok)), "{ok}");
+        }
+        for bad in [
+            "gpg --export-secret-keys --armor me@example.com",
+            "gpg --export-se me@example.com",
+            "gpg --dec secret.gpg",
+            "gpg -d secret.gpg",
+            "gpg secret.gpg",
+            "gpg -bsa --decrypt x.gpg",
+            "gpg --sign --options /tmp/evil.conf x",
+            "gpg --edit-key me@example.com",
+            "gpg -c file",
+        ] {
+            assert!(!super::gpg_signing_argv_allowed(&argv(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn gpg_home_paths_exclude_secret_keys_and_config_writes() {
+        assert!(super::gpg_home_path_allowed("/home/u/.gnupg/pubring.kbx", false));
+        assert!(super::gpg_home_path_allowed("/home/u/.gnupg/trustdb.gpg", true));
+        assert!(super::gpg_home_path_allowed("/home/u/.gnupg/gpg.conf", false));
+        assert!(!super::gpg_home_path_allowed("/home/u/.gnupg/gpg.conf", true));
+        assert!(!super::gpg_home_path_allowed("/home/u/.gnupg/gpg-agent.conf", true));
+        assert!(!super::gpg_home_path_allowed(
+            "/home/u/.gnupg/private-keys-v1.d/ABC.key",
+            false
+        ));
+        assert!(!super::gpg_home_path_allowed("/home/u/.ssh/id_ed25519", false));
+        assert!(!super::gpg_home_path_allowed("/home/u/.gnupgx/pubring.kbx", false));
+        assert!(super::is_gpg_signing_socket("/run/user/1000/gnupg/S.gpg-agent"));
+        assert!(super::is_gpg_signing_socket("/home/u/.gnupg/S.keyboxd"));
+        assert!(!super::is_gpg_signing_socket("/run/user/1000/gnupg/S.gpg-agent.ssh"));
+        assert!(!super::is_gpg_signing_socket("/run/user/1000/gnupg/S.gpg-agent.extra"));
+    }
+
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")

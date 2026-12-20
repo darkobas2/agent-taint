@@ -1501,6 +1501,9 @@ fn real_main() -> Result<ExitCode> {
                 session_id: session_id.as_deref(),
                 extra_allow_hosts: &allow_hosts,
                 path_grants: &path_grants,
+                // Signing stays possible after a credential read; taint or an untrusted repo turns it off.
+                allow_gpg_signing: !tainted
+                    && policy::cwd_is_untrusted_repo(cwd.to_str(), &resolved.policy).is_none(),
                 allow_all_net: allow_net,
                 audit_only,
                 cmd: &cmd,

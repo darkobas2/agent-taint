@@ -618,6 +618,25 @@ fn build_supervise_wrapped_cmd(
     )
 }
 
+/// Cloud-managed agents ignore local `policy.json`, so local fix-it commands in a block reason
+/// do nothing there. Point at the dashboard instead (it has a one-click "Trust repo" button for
+/// this rule text, matched on "working inside untrusted repo `…`", which is kept verbatim).
+fn managed_agent_remediation(reason: &str) -> String {
+    const LOCAL: &str = "; remove via `agent-taint untrusted-repo remove ";
+    let Some(start) = reason.find(LOCAL) else {
+        return reason.to_string();
+    };
+    let tail = &reason[start + LOCAL.len()..];
+    let Some(end) = tail.find('`') else {
+        return reason.to_string();
+    };
+    format!(
+        "{}; this agent is managed by taintd — an admin can lift it with \"Trust repo\" on the dashboard Audit tab{}",
+        &reason[..start],
+        &tail[end + 1..]
+    )
+}
+
 pub fn build_claude_supervise_rewrite(
     inv: &ToolInvocation,
     state_dir: &Path,
@@ -1598,6 +1617,12 @@ pub fn run_hook(
                 });
             }
 
+            if crate::policy::is_cloud_managed_agent(policy_path)
+                && let Some(r) = decision.reason.take()
+            {
+                decision.reason = Some(managed_agent_remediation(&r));
+            }
+
             if !is_guard_mode
                 && is_subagent_tool_name(&inv.tool_name)
                 && (decision.verdict != Verdict::Deny || is_audit_only)
@@ -1886,6 +1911,17 @@ pub fn run_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_agent_untrusted_repo_hint_points_to_dashboard() {
+        let r = "agent-taint: BLOCKED network egress (working inside untrusted repo `/app`; remove via `agent-taint untrusted-repo remove /app`)";
+        let out = managed_agent_remediation(r);
+        assert!(out.contains("working inside untrusted repo `/app`"), "{out}");
+        assert!(!out.contains("agent-taint untrusted-repo remove"), "{out}");
+        assert!(out.contains("Trust repo"), "{out}");
+        assert!(out.ends_with(')'), "{out}");
+        assert_eq!(managed_agent_remediation("plain reason"), "plain reason");
+    }
 
     #[test]
     fn post_shell_supervised_detection() {

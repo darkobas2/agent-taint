@@ -204,6 +204,10 @@ pub struct Policy {
     /// Additional path substrings considered untrusted taint sources
     #[serde(default)]
     pub extra_untrusted_paths: Vec<String>,
+    /// Operator "allow forever" grants for rememberable runtime blocks (`agent-taint allow`).
+    /// Validated against the rememberable tier on every load; apply to clean sessions only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<crate::grants::Grant>,
     /// Optional path/glob patterns (e.g. `~/work/**`) scoping where `fleet-policy.json` applies.
     /// When both `managed_paths` and `managed_remotes` are empty, the fleet policy applies globally.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -411,6 +415,7 @@ impl Default for Policy {
             extra_taint_tools: Vec::new(),
             extra_credential_paths: Vec::new(),
             extra_untrusted_paths: Vec::new(),
+            grants: Vec::new(),
             managed_paths: Vec::new(),
             managed_remotes: Vec::new(),
             lock_local_policy: false,

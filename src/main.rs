@@ -6,6 +6,7 @@ mod discover;
 mod doctor;
 mod ebpf;
 mod gate_grants;
+mod grants;
 mod hooks;
 mod install;
 mod mcp_proxy;
@@ -94,6 +95,26 @@ enum Cmd {
         /// Only show sessions whose last working directory is under the current directory
         #[arg(long)]
         here: bool,
+    },
+    /// Remember an operator grant for a rememberable runtime block (clean sessions only)
+    ///
+    /// Grantable: `egress:<exact.hostname>` and `path:</tmp/or/var/tmp/prefix>` (test fixtures).
+    /// Home config, keys, guard binaries/config, setuid and process env can never be granted.
+    Allow {
+        /// `egress:<host>` or `path:<prefix>`; omit with --list
+        spec: Option<String>,
+        /// Path grants: also allow writes/creates/truncates (default read-only)
+        #[arg(long)]
+        write: bool,
+        /// Apply everywhere instead of only in the current repo
+        #[arg(long)]
+        global: bool,
+        /// List remembered grants
+        #[arg(long, conflicts_with_all = ["spec", "remove"])]
+        list: bool,
+        /// Remove a remembered grant (`egress:<host>` / `path:<prefix>`)
+        #[arg(long, value_name = "SPEC", conflicts_with = "spec")]
+        remove: Option<String>,
     },
     /// One-line live status for harness status bars (reads Claude Code `statusLine` JSON on stdin)
     Statusline {
@@ -724,7 +745,7 @@ enum WagAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunMode {
-    /// Full permission authority: overrides harness modes (Ask / Auto / Allow All) using policy + taint
+    /// Decides allow/ask/deny itself (instead of the harness Ask / Auto / Allow All setting), based on policy and session taint tracking
     Taintd,
     /// Session taint tracking + hard deny on credential reads and untrusted egress when tainted
     Enforce,
@@ -765,6 +786,13 @@ fn real_main() -> Result<ExitCode> {
             strict,
             audit,
         } => Ok(run_hook(harness, phase, &state_dir, &policy_path, strict, audit)),
+        Cmd::Allow {
+            spec,
+            write,
+            global,
+            list,
+            remove,
+        } => run_allow(&policy_path, spec, write, global, list, remove),
         Cmd::Statusline { no_color } => {
             println!("{}", statusline::run(&state_dir, &policy_path, !no_color));
             Ok(ExitCode::SUCCESS)
@@ -1417,7 +1445,7 @@ fn real_main() -> Result<ExitCode> {
             run_wrap(&harness, no_net, expose_env, &allow_hosts, proxy_egress, print, &args)
         }
         Cmd::Supervise {
-            allow_hosts,
+            mut allow_hosts,
             allow_net,
             audit_only,
             session_id,
@@ -1434,12 +1462,28 @@ fn real_main() -> Result<ExitCode> {
                 None,
                 false,
             )?;
+            // Operator grants apply to clean sessions only (egress grants also need no credential access).
+            let (tainted, secrets) = session_id
+                .as_deref()
+                .map(|sid| {
+                    let s = load_session(&state_dir, sid);
+                    (s.tainted, s.secrets_accessed)
+                })
+                .unwrap_or((false, false));
+            let (grant_hosts, path_grants) =
+                grants::active(&resolved.policy.grants, &cwd, tainted, secrets);
+            for h in grant_hosts {
+                if !allow_hosts.contains(&h) {
+                    allow_hosts.push(h);
+                }
+            }
             run_supervise(SuperviseOptions {
                 state_dir: &state_dir,
                 policy: &resolved.policy,
                 cwd: &cwd,
                 session_id: session_id.as_deref(),
                 extra_allow_hosts: &allow_hosts,
+                path_grants: &path_grants,
                 allow_all_net: allow_net,
                 audit_only,
                 cmd: &cmd,
@@ -2152,6 +2196,95 @@ fn format_age(ts_unix: u64, now: u64) -> String {
     } else {
         format!("{}d ago", delta / 86400)
     }
+}
+
+fn repo_scope_for_cwd() -> Result<String> {
+    let cwd = std::env::current_dir()?;
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    let root = cwd
+        .ancestors()
+        .find(|a| a.join(".git").exists())
+        .unwrap_or(&cwd)
+        .to_path_buf();
+    Ok(root.to_string_lossy().into_owned())
+}
+
+fn run_allow(
+    policy_path: &Path,
+    spec: Option<String>,
+    write: bool,
+    global: bool,
+    list: bool,
+    remove: Option<String>,
+) -> Result<ExitCode> {
+    if list || (spec.is_none() && remove.is_none()) {
+        let pol = load_policy(policy_path)?;
+        if pol.grants.is_empty() {
+            println!("No remembered grants.");
+        }
+        for g in &pol.grants {
+            let valid = grants::validate(&g.kind, &g.target).is_ok();
+            println!(
+                "{}:{}{}  scope={}{}",
+                g.kind,
+                g.target,
+                if g.write { " (write)" } else { "" },
+                g.scope.as_deref().map(shorten_home_path).unwrap_or_else(|| "global".into()),
+                if valid { "" } else { "  [IGNORED: not grantable]" }
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(r) = remove {
+        let (kind, target) = r
+            .split_once(':')
+            .map(|(k, t)| (k.trim().to_ascii_lowercase(), t.trim().to_string()))
+            .ok_or_else(|| anyhow::anyhow!("expected `egress:<host>` or `path:<prefix>`"))?;
+        let removed = update_policy(policy_path, |p| {
+            let before = p.grants.len();
+            p.grants.retain(|g| !(g.kind == kind && g.target.eq_ignore_ascii_case(&target)));
+            let n = before - p.grants.len();
+            Ok((n > 0, n))
+        })?;
+        println!("Removed {removed} grant(s) for {kind}:{target}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let spec = spec.unwrap_or_default();
+    let (kind, target) = match grants::parse_spec(&spec) {
+        Ok(v) => v,
+        Err(why) => {
+            eprintln!("agent-taint: not grantable: {why}");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    if write && kind != "path" {
+        eprintln!("agent-taint: --write only applies to path grants");
+        return Ok(ExitCode::from(2));
+    }
+    let scope = if global { None } else { Some(repo_scope_for_cwd()?) };
+    let grant = grants::Grant {
+        kind: kind.clone(),
+        target: target.clone(),
+        write,
+        scope: scope.clone(),
+        created_unix: now_unix(),
+    };
+    update_policy(policy_path, |p| {
+        p.grants.retain(|g| !(g.kind == grant.kind && g.target == grant.target && g.scope == grant.scope));
+        p.grants.push(grant);
+        Ok((true, ()))
+    })?;
+    let note = if kind == "egress" {
+        "clean sessions that haven't touched credentials"
+    } else {
+        "untainted sessions"
+    };
+    println!(
+        "Allowed {kind}:{target}{} for {note}, scope {}",
+        if write { " (write)" } else { "" },
+        scope.as_deref().map(shorten_home_path).unwrap_or_else(|| "global".into())
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn shorten_home_path(path: &str) -> String {

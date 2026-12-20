@@ -27,6 +27,8 @@ pub struct SuperviseOptions<'a> {
     pub cwd: &'a Path,
     pub session_id: Option<&'a str>,
     pub extra_allow_hosts: &'a [String],
+    /// Operator path grants active for this (clean) session; see `grants::active`.
+    pub path_grants: &'a [crate::grants::PathGrant],
     pub allow_all_net: bool,
     pub audit_only: bool,
     pub cmd: &'a [String],
@@ -1599,6 +1601,8 @@ mod linux {
         trusted_exes: TrustedExeRegistry,
         ssh_auth_socks: Vec<String>,
         net: Mutex<NetState>,
+        path_grants: Vec<crate::grants::PathGrant>,
+        hinted: Mutex<HashSet<String>>,
     }
 
     impl SupervisorCtx {
@@ -1638,10 +1642,46 @@ mod linux {
                     redirected_dns_peers: HashMap::new(),
                     logged_blocks: HashSet::new(),
                 }),
+                path_grants: Vec::new(),
+                hinted: Mutex::new(HashSet::new()),
             })
         }
 
+        /// Operator grant check: every absolute form of the path must sit under a granted prefix.
+        fn path_granted(&self, resolved: &str, raw: &str, write: bool) -> bool {
+            if self.path_grants.is_empty() {
+                return false;
+            }
+            let lex = normalize_lexical_path(raw);
+            let mut candidates = vec![resolved];
+            if lex.starts_with('/') {
+                candidates.push(lex.as_str());
+            }
+            crate::grants::path_granted(&self.path_grants, &candidates, write)
+        }
+
+        /// Print a one-time `agent-taint allow …` hint (to the command's stderr) for a
+        /// rememberable block. Non-rememberable paths/hosts print nothing.
+        fn hint_once(&self, kind: &str, target: Option<String>, write: bool) {
+            let Some(target) = target else {
+                return;
+            };
+            let key = format!("{kind}:{target}:{write}");
+            if self.hinted.lock().is_ok_and(|mut h| h.insert(key)) {
+                eprintln!("{}", crate::grants::hint_line(kind, &target, write));
+            }
+        }
+
+        fn hint_path(&self, path: &str, write: bool) {
+            self.hint_once("path", crate::grants::suggest_path_prefix(path), write);
+        }
+
         fn record_runtime_block(&self, target_host: Option<String>, reason: &str, detail: Option<String>) {
+            if reason.contains("unallowlisted host")
+                && let Some(h) = target_host.as_deref()
+            {
+                self.hint_once("egress", crate::grants::suggest_host(h), false);
+            }
             let key = format!("{target_host:?}:{reason}");
             if let Ok(mut n) = self.net.lock()
                 && !n.logged_blocks.insert(key)
@@ -1682,9 +1722,11 @@ mod linux {
             }
             let (resolved, child_cwd) = resolve_child_path(notif.pid, dirfd, &raw_path);
             let resolved_str = resolved.to_string_lossy();
-            if matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
-                || matches_persistence_write_path_with_cwd(&raw_path, Some(&child_cwd))
+            if (matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
+                || matches_persistence_write_path_with_cwd(&raw_path, Some(&child_cwd)))
+                && !self.path_granted(&resolved_str, &raw_path, true)
             {
+                self.hint_path(&resolved_str, true);
                 let reason = format!(
                     "agent-taint (runtime): BLOCKED `{op_name}` on protected persistence/guard path `{resolved_str}`"
                 );
@@ -1752,10 +1794,14 @@ mod linux {
             let lex_resolved = normalize_lexical_path(&resolved_str);
             let child_exe = self.trusted_exes.classify_child(notif.pid);
 
-            if (matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
+            let truncate_granted = self.path_granted(&lex_resolved, &raw_path, true);
+            if truncate_granted {
+                // Operator-granted temp-dir fixture path: fall through to CONTINUE.
+            } else if (matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
                 || matches_persistence_write_path_with_cwd(&raw_path, Some(&child_cwd)))
                 && child_exe.trusted_guard.is_none()
             {
+                self.hint_path(&resolved_str, true);
                 let reason = format!(
                     "agent-taint (runtime): BLOCKED `truncate` on protected persistence/guard path `{resolved_str}`"
                 );
@@ -1889,7 +1935,9 @@ mod linux {
                 && (matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
                     || matches_persistence_write_path_with_cwd(&raw_path, Some(&child_cwd)))
                 && child_exe.trusted_guard.is_none()
+                && !self.path_granted(&resolved_str, &raw_path, true)
             {
+                self.hint_path(&resolved_str, true);
                 let reason = format!(
                     "agent-taint (runtime): BLOCKED write open to persistence/guard path `{resolved_str}`"
                 );
@@ -1941,7 +1989,9 @@ mod linux {
                     &proc_normalized,
                     write_intent,
                 )
+                && !self.path_granted(&proc_normalized, &raw_path, write_intent)
             {
+                self.hint_path(&proc_normalized, write_intent);
                 let reason = format!(
                     "agent-taint (runtime): BLOCKED credential open ({why}: `{proc_normalized}`)"
                 );
@@ -3152,6 +3202,8 @@ mod linux {
             audit_only,
             trusted_exes,
             ssh_auth_socks,
+            path_grants: opts.path_grants.to_vec(),
+            hinted: Mutex::new(HashSet::new()),
             net: Mutex::new(NetState {
                 allow_all_net: opts.allow_all_net,
                 allow_loopback,

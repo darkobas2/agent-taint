@@ -187,7 +187,7 @@ fn describe_egress_backend() -> String {
 
 fn mode_description(mode: PolicyMode) -> &'static str {
     match mode {
-        PolicyMode::Taintd => "Full permission authority (overrides harness Ask / Auto / Allow All)",
+        PolicyMode::Taintd => "agent-taint decides allow/ask/deny (replaces harness Ask / Auto / Allow All); taint tracking stays on",
         PolicyMode::Enforce => "Session taint tracking + hard block when tainted",
         PolicyMode::Confirm => "Session taint tracking + inline Ask prompts when tainted",
         PolicyMode::Guard => "Stateless per-call guard (no session tainting)",

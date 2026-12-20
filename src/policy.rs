@@ -13935,6 +13935,45 @@ pub fn classify_secret_access(inv: &ToolInvocation, policy: &Policy) -> Option<S
     None
 }
 
+/// Strip the `agent-taint … supervise --session-id … -- sh -c '<cmd>'` wrapper added by the pre-hook,
+/// returning the inner command when `cmd` has that exact shape.
+pub fn unwrap_supervised_command(cmd: &str) -> Option<String> {
+    if !cmd.contains(" supervise --session-id ") {
+        return None;
+    }
+    let (_, rest) = cmd.rsplit_once(" -- sh -c ")?;
+    let rest = rest.trim();
+    let inner = rest.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(inner.replace("'\\''", "'"))
+}
+
+/// Human-readable "what matched" for a secret-access event: the credential path and a short,
+/// control-stripped excerpt of the command, e.g. ``~/.ssh/id_rsa` in `cat ~/.ssh/id_rsa | head``.
+pub fn secret_access_detail(inv: &ToolInvocation, policy: &Policy) -> Option<String> {
+    let name_lower = inv.tool_name.to_ascii_lowercase();
+    if !is_shell_tool(&name_lower) {
+        return None;
+    }
+    let raw = extract_command(&inv.args)?;
+    let cmd = unwrap_supervised_command(&raw).unwrap_or(raw);
+    let cwd = inv.cwd.as_deref();
+    let eff = policy.effective_for_cwd(cwd);
+    let hit = cmd
+        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | '(' | ')' | ';' | '|' | '&' | '<' | '>' | '`'))
+        .filter(|t| !t.is_empty() && t.len() <= 256)
+        .find(|t| matches_credential_path(t, cwd, eff.as_ref()).is_some());
+    let excerpt: String = cmd
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(100)
+        .collect();
+    let ellipsis = if cmd.chars().count() > 100 { "…" } else { "" };
+    Some(match hit {
+        Some(t) => format!("`{t}` in `{excerpt}{ellipsis}`"),
+        None => format!("in `{excerpt}{ellipsis}`"),
+    })
+}
+
 pub fn is_shell_tool_name(name: &str) -> bool {
     is_shell_tool(&name.to_ascii_lowercase())
 }
@@ -17970,6 +18009,28 @@ done"####;
                 "expected taintd Deny for credential write {cred_path}"
             );
         }
+    }
+
+    #[test]
+    fn secret_access_detail_names_the_path_and_a_clean_excerpt() {
+        let pol = Policy::default();
+        let bash = |cmd: String| ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({ "command": cmd }),
+            cwd: Some("/work".into()),
+        };
+        let d = secret_access_detail(&bash("cat ~/.ssh/id_rsa | head -1".into()), &pol).unwrap();
+        assert!(d.starts_with("`~/.ssh/id_rsa` in `cat ~/.ssh/id_rsa | head -1`"), "{d}");
+        let long = format!("cat ~/.ssh/id_rsa {}\u{1b}[2J", "x".repeat(200));
+        let d = secret_access_detail(&bash(long), &pol).unwrap();
+        assert!(d.ends_with("…`") && !d.contains('\u{1b}'), "{d}");
+        assert_eq!(unwrap_supervised_command("sh -c 'echo hi'"), None);
+        let read = ToolInvocation {
+            tool_name: "Read".into(),
+            args: json!({ "file_path": "/home/u/.ssh/id_rsa" }),
+            cwd: None,
+        };
+        assert_eq!(secret_access_detail(&read, &pol), None);
     }
 
     #[test]

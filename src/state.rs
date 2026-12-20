@@ -35,6 +35,10 @@ pub struct SessionState {
     pub secrets_accessed: bool,
     pub taint_events: Vec<TaintEvent>,
     pub secret_events: Vec<TaintEvent>,
+    /// Credential paths a supervised shell command only *mentioned* (e.g. `grep` for a file name).
+    /// `supervise` blocks and audits real credential opens, so these never set `secrets_accessed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_refs: Vec<TaintEvent>,
     /// Single-use remote approval grants verified via Ed25519 from the control plane
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_grants: Vec<ApprovedGrant>,
@@ -67,7 +71,18 @@ fn is_zero(v: &u64) -> bool {
     *v == 0
 }
 
+const MAX_SECRET_REFS: usize = 50;
+
 impl SessionState {
+    /// Record a credential-path mention (bounded; oldest dropped).
+    pub fn record_secret_ref(&mut self, ev: TaintEvent) {
+        self.secret_refs.push(ev);
+        if self.secret_refs.len() > MAX_SECRET_REFS {
+            let drop = self.secret_refs.len() - MAX_SECRET_REFS;
+            self.secret_refs.drain(..drop);
+        }
+    }
+
     /// Record an activated skill or subagent name on this session, returning true if state changed.
     pub fn record_active_skill(&mut self, skill: &str) -> bool {
         let trimmed = skill.trim();

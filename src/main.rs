@@ -836,12 +836,29 @@ fn real_main() -> Result<ExitCode> {
                         );
                     }
                 }
+                if !s.secret_refs.is_empty() {
+                    println!(
+                        "\n{}",
+                        st.bold(&format!(
+                            "Secret references ({}, mentioned by supervised commands, not read):",
+                            s.secret_refs.len()
+                        ))
+                    );
+                    for e in &s.secret_refs {
+                        println!(
+                            "  {} {} {}",
+                            st.dim(&format_age(e.timestamp_unix, now)),
+                            st.dim(&e.tool),
+                            st.dim(&e.reason)
+                        );
+                    }
+                }
                 if !s.secret_events.is_empty() {
                     println!("\n{}", st.bold(&format!("Secret events ({}):", s.secret_events.len())));
                     for e in &s.secret_events {
                         println!(
                             "  {} {} {}",
-                            st.dim(&format!("[{}]", e.timestamp_unix)),
+                            st.dim(&format_age(e.timestamp_unix, now)),
                             st.yellow(&e.tool),
                             e.reason
                         );

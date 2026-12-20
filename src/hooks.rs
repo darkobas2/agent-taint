@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::audit::{record_block, record_taint, summarize_invocation_detail};
 use crate::policy::{
     Policy, PolicyMode, ResolvedPolicy, ToolInvocation, Verdict, classify_secret_access,
+    secret_access_detail, unwrap_supervised_command,
     cwd_is_untrusted_repo, evaluate_pre_tool, evaluate_pre_tool_supervised, is_shell_tool_name,
     is_subagent_tool_name, is_write_tool_name, load_policy_for_context, mcp_server_name,
 };
@@ -559,6 +560,23 @@ fn is_safe_already_sandboxed(cmd: &str) -> bool {
         && !rest
             .chars()
             .any(|c| matches!(c, ';' | '|' | '&' | '\n' | '\r' | '`' | '$' | '<' | '>' | '(' | ')'))
+}
+
+/// Whether a completed shell call ran under `agent-taint supervise`: either its command carries the
+/// pre-hook's supervise wrapper, or the pre-hook's own conditions for wrapping held (`would_supervise`)
+/// and the harness wasn't in plan mode (where the rewrite is deferred).
+fn post_shell_ran_supervised(inv: &ToolInvocation, payload: &Value, would_supervise: bool) -> bool {
+    if !is_shell_tool_name(&inv.tool_name) {
+        return false;
+    }
+    let wrapped = extract_shell_cmd_key_and_str(&inv.args)
+        .is_some_and(|(_, c)| unwrap_supervised_command(c).is_some());
+    let plan_mode = payload
+        .get("permission_mode")
+        .or_else(|| payload.get("permissionMode"))
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("plan"));
+    wrapped || (would_supervise && !plan_mode)
 }
 
 fn is_safe_already_supervised(cmd: &str) -> bool {
@@ -1403,12 +1421,32 @@ pub fn run_hook(
                 dirty = true;
             }
             if let Some(reason) = classify_secret_access(&inv, policy) {
-                state.secrets_accessed = true;
-                state.secret_events.push(TaintEvent {
+                let reason = match secret_access_detail(&inv, policy) {
+                    Some(d) => format!("{reason} — {d}"),
+                    None => reason,
+                };
+                let ev = TaintEvent {
                     timestamp_unix: now_unix(),
                     tool: inv.tool_name.clone(),
                     reason,
-                });
+                };
+                // A supervised shell command can only *mention* a credential path: `supervise`
+                // denies (and audits) actual credential opens at syscall level.
+                let would_supervise = harness == HookHarness::Claude
+                    && eff_post.runtime_supervise
+                    && crate::supervise::is_supported()
+                    && !is_audit_only
+                    && post_mode != PolicyMode::Audit
+                    && (matches!(post_mode, PolicyMode::Taintd | PolicyMode::Guard)
+                        || state.tainted
+                        || state.secrets_accessed);
+                let ran_supervised = post_shell_ran_supervised(&inv, &payload, would_supervise);
+                if ran_supervised {
+                    state.record_secret_ref(ev);
+                } else {
+                    state.secrets_accessed = true;
+                    state.secret_events.push(ev);
+                }
                 dirty = true;
             }
             if post_mode != PolicyMode::Guard && is_subagent_tool_name(&inv.tool_name) {
@@ -1848,6 +1886,36 @@ pub fn run_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_shell_supervised_detection() {
+        let raw = "grep -n 'admin.token.cred' src/*.rs";
+        let wrapped = build_supervise_wrapped_cmd(
+            raw,
+            Path::new("/tmp/st"),
+            Path::new("/tmp/policy.json"),
+            "sess-1",
+        );
+        assert_eq!(unwrap_supervised_command(&wrapped).as_deref(), Some(raw));
+        let bash = |cmd: &str| ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({ "command": cmd }),
+            cwd: Some("/work".into()),
+        };
+        let none = json!({});
+        let plan = json!({ "permission_mode": "plan" });
+        assert!(post_shell_ran_supervised(&bash(&wrapped), &none, false));
+        assert!(post_shell_ran_supervised(&bash(&wrapped), &plan, false));
+        assert!(post_shell_ran_supervised(&bash(raw), &none, true));
+        assert!(!post_shell_ran_supervised(&bash(raw), &plan, true));
+        assert!(!post_shell_ran_supervised(&bash(raw), &none, false));
+        let read = ToolInvocation {
+            tool_name: "Read".into(),
+            args: json!({ "file_path": "/home/u/.ssh/id_rsa" }),
+            cwd: Some("/work".into()),
+        };
+        assert!(!post_shell_ran_supervised(&read, &none, true));
+    }
 
     #[test]
     fn cursor_payload_parsing_handles_generic_shell_and_mcp_shapes() {

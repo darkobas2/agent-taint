@@ -24,6 +24,8 @@ pub struct Snapshot {
     pub tainted: bool,
     pub taint_tool: Option<String>,
     pub secrets: bool,
+    /// Path (or short reason) of the most recent real secret read.
+    pub secret_detail: Option<String>,
     /// Tool calls the hook blocked in the last `RECENT_DENY_SECS`.
     pub denies: usize,
     pub last_deny: Option<String>,
@@ -69,6 +71,7 @@ pub fn snapshot(state_dir: &Path, policy_path: &Path, session_id: &str, cwd: Opt
         tainted: state.tainted,
         taint_tool: state.taint_events.first().map(|e| e.tool.clone()),
         secrets: state.secrets_accessed,
+        secret_detail: state.secret_events.last().and_then(|e| secret_label(&e.reason)),
         denies: recent.hook,
         last_deny: recent.last_hook,
         sandboxed: recent.sandbox,
@@ -121,6 +124,24 @@ fn session_denies(path: &Path, session_id: &str, since_unix: u64) -> RecentDenie
     out
 }
 
+/// The backtick-quoted path in a secret event reason, shortened for the status bar.
+fn secret_label(reason: &str) -> Option<String> {
+    let path = reason.split('`').nth(1).filter(|p| !p.is_empty())?;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let p = if !home.is_empty() && path.starts_with(&home) {
+        format!("~{}", &path[home.len()..])
+    } else {
+        path.to_string()
+    };
+    let clean: String = p.chars().filter(|c| !c.is_control()).collect();
+    Some(if clean.chars().count() > 36 {
+        let tail: String = clean.chars().rev().take(35).collect::<Vec<_>>().into_iter().rev().collect();
+        format!("…{tail}")
+    } else {
+        clean
+    })
+}
+
 fn short_reason(reason: &str) -> String {
     let mut r = reason;
     for prefix in ["agent-taint (runtime): ", "agent-taint: "] {
@@ -154,7 +175,8 @@ pub fn render(s: &Snapshot, color: bool) -> String {
         parts.push(paint("32", "● clean"));
     }
     if s.secrets {
-        parts.push(paint("33", "secrets read"));
+        let what = s.secret_detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default();
+        parts.push(paint("33", &format!("secrets read{what}")));
     }
     if s.denies > 0 {
         let last = s.last_deny.as_deref().map(|r| format!(": {r}")).unwrap_or_default();
@@ -196,6 +218,11 @@ mod tests {
         s.rememberable = 3;
         assert!(render(&s, false).ends_with("· 40 sandboxed (3 rememberable)"));
         assert!(render(&s, true).contains("\x1b[31m● tainted via WebFetch\x1b[0m"));
+        assert_eq!(secret_label("shell command references sensitive credential path"), None);
+        assert_eq!(
+            secret_label("sensitive credential path — `/etc/app/token` in `cat /etc/app/token`").as_deref(),
+            Some("/etc/app/token")
+        );
         s.mode = "guard".into();
         assert!(!render(&s, false).contains("tainted"));
     }

@@ -2305,7 +2305,9 @@ fn matches_credential_path_single(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let looks_like_file = !require_path_for_keywords || lower.contains('/') || lower.contains('.');
+    let looks_like_file = !require_path_for_keywords
+        || lower.contains('/')
+        || (lower.contains('.') && looks_like_bare_file_name(&lower));
     if lower.starts_with("/proc/") && lower.ends_with("/environ") {
         return Some("process environment file (/proc/*/environ)");
     }
@@ -2331,6 +2333,15 @@ fn matches_credential_path_single(
         }
     }
     None
+}
+
+/// A slash-less token with a dot is only a file name when it looks like one (`client_secret.json`,
+/// `.secrets`), not code that a heredoc or `-c` script carries (`state.sso_proxy_secret.trim()`).
+fn looks_like_bare_file_name(lower: &str) -> bool {
+    if lower.contains(['(', ')', '{', '}', '[', ']', ',', '!', '&', '|', '$']) {
+        return false;
+    }
+    lower.trim_start_matches('.').matches('.').count() <= 2
 }
 
 fn is_path_like_shell_token(tok: &str) -> bool {
@@ -13961,7 +13972,7 @@ pub fn secret_access_detail(inv: &ToolInvocation, policy: &Policy) -> Option<Str
     let hit = cmd
         .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | '(' | ')' | ';' | '|' | '&' | '<' | '>' | '`'))
         .filter(|t| !t.is_empty() && t.len() <= 256)
-        .find(|t| matches_credential_path(t, cwd, eff.as_ref()).is_some());
+        .find(|t| matches_credential_path_impl(t, cwd, eff.as_ref(), true).is_some());
     let excerpt: String = cmd
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -18034,6 +18045,28 @@ done"####;
     }
 
     #[test]
+    fn code_mentioning_secret_identifiers_is_not_a_credential_read() {
+        let pol = Policy::default();
+        let bash = |cmd: &str| ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({ "command": cmd }),
+            cwd: Some("/home/u/repo".into()),
+        };
+        for cmd in [
+            "python3 -I - <<'EOF'\nif state.enterprise.sso_proxy_secret.trim().is_empty() {\nEOF",
+            "grep -n 'cfg.client_secret.unwrap_or_default()' src/main.rs",
+            "rg app.config.api.secret_key src/",
+        ] {
+            assert_eq!(classify_secret_access(&bash(cmd), &pol), None, "{cmd}");
+        }
+        for cmd in ["cat client_secret.json", "cat .secrets", "cat ~/.config/app/credentials"] {
+            assert!(classify_secret_access(&bash(cmd), &pol).is_some(), "{cmd}");
+        }
+        let d = secret_access_detail(&bash("echo SSO_PROXY_SECRET; cat client_secret.json"), &pol).unwrap();
+        assert!(d.starts_with("`client_secret.json`"), "{d}");
+    }
+
+    #[test]
     fn taintd_clean_supervised_sessions_skip_text_guesses_but_tainted_keep_them() {
         let mut taintd = Policy::default();
         taintd.set_mode(PolicyMode::Taintd);
@@ -18477,4 +18510,5 @@ done"####;
 #[cfg(test)]
 #[path = "policy_matrix_tests.rs"]
 mod policy_matrix_tests;
+
 

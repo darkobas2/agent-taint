@@ -387,7 +387,9 @@ pub fn is_harness_runtime_state_rel_path(rel_path: &str) -> bool {
         .collect();
     match segs.as_slice() {
         [".claude", "projects", ..] => true,
-        [".claude", "plugins", "marketplaces" | "cache", ..] => true,
+        [".claude", "plugins", "marketplaces" | "cache" | ".trash", ..] => true,
+        // `.in_use/<pid>` markers are per-process lock files of plugin versions, never loaded.
+        [".claude", "plugins", rest @ ..] if rest.contains(&".in_use") => true,
         [".claude", d, ..] => CLAUDE_STATE.contains(d) || d.starts_with("backup-"),
         [
             ".gemini",
@@ -1436,6 +1438,9 @@ mod tests {
             ".claude/projects/-home-x/abc/tool-results/1.txt",
             ".claude/file-history/abc/1",
             ".claude/plugins/marketplaces/acme/README.md",
+            ".claude/plugins/.trash/old-version/my-skill/SKILL.md",
+            ".claude/plugins/.trash/old-version/my-skill/.in_use/1234",
+            ".claude/plugins/data/my-plugin/.in_use/1234",
             ".claude/history.jsonl",
             ".claude/backup-pre-plur-1/settings.json",
             ".gemini/antigravity-cli/brain/uuid/step.md",

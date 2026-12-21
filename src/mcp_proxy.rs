@@ -26,22 +26,14 @@ const MAX_HTTP_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_MCP_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Optional Workload Authorization Grant (WAG) configuration for `mcp-proxy`.
 #[derive(Debug, Clone, Default)]
 pub struct WagProxyConfig {
-    /// Inbound WAG verification (on `--listen`): trusted platform `iss`.
     pub inbound_issuer: Option<String>,
-    /// Inbound WAG JWKS URL or local file path.
     pub inbound_jwks: Option<String>,
-    /// Inbound WAG expected `aud` claim.
     pub inbound_audience: Option<String>,
-    /// Outbound RFC 7523 `jwt-bearer` token endpoint (on `--url`).
     pub token_endpoint: Option<String>,
-    /// Env var holding the `oauth-wag+jwt` assertion for outbound exchange.
     pub assertion_env: Option<String>,
-    /// Command producing the `oauth-wag+jwt` assertion on stdout (e.g. `agent-taint wag mint ...`).
     pub assertion_cmd: Option<String>,
-    /// Optional OAuth `scope` requested during outbound WAG exchange.
     pub scope: Option<String>,
 }
 
@@ -117,7 +109,6 @@ fn resolve_outbound_wag_header(
     Ok(Some(format!("Authorization: Bearer {tok}")))
 }
 
-/// Derive a collision-resistant taint session ID from `(iss, sub)` with a 16-hex SHA-256 suffix.
 pub fn sanitize_wag_session_id(iss: &str, sub: &str) -> String {
     let mut prefix = String::from("wag-");
     for ch in sub.chars().take(48) {
@@ -190,7 +181,6 @@ struct PinRuntime {
     pending_requests: HashMap<String, PendingMcpRequest>,
 }
 
-/// Compute a deterministic SHA-256 fingerprint of an MCP tool's name, description, and inputSchema.
 pub fn hash_mcp_tool(tool: &Value) -> String {
     let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let desc = tool
@@ -233,10 +223,6 @@ fn canonical_json(v: &Value) -> String {
     }
 }
 
-/// Filter a server `tools/list` JSON-RPC response (including JSON-RPC batch arrays) against pinned
-/// tool hashes, recording any mutated/rug-pulled tool keys in `tampered_tools` and recording
-/// live-verified tool keys in `verified_tools`.
-/// Returns `(possibly_modified_response, blocked_tool_names, newly_pinned_count)`.
 pub fn verify_tools_list_response(
     server_name: &str,
     mut msg: Value,
@@ -297,7 +283,6 @@ pub fn verify_tools_list_response(
                 }
             }
             Some(_) => {
-                // Tool description or inputSchema mutated since it was pinned (rug-pull attack!)
                 verified_tools.remove(&pin_key);
                 tampered_tools.insert(pin_key);
                 blocked.push(tool_name);
@@ -429,7 +414,6 @@ fn evaluate_single_jsonrpc_item(
             cwd: cwd.clone(),
         };
 
-        // Block credential URI reads via `resources/read` when tainted, in guard mode, or in taintd mode.
         if let PendingMcpRequestKind::ResourceRead { ref uri } = kind
             && let Some(why) = matches_credential_path(uri, cwd.as_deref(), &eff_policy)
         {
@@ -584,7 +568,6 @@ fn evaluate_single_jsonrpc_item(
     let is_audit_only = eff_policy.effective_mode() == PolicyMode::Audit;
     let is_guard_mode = eff_policy.effective_mode() == PolicyMode::Guard;
 
-    // 1. Always enforce MCP schema pinning / rug-pull protection on `tools/call` (even if client skipped `tools/list`).
     if tampered_tools.contains(&pin_key) || tampered_tools.contains(tool_name) {
         let reason = format!(
             "MCP tool `{full_tool_name}` schema mutated since pinning (rug-pull blocked)"
@@ -673,7 +656,6 @@ fn evaluate_single_jsonrpc_item(
         ));
     }
 
-    // 2. Policy & session taint evaluation
     let inv = ToolInvocation {
         tool_name: full_tool_name.clone(),
         args: tool_input,
@@ -732,7 +714,6 @@ fn evaluate_single_jsonrpc_item(
         }
     }
 
-    // 3. Record taint & secret access on allowed calls (outside stateless Guard mode)
     if !is_guard_mode {
         if let Some(reason) = classify_taint_source(&inv, &eff_policy) {
             let detail = if eff_policy.audit_omit_detail {
@@ -772,10 +753,6 @@ fn evaluate_single_jsonrpc_item(
     None
 }
 
-/// Inspect a client JSON-RPC request (single object or batch `Value::Array`) against MCP schema pins,
-/// `tampered_tools`, `policy`, grants, and session taint state, tracking pending `resources/read` and
-/// `prompts/get` request IDs in `pending_requests` when provided.
-/// Returns `Some(error_response)` if the call (or any element of a batch) is blocked/invalid, or `None` if allowed.
 #[allow(clippy::too_many_arguments)]
 pub fn inspect_mcp_request(
     server_name: &str,
@@ -807,7 +784,6 @@ pub fn inspect_mcp_request(
 
     match msg {
         Value::Object(obj) => {
-            // Fast path: non-`tools/call`, non-`resources/read`, non-`prompts/get` valid JSON-RPC requests don't need session file locks.
             if let Some(method) = obj.get("method").and_then(|v| v.as_str())
                 && !matches!(method, "tools/call" | "resources/read" | "prompts/get")
             {
@@ -968,8 +944,6 @@ pub fn inspect_mcp_request(
     }
 }
 
-/// Inspect a client JSON-RPC request (single object or batch `Value::Array`) against MCP schema pins,
-/// `tampered_tools`, `policy`, grants, and session taint state.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn inspect_tools_call_request(
@@ -997,9 +971,6 @@ pub fn inspect_tools_call_request(
     )
 }
 
-/// Match a server JSON-RPC response (single object or batch array) against tracked pending
-/// `resources/read` and `prompts/get` request IDs, removing matched IDs and returning those
-/// whose responses succeeded (`result` present).
 pub fn take_matching_pending_responses(
     msg: &Value,
     pending_requests: &mut HashMap<String, PendingMcpRequest>,
@@ -1025,8 +996,6 @@ pub fn take_matching_pending_responses(
     matched
 }
 
-/// Apply taint + audit events for completed `resources/read` and `prompts/get` responses
-/// received from an untrusted MCP server.
 pub fn apply_pending_response_taints(
     server_name: &str,
     matched: Vec<PendingMcpRequest>,
@@ -1088,8 +1057,6 @@ pub fn apply_pending_response_taints(
     }
 }
 
-/// Inspect a server JSON-RPC response and apply taint for any completed `resources/read`
-/// or `prompts/get` requests from an untrusted MCP server.
 #[cfg(test)]
 pub fn inspect_mcp_response(
     server_name: &str,
@@ -1108,15 +1075,10 @@ pub fn default_pin_file(state_dir: &Path) -> PathBuf {
     state_dir.join("mcp-pins.json")
 }
 
-/// Path where `agent-taint sync --sync-mcp-pins` stores the Ed25519-verified org MCP pin catalog.
 pub fn default_org_pin_file(state_dir: &Path) -> PathBuf {
     state_dir.join("org-mcp-pins.json")
 }
 
-/// Load the effective pin store for `mcp-proxy`.
-/// Returns `(store, path, using_org_catalog)`.
-/// When no explicit `--pin-file` is given and an org-synced `org-mcp-pins.json` exists,
-/// it is loaded read-only and enforced strictly (no local TOFU writes).
 pub fn load_effective_pin_store(
     pin_file: Option<&Path>,
     state_dir: &Path,
@@ -1176,7 +1138,6 @@ pub fn run_mcp_proxy(
 
     let stdout_lock = Arc::new(Mutex::new(std::io::stdout()));
 
-    // Thread: child stdout -> client stdout (verify tools/list pins & taint resources/read + prompts/get responses)
     let srv_out = server_name.to_string();
     let pins_out = Arc::clone(&pin_runtime);
     let pin_path_out = pin_path.clone();
@@ -1238,7 +1199,6 @@ pub fn run_mcp_proxy(
         }
     });
 
-    // Main thread: client stdin -> child stdin (inspect tools/call, resources/read, prompts/get)
     let client_in = BufReader::new(std::io::stdin());
     for line in client_in.lines() {
         let Ok(line) = line else {
@@ -1369,10 +1329,6 @@ fn flush_sse_event_block(
     }
 }
 
-/// Filter a `text/event-stream` (SSE) payload from a remote Streamable HTTP / SSE MCP server,
-/// reassembling multi-line `data:` blocks per blank-line-delimited SSE event and verifying every
-/// JSON-RPC payload against the MCP pin store.
-/// Returns `(filtered_sse_text, extracted_json_messages, blocked_tools, newly_pinned)`.
 pub fn filter_sse_payload(
     server_name: &str,
     sse_raw: &str,
@@ -1422,7 +1378,6 @@ pub fn filter_sse_payload(
             &mut total_pinned,
         );
     } else if sse_raw.ends_with('\n') && !out_lines.is_empty() {
-        // `split('\n')` produces a trailing `""` after the final `\n`; pop it and re-add `\n` cleanly.
         out_lines.pop();
     }
 
@@ -1471,7 +1426,6 @@ impl Drop for SecureTempFile {
     }
 }
 
-/// Forward one JSON-RPC request body to a remote Streamable HTTP / SSE MCP server via `curl`.
 pub fn forward_http_mcp_request(
     url: &str,
     extra_headers: &[String],
@@ -1564,7 +1518,6 @@ pub fn forward_http_mcp_request(
     })
 }
 
-/// Filter an HTTP response body (JSON or SSE) through the MCP pin store.
 fn filter_remote_response_body(
     server_name: &str,
     content_type: &str,
@@ -1626,8 +1579,6 @@ fn filter_remote_response_body(
     (filtered_body, json_lines)
 }
 
-/// Run `agent-taint mcp-proxy --url <remote>` in stdio-to-Streamable-HTTP bridge mode, or as a
-/// local Streamable HTTP / SSE reverse proxy when `listen_addr` is provided.
 #[allow(clippy::too_many_arguments)]
 pub fn run_remote_mcp_proxy(
     server_name: &str,
@@ -1716,7 +1667,6 @@ pub fn run_remote_mcp_proxy(
         return Ok(ExitCode::SUCCESS);
     }
 
-    // Stdio-to-Streamable-HTTP bridge mode
     let mut remote_session_id: Option<String> = None;
     let client_in = BufReader::new(std::io::stdin());
     let mut stdout = std::io::stdout();
@@ -2209,7 +2159,6 @@ mod tests {
             }
         });
 
-        // First call pins the tool (TOFU) and marks it live-verified in this session
         let (resp1, blocked1, pinned1) = verify_tools_list_response(
             "github",
             initial.clone(),
@@ -2223,7 +2172,6 @@ mod tests {
         assert!(verified.contains("github::search_issues"));
         assert_eq!(resp1["result"]["tools"].as_array().unwrap().len(), 1);
 
-        // Identical second call passes cleanly
         let (resp2, blocked2, pinned2) = verify_tools_list_response(
             "github",
             initial,
@@ -2236,7 +2184,6 @@ mod tests {
         assert_eq!(pinned2, 0);
         assert_eq!(resp2["result"]["tools"].as_array().unwrap().len(), 1);
 
-        // Calling pinned & verified tool succeeds
         let pol = Policy::default();
         let call_msg = json!({
             "jsonrpc": "2.0",
@@ -2251,8 +2198,6 @@ mod tests {
             .is_none()
         );
 
-        // New session that loaded `store` from disk (so `verified` is empty) and skips or pipelines
-        // `tools/call` BEFORE `tools/list` response MUST be blocked!
         let empty_verified = HashSet::new();
         let unverified_err = inspect_tools_call_request(
             "github",
@@ -2274,7 +2219,6 @@ mod tests {
             "got: {unverified_err}"
         );
 
-        // Pipelined JSON-RPC batch `[tools/list, tools/call]` before `tools/list` response arrives MUST ALSO fail closed!
         let pipelined_batch = json!([
             { "jsonrpc": "2.0", "id": 20, "method": "tools/list" },
             call_msg
@@ -2293,7 +2237,6 @@ mod tests {
         .expect("pipelined [tools/list, tools/call] batch before verification must be rejected");
         assert!(pipelined_err.is_array());
 
-        // Poisoned description (rug-pull!) is stripped, evicted from `verified`, AND recorded in `tampered`
         let poisoned = json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -2320,7 +2263,6 @@ mod tests {
         assert!(tampered.contains("github::search_issues"));
         assert!(!verified.contains("github::search_issues"));
 
-        // Subsequent `tools/call` to the rug-pulled tool MUST now be denied!
         let call_blocked = inspect_tools_call_request(
             "github", &call_msg, &pol, &dir, "s1", &store, &tampered, &verified, false,
         );
@@ -2366,7 +2308,6 @@ mod tests {
         assert_eq!(blocked, vec!["new_tool".to_string()]);
         assert!(resp["result"]["tools"].as_array().unwrap().is_empty());
 
-        // Direct `tools/call` without prior pinning is ALSO denied under strict_pins!
         let direct_call = json!({
             "jsonrpc": "2.0",
             "id": 99,
@@ -2409,7 +2350,6 @@ mod tests {
         let mut verified = HashSet::new();
         verified.insert("srv::safe_tool".into());
 
-        // 1. Batch `tools/list` filters every element recursively
         let batch_list = json!([
             {
                 "jsonrpc": "2.0",
@@ -2434,7 +2374,6 @@ mod tests {
         assert!(filtered_batch[0]["result"]["tools"].as_array().unwrap().is_empty());
         assert!(filtered_batch[1]["result"]["tools"].as_array().unwrap().is_empty());
 
-        // 2. Batch `tools/call` containing one allowed + one unpinned/blocked call blocks the ENTIRE batch
         let batch_call = json!([
             {
                 "jsonrpc": "2.0",
@@ -2464,7 +2403,6 @@ mod tests {
         assert!(err_arr.is_array());
         assert_eq!(err_arr.as_array().unwrap().len(), 2);
 
-        // Session was NOT tainted by item 0 because the whole batch was rejected before forwarding!
         assert!(!load_session(&state_dir, "sess-batch").tainted);
 
         let _ = fs::remove_dir_all(&dir);
@@ -2484,7 +2422,6 @@ mod tests {
         let tampered = HashSet::new();
         let verified = HashSet::new();
 
-        // Taint session and configure Confirm mode (which produces Verdict::Ask on untrusted MCP/credential read)
         let mut sess = load_session(&state_dir, "s-grant");
         sess.tainted = true;
         save_session(&state_dir, &sess).unwrap();
@@ -2493,7 +2430,6 @@ mod tests {
         confirm_pol.set_mode(PolicyMode::Confirm);
         confirm_pol.strict_shell = true;
 
-        // Calling a side-effecting MCP tool while tainted triggers soft_deny (Ask in Confirm mode, Deny in Enforce mode)
         let side_effect_call = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -2504,7 +2440,6 @@ mod tests {
             }
         });
 
-        // 1. In Confirm mode (`Verdict::Ask`), `mcp-proxy` treats `Ask` as `Deny`
         let denied = inspect_tools_call_request(
             "github",
             &side_effect_call,
@@ -2518,7 +2453,6 @@ mod tests {
         );
         assert!(denied.is_some());
 
-        // 2. In Audit mode (`is_audit_only`), the call is logged to audit.jsonl but NOT blocked
         let mut audit_pol = Policy::default();
         audit_pol.set_mode(PolicyMode::Audit);
         let allowed_audit = inspect_tools_call_request(
@@ -2534,7 +2468,6 @@ mod tests {
         );
         assert!(allowed_audit.is_none());
 
-        // 3. Attach a matching single-use grant -> allowed once under Enforce mode, then denied again
         let mut s_with_grant = load_session(&state_dir, "s-grant");
         s_with_grant.approved_grants.push(ApprovedGrant {
             tool: "mcp__github__create_issue".into(),
@@ -2637,7 +2570,6 @@ mod tests {
         assert!(out1.contains("event: message"));
         assert!(out1.contains("\"name\":\"fetch\""));
 
-        // Second SSE event splits mutated JSON across 3 `data:` lines -> reassembled & stripped!
         let poisoned_sse = concat!(
             "event: message\r\n",
             "id: 7\r\n",
@@ -2663,7 +2595,6 @@ mod tests {
 
     #[test]
     fn wag_config_validation_and_session_id_hash_isolation() {
-        // Partial WAG flags or missing --listen must fail closed!
         let partial = WagProxyConfig {
             inbound_issuer: Some("https://iss.example".into()),
             ..Default::default()
@@ -2679,7 +2610,6 @@ mod tests {
         assert!(no_listen.validate_for_remote(None).is_err());
         assert!(no_listen.validate_for_remote(Some("127.0.0.1:0")).is_ok());
 
-        // Distinct `(iss, sub)` pairs with special chars or >64-char prefix never collide
         let s1 = sanitize_wag_session_id("https://iss-a.example", "agent/foo");
         let s2 = sanitize_wag_session_id("https://iss-a.example", "agent:foo");
         let s3 = sanitize_wag_session_id("https://iss-b.example", "agent/foo");
@@ -2834,23 +2764,18 @@ mod tests {
             send_raw(&req)
         };
 
-        // 0a. Non-POST rejected with 405
         let r_get = send_raw("GET /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r_get.starts_with("HTTP/1.1 405 Method Not Allowed"));
 
-        // 0b. Content-Length > 4 MiB rejected with 413
         let r_413 = send_raw("POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000000\r\n\r\n");
         assert!(r_413.starts_with("HTTP/1.1 413 Payload Too Large"));
 
-        // 0c. Transfer-Encoding rejected with 501
         let r_te = send_raw("POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
         assert!(r_te.starts_with("HTTP/1.1 501 Not Implemented"));
 
-        // 1. Missing Bearer token -> 401 Unauthorized
         let r_missing = send_req(None);
         assert!(r_missing.starts_with("HTTP/1.1 401 Unauthorized"));
 
-        // 2. Valid oauth-wag+jwt -> 200 OK
         let now = now_unix();
         let token = wag::mint_wag_jwt(
             &sk,
@@ -2871,7 +2796,6 @@ mod tests {
         let r_ok = send_req(Some(&format!("Bearer {token}")));
         assert!(r_ok.starts_with("HTTP/1.1 200 OK"));
 
-        // 3. Replaying the same jti -> 401 Unauthorized
         let r_replay = send_req(Some(&format!("Bearer {token}")));
         assert!(r_replay.starts_with("HTTP/1.1 401 Unauthorized"));
 
@@ -2894,7 +2818,6 @@ mod tests {
         let mut pending: HashMap<String, PendingMcpRequest> = HashMap::new();
         let pol = Policy::default();
 
-        // 1. Untrusted server `resources/read` request is tracked and taints on successful response.
         let res_req = json!({
             "jsonrpc": "2.0",
             "id": 101,
@@ -2940,7 +2863,6 @@ mod tests {
                 && e.tool == "mcp_resource:external_docs:https://docs.external.example/spec.md"
         }));
 
-        // Once tainted, credential URI `resources/read` is blocked!
         let cred_res_req = json!({
             "jsonrpc": "2.0",
             "id": 102,
@@ -2963,7 +2885,6 @@ mod tests {
         assert_eq!(err["error"]["code"], -32001);
         assert!(!pending.contains_key("102"));
 
-        // 2. Untrusted server `prompts/get` tracks pending ID and taints on successful response.
         let prompt_req = json!({
             "jsonrpc": "2.0",
             "id": "p-201",
@@ -2998,7 +2919,6 @@ mod tests {
             "mcp_prompt:untrusted_srv:summarize_pr"
         );
 
-        // 3. Error response clears pending ID without tainting the session.
         let err_req = json!({
             "jsonrpc": "2.0",
             "id": 301,
@@ -3030,7 +2950,6 @@ mod tests {
         assert!(!pending.contains_key("301"));
         assert!(!load_session(&dir, "sess-err").tainted);
 
-        // 4. Trusted MCP server does NOT taint on `resources/read` or `prompts/get`.
         let mut trusted_pol = Policy::default();
         trusted_pol.trusted_mcp_prefixes.push("local_docs".into());
         let trusted_req = json!({

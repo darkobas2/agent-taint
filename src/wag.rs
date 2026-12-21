@@ -1,7 +1,4 @@
 //! Workload Authorization Grants (WAG) — `draft-carleton-workload-authz-grant` / RFC 7523.
-//!
-//! Pure-Rust Ed25519 (`EdDSA` / `OKP`) JWS/JWKS verification, RFC 7523 `jwt-bearer` token
-//! exchange, and `oauth-wag+jwt` minting helpers for `agent-taint mcp-proxy` and `agent-taint wag`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -107,8 +104,6 @@ impl JtiReplayCache {
     }
 }
 
-/// Validate a remote WAG HTTP(S) URL: requires `https://`, except explicit `http://127.0.0.1` or
-/// `http://localhost` (or `http://[::1]`) for local loopback tests. Returns `Ok(true)` if `https://`.
 pub(crate) fn validate_wag_http_url(raw_url: &str, label: &str) -> Result<bool> {
     let url = raw_url.trim();
     if url.is_empty() || url.starts_with('-') || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -140,7 +135,6 @@ pub(crate) fn validate_wag_http_url(raw_url: &str, label: &str) -> Result<bool> 
     )
 }
 
-/// Deterministic `kid` derived from an Ed25519 verifying key (first 16 hex chars of SHA-256).
 #[cfg(test)]
 pub fn ed25519_kid(vk: &VerifyingKey) -> String {
     let mut h = Sha256::new();
@@ -149,7 +143,6 @@ pub fn ed25519_kid(vk: &VerifyingKey) -> String {
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// Build an RFC 7517 / RFC 8037 JWKS document containing a single Ed25519 public key.
 #[cfg(test)]
 pub fn jwks_from_verifying_key(vk: &VerifyingKey, kid: Option<String>) -> JwksDocument {
     let kid = kid.unwrap_or_else(|| ed25519_kid(vk));
@@ -165,7 +158,6 @@ pub fn jwks_from_verifying_key(vk: &VerifyingKey, kid: Option<String>) -> JwksDo
     }
 }
 
-/// Mint a signed `oauth-wag+jwt` (`EdDSA` / Ed25519).
 #[cfg(test)]
 pub fn mint_wag_jwt(sk: &SigningKey, kid: Option<String>, claims: &WagClaims) -> Result<String> {
     let vk = sk.verifying_key();
@@ -182,7 +174,6 @@ pub fn mint_wag_jwt(sk: &SigningKey, kid: Option<String>, claims: &WagClaims) ->
     Ok(format!("{signing_input}.{s_b64}"))
 }
 
-/// Verify an `oauth-wag+jwt` assertion against a JWKS document, issuer, audience, clock, and replay cache.
 pub fn verify_wag_jwt(
     token: &str,
     expected_iss: &str,
@@ -226,7 +217,6 @@ pub fn verify_wag_jwt(
     let sig = Signature::from_bytes(&sig_arr);
     let signing_input = format!("{}.{}", parts[0], parts[1]);
 
-    // Match candidate Ed25519 signing keys from JWKS (strictly match `kid`, `use == "sig"`, `alg == "EdDSA"`).
     let mut verified = false;
     for key in &jwks.keys {
         if key.kty != "OKP" || key.crv.as_deref() != Some("Ed25519") {
@@ -344,8 +334,6 @@ pub fn fetch_jwks_url(url: &str) -> Result<JwksDocument> {
     serde_json::from_slice(&out.stdout).context("parsing fetched JWKS JSON")
 }
 
-/// Load a JWKS document from a local file path, `file://` URL, or remote `https://` URL
-/// (or explicit `http://127.0.0.1` / `http://localhost` loopback).
 pub fn load_jwks(source: &str) -> Result<JwksDocument> {
     let trimmed = source.trim();
     if let Some(path) = trimmed.strip_prefix("file://") {
@@ -367,7 +355,6 @@ pub struct WagTokenResponse {
     pub expires_in: Option<u64>,
 }
 
-/// Exchange a WAG JWT assertion at an OAuth 2.0 token endpoint via RFC 7523 `jwt-bearer`.
 pub fn exchange_wag_for_token(
     token_endpoint: &str,
     assertion: &str,
@@ -416,7 +403,6 @@ pub fn exchange_wag_for_token(
     serde_json::from_slice(&out.stdout).context("parsing OAuth token response JSON")
 }
 
-/// Obtain a WAG assertion either from an environment variable or by running a local command.
 pub fn resolve_wag_assertion(env_var: Option<&str>, cmd: Option<&str>) -> Result<String> {
     if let Some(var) = env_var
         && let Ok(val) = std::env::var(var)
@@ -476,7 +462,6 @@ mod tests {
         assert_eq!(verified.sub, "agent/ops-bot");
         assert_eq!(verified.scope.as_deref(), Some("mcp:read"));
 
-        // Replay of the same jti must be rejected
         assert!(
             verify_wag_jwt(
                 &token,
@@ -489,7 +474,6 @@ mod tests {
             .is_err()
         );
 
-        // Wrong audience must fail
         assert!(
             verify_wag_jwt(
                 &token,
@@ -502,7 +486,6 @@ mod tests {
             .is_err()
         );
 
-        // Expired token must fail
         assert!(
             verify_wag_jwt(
                 &token,
@@ -532,7 +515,6 @@ mod tests {
             nickname: None,
         };
 
-        // 1. Future `nbf` beyond clock skew fails
         let mut future_nbf = base_claims.clone();
         future_nbf.nbf = Some(2100);
         let tok_nbf = mint_wag_jwt(&sk, None, &future_nbf).unwrap();
@@ -548,7 +530,6 @@ mod tests {
             .is_err()
         );
 
-        // 2. `exp < iat` fails
         let mut bad_order = base_claims.clone();
         bad_order.iat = 1950;
         bad_order.exp = 1940;
@@ -565,7 +546,6 @@ mod tests {
             .is_err()
         );
 
-        // 3. `exp > now + 86_400 + skew` fails
         let mut long_exp = base_claims.clone();
         long_exp.exp = 1950 + 90_000;
         let tok_long = mint_wag_jwt(&sk, None, &long_exp).unwrap();
@@ -581,7 +561,6 @@ mod tests {
             .is_err()
         );
 
-        // 4. `jti.len() > 128` fails
         let mut long_jti = base_claims.clone();
         long_jti.jti = "x".repeat(129);
         let tok_jti = mint_wag_jwt(&sk, None, &long_jti).unwrap();
@@ -597,7 +576,6 @@ mod tests {
             .is_err()
         );
 
-        // 5. JWK with `use: "enc"` or `alg: "ES256"` must be skipped
         let tok_ok = mint_wag_jwt(&sk, None, &base_claims).unwrap();
         let mut enc_jwks = jwks.clone();
         enc_jwks.keys[0].key_use = Some("enc".into());
@@ -637,7 +615,6 @@ mod tests {
             !validate_wag_http_url("http://127.0.0.1:8090/.well-known/jwks.json", "JWKS").unwrap()
         );
         assert!(!validate_wag_http_url("http://localhost:8090/oauth/token", "token").unwrap());
-        // Non-loopback http:// or subdomain spoofing `http://localhost.evil.com` must fail!
         assert!(validate_wag_http_url("http://evil.example/jwks.json", "JWKS").is_err());
         assert!(validate_wag_http_url("http://localhost.evil.example/jwks.json", "JWKS").is_err());
         assert!(validate_wag_http_url("http://127.0.0.1.evil.example/jwks.json", "JWKS").is_err());

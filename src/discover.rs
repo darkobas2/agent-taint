@@ -46,9 +46,6 @@ fn agent_gate_approved_path(home: &Path) -> PathBuf {
     crate::state::trusted_config_subdir(home, cwd.as_deref(), "agent-gate").join("approved.json")
 }
 
-/// Stream-hash a regular file (capped at `MAX_SKILL_FILE_BYTES`) with BLAKE3, returning 64-char lowercase hex.
-/// If `path` is a symlink, it is accepted only when its canonical target resolves to a regular file
-/// strictly inside `allowed_root` (rejecting broken symlinks, symlinks escaping `allowed_root`, FIFOs, and devices).
 fn blake3_regular_file_capped(path: &Path, allowed_root: &Path) -> Option<String> {
     let sym_meta = fs::symlink_metadata(path).ok()?;
     let target_path = if sym_meta.file_type().is_symlink() {
@@ -351,12 +348,6 @@ pub fn is_ignored_config_cache_rel_path(rel_path: &str) -> bool {
             .any(|seg| is_ignored_config_cache_dir_name(seg))
 }
 
-/// Harness runtime state (transcripts, caches, backups, marketplace clones) that lives under a
-/// harness config dir but is never loaded as agent config. Scanning it bloated discover snapshots
-/// past 2 MB (~17k files, mostly `~/.gemini/antigravity-cli/brain` and `~/.claude/plugins/marketplaces`).
-/// Works on repo-relative dir or file paths. Also skipped: session memory (`.claude/projects`, changes
-/// every session) and installed plugin code (`.claude/plugins/cache`): agent-gate doesn't check them,
-/// so pinning them in the cloud only adds noise. Plugin manifests (`installed_plugins.json`) stay.
 pub fn is_harness_runtime_state_rel_path(rel_path: &str) -> bool {
     const CLAUDE_STATE: &[&str] = &[
         "file-history",
@@ -388,7 +379,6 @@ pub fn is_harness_runtime_state_rel_path(rel_path: &str) -> bool {
     match segs.as_slice() {
         [".claude", "projects", ..] => true,
         [".claude", "plugins", "marketplaces" | "cache" | ".trash", ..] => true,
-        // `.in_use/<pid>` markers are per-process lock files of plugin versions, never loaded.
         [".claude", "plugins", rest @ ..] if rest.contains(&".in_use") => true,
         [".claude", d, ..] => CLAUDE_STATE.contains(d) || d.starts_with("backup-"),
         [
@@ -652,12 +642,10 @@ fn scan_repo_live_skills(
         return;
     }
 
-    // 1. Re-hash any paths previously recorded in `approved.json` so live drift is detected.
     for rel in extra_rel_paths {
         insert_repo_discovered_file(repo_root, &canon_repo, &scope, rel, out);
     }
 
-    // 2. Scan standard top-level repo config & instruction files so newly added unapproved files appear.
     for top_file in [
         "CLAUDE.md",
         "CLAUDE.local.md",
@@ -673,7 +661,6 @@ fn scan_repo_live_skills(
         insert_repo_discovered_file(repo_root, &canon_repo, &scope, top_file, out);
     }
 
-    // 3. Scan standard harness config/skill subdirectories (skipping node_modules/.git/target/.venv).
     for rel_dir in [
         ".claude",
         ".codex",
@@ -706,7 +693,6 @@ pub fn discover_skills_from_roots_with_cwd(
     let mut map: BTreeMap<(String, String), DiscoveredSkill> = BTreeMap::new();
     let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
 
-    // 1. User-level global instructions, skills, and rules (BLAKE3 64-hex, including symlinks inside $HOME)
     for (rel, harness) in [
         (".claude/CLAUDE.md", "claude"),
         (".gemini/GEMINI.md", "gemini"),
@@ -755,7 +741,6 @@ pub fn discover_skills_from_roots_with_cwd(
         );
     }
 
-    // Plugin skills under ~/.gemini/config/plugins/<plugin>/skills/*/SKILL.md
     let plugins_dir = home.join(".gemini").join("config").join("plugins");
     if let Ok(entries) = fs::read_dir(&plugins_dir) {
         for entry in entries.flatten() {
@@ -776,7 +761,6 @@ pub fn discover_skills_from_roots_with_cwd(
         }
     }
 
-    // 2. Workspace/repo skills: live BLAKE3 hashes across repos in `approved.json` AND current git root.
     let mut repo_targets: BTreeMap<PathBuf, (PathBuf, Vec<String>)> = BTreeMap::new();
     if let Ok(raw) = fs::read_to_string(approved_json_path)
         && let Ok(doc) = serde_json::from_str::<Value>(&raw)
@@ -1190,7 +1174,6 @@ mod tests {
         fs::create_dir_all(fake_home.join(".cursor/rules")).unwrap();
         fs::create_dir_all(fake_home.join(".gemini/config/plugins/myplug/skills/audit")).unwrap();
 
-        // Symlinked global dotfile inside $HOME (`~/.claude/CLAUDE.md -> ~/dotfiles/CLAUDE.md`)
         let global_claude_bytes = b"# Global Claude via dotfiles\n";
         fs::write(fake_home.join("dotfiles/CLAUDE.md"), global_claude_bytes).unwrap();
         std::os::unix::fs::symlink(
@@ -1199,11 +1182,9 @@ mod tests {
         )
         .unwrap();
 
-        // Symlink escaping outside $HOME (`~/.gemini/GEMINI.md -> ../outside-secret.md`) MUST be rejected!
         fs::write(&outside_file, b"OUTSIDE SECRET\n").unwrap();
         std::os::unix::fs::symlink(&outside_file, fake_home.join(".gemini/GEMINI.md")).unwrap();
 
-        // Broken symlink (`~/.codex/AGENTS.md -> ~/dotfiles/missing.md`) MUST be rejected!
         std::os::unix::fs::symlink(
             fake_home.join("dotfiles/missing.md"),
             fake_home.join(".codex/AGENTS.md"),
@@ -1222,7 +1203,6 @@ mod tests {
         )
         .unwrap();
 
-        // Repo with mixed-case git remote URL + embedded credentials (must lowercase & strip token!)
         fs::create_dir_all(fake_repo.join(".git")).unwrap();
         fs::write(
             fake_repo.join(".git/config"),
@@ -1257,7 +1237,6 @@ mod tests {
             b"{}",
         )
         .unwrap();
-        // Escaping symlink inside repo MUST be rejected
         std::os::unix::fs::symlink(&outside_file, fake_repo.join("AGENTS.md")).unwrap();
 
         let stale_approved_hash = "11".repeat(32);
@@ -1284,7 +1263,6 @@ mod tests {
         });
         fs::write(&approved_path, approved_doc.to_string()).unwrap();
 
-        // Second git repo at `cwd` that has never been added to `approved.json`
         fs::create_dir_all(unapproved_cwd_repo.join(".git")).unwrap();
         fs::create_dir_all(unapproved_cwd_repo.join("sub/dir")).unwrap();
         fs::write(
@@ -1301,7 +1279,6 @@ mod tests {
             Some(&unapproved_cwd_repo.join("sub/dir")),
         );
 
-        // 1. Global entries use BLAKE3 64-hex and follow symlinks inside $HOME while blocking escapes/broken links
         let g_claude = skills
             .iter()
             .find(|s| s.scope == "global" && s.path == "~/.claude/CLAUDE.md")
@@ -1350,7 +1327,6 @@ mod tests {
         assert_eq!(g_plug.name, "audit");
         assert_eq!(g_plug.source_harness, "agy");
 
-        // 2. Repo scope is lowercased (`github.com/acmeorg/corerepo`) and reports LIVE drifted BLAKE3 hash!
         let r_claude = skills
             .iter()
             .find(|s| s.scope == "github.com/acmeorg/corerepo" && s.path == "CLAUDE.md")
@@ -1382,7 +1358,6 @@ mod tests {
         assert_eq!(r_hook.kind, "hook");
         assert_eq!(r_hook.hash_hex, expected_hook_blake3);
 
-        // 3. Newly added unapproved files in known repo appear in discovery (while node_modules & escaping symlinks are excluded)
         let r_new = skills
             .iter()
             .find(|s| {
@@ -1413,7 +1388,6 @@ mod tests {
         assert!(!skills.iter().any(|s| s.path == "bad.md"));
         assert!(!skills.iter().any(|s| s.scope.contains("ghp_secret")));
 
-        // 4. Current working directory git repo (not in approved.json) is also scanned with lowercased scope!
         let r_cwd = skills
             .iter()
             .find(|s| s.scope == "github.com/acmeorg/opsbot" && s.path == "AGENTS.md")
@@ -1499,7 +1473,6 @@ mod tests {
         fs::write(repo.join(".windsurf/rules/sec.md"), b"be safe\n").unwrap();
         fs::write(repo.join(".clinerules"), b"follow style\n").unwrap();
         fs::write(repo.join(".cursor/rules/style.mdc"), b"use clippy\n").unwrap();
-        // `target/` inside a scanned dir must be ignored
         fs::write(repo.join(".codex/target/debug/artifact.txt"), b"ignored").unwrap();
 
         let approved_path = base.join("approved.json");

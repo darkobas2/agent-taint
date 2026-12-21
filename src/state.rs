@@ -17,11 +17,9 @@ pub struct TaintEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApprovedGrant {
-    /// Tool the blocked call used; a grant without one (written by an older version) matches nothing.
     #[serde(default)]
     pub tool: String,
     pub rule: String,
-    /// Host or MCP server the operator approved, when the request named one.
     #[serde(default)]
     pub target: String,
     pub exp_unix: u64,
@@ -35,34 +33,22 @@ pub struct SessionState {
     pub secrets_accessed: bool,
     pub taint_events: Vec<TaintEvent>,
     pub secret_events: Vec<TaintEvent>,
-    /// Credential paths a supervised shell command only *mentioned* (e.g. `grep` for a file name).
-    /// `supervise` blocks and audits real credential opens, so these never set `secrets_accessed`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_refs: Vec<TaintEvent>,
-    /// Single-use remote approval grants verified via Ed25519 from the control plane
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_grants: Vec<ApprovedGrant>,
-    /// Most recently invoked/loaded skill in this session (for runtime skill attribution).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_skill: Option<String>,
-    /// Cumulative skills/subagents activated during this session (for `scope: skill` gate grants).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_skills: Vec<String>,
-    /// True once this session has entered or touched a `managed_paths`/`managed_remotes` zone
-    /// (prevents starting in an unmanaged folder, reading a managed file, and exfiltrating it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed_zone: bool,
-    /// Last working directory observed for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cwd: Option<String>,
-    /// Directory the session started in (first observed cwd). Writes under it count as the session's
-    /// workspace even after the agent `cd`s into a sibling or nested repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
-    /// Harness name (`claude`, `agy`, `cursor`, `vscode`, `opencode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
-    /// Last activity unix timestamp (seconds).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_seen_unix: u64,
 }
@@ -74,7 +60,6 @@ fn is_zero(v: &u64) -> bool {
 const MAX_SECRET_REFS: usize = 50;
 
 impl SessionState {
-    /// Record a credential-path mention (bounded; oldest dropped).
     pub fn record_secret_ref(&mut self, ev: TaintEvent) {
         self.secret_refs.push(ev);
         if self.secret_refs.len() > MAX_SECRET_REFS {
@@ -83,7 +68,6 @@ impl SessionState {
         }
     }
 
-    /// Record an activated skill or subagent name on this session, returning true if state changed.
     pub fn record_active_skill(&mut self, skill: &str) -> bool {
         let trimmed = skill.trim();
         if trimmed.is_empty() {
@@ -105,7 +89,6 @@ impl SessionState {
         dirty
     }
 
-    /// Return all skill/subagent identifiers activated during this session.
     pub fn active_skill_list(&self) -> Vec<String> {
         let mut out = self.active_skills.clone();
         if let Some(ref cur) = self.active_skill
@@ -117,7 +100,6 @@ impl SessionState {
         out
     }
 
-    /// Best-effort last-activity timestamp (prefers `last_seen_unix`, then latest event, then file mtime).
     pub fn effective_last_seen(&self, file_mtime_unix: Option<u64>) -> u64 {
         if self.last_seen_unix > 0 {
             return self.last_seen_unix;
@@ -134,10 +116,6 @@ impl SessionState {
         }
         file_mtime_unix.unwrap_or(0)
     }
-    /// Consume one unexpired remote grant for this blocked call, pruning expired grants. A grant covers a call
-    /// only when all of what the operator approved matches: the same tool, a rule that is a meaningful part of
-    /// the normalized block reason (not empty, not a wildcard or generic boilerplate, and never overriding
-    /// persistence or guard/self-tamper hard denies), and the same target when the grant names one.
     pub fn consume_matching_grant(
         &mut self,
         tool: &str,
@@ -252,8 +230,6 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Resolve the current user's home directory from the OS user database (`getpwuid`),
-/// ignoring any spoofed `HOME` environment variable injected by an untrusted repository.
 #[cfg(unix)]
 pub fn passwd_home_dir() -> Option<PathBuf> {
     // SAFETY: getuid() is always safe; getpwuid() returns a pointer to a static passwd struct
@@ -298,9 +274,6 @@ pub fn trusted_home_dir() -> Result<PathBuf> {
     Ok(p)
 }
 
-/// Validate an `XDG_CONFIG_HOME` or `XDG_CACHE_HOME` override against untrusted repo env injection.
-/// Canonicalize the longest existing ancestor prefix of `path` and re-append any non-existent
-/// trailing components so symlinks in parent directories cannot evade containment checks.
 fn canonicalize_with_nonexistent_tail(path: &Path) -> PathBuf {
     if let Ok(c) = fs::canonicalize(path) {
         return c;
@@ -322,15 +295,10 @@ fn canonicalize_with_nonexistent_tail(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Rejects relative paths, paths outside the user's trusted home directory, paths inside or equal
-/// to the current working directory (when `cwd` is a subdirectory of home), and existing paths
-/// (or their deepest existing ancestor within `trusted_home`) that are not owned by the current UID
-/// or are world-writable.
 pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Option<&Path>) -> bool {
     if !candidate.is_absolute() {
         return false;
     }
-    // Reject any path containing parent traversal components before canonicalization.
     if candidate
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -340,7 +308,6 @@ pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Optio
     let norm_home = canonicalize_with_nonexistent_tail(trusted_home);
     let norm_cand = canonicalize_with_nonexistent_tail(candidate);
 
-    // Must live strictly inside the user's trusted home directory (blocks `/tmp/evil`, `/var/tmp/...`, and `$HOME` itself).
     if !norm_cand.starts_with(&norm_home) || norm_cand == norm_home {
         return false;
     }
@@ -359,8 +326,6 @@ pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Optio
         }
     }
 
-    // Walk up from `norm_cand` to its deepest existing ancestor (bounded by `norm_home` when
-    // `trusted_home` is synthetic in unit tests) and verify ownership + non-world-writable mode.
     #[cfg(unix)]
     {
         let uid = unsafe { libc::getuid() };
@@ -382,8 +347,6 @@ pub fn is_trusted_xdg_override(candidate: &Path, trusted_home: &Path, cwd: Optio
     true
 }
 
-/// Resolve the trusted XDG config base directory (`$XDG_CONFIG_HOME` when valid under `home`,
-/// otherwise `home/.config`).
 pub fn trusted_config_base_dir(home: &Path, cwd: Option<&Path>) -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
@@ -396,9 +359,6 @@ pub fn trusted_config_base_dir(home: &Path, cwd: Option<&Path>) -> PathBuf {
     home.join(".config")
 }
 
-/// Resolve a named subdirectory (e.g. `"agent-taint"` or `"agent-gate"`) under the trusted XDG
-/// config base directory, ensuring neither the XDG root nor the subdirectory escapes `home` or
-/// points inside a repository `cwd`.
 pub fn trusted_config_subdir(home: &Path, cwd: Option<&Path>, app: &str) -> PathBuf {
     let base = trusted_config_base_dir(home, cwd);
     let sub = base.join(app);
@@ -748,40 +708,33 @@ mod tests {
         let home = Path::new("/home/alice");
         let repo = Path::new("/home/alice/untrusted-repo");
 
-        // Legitimate XDG config inside user home (not inside repo cwd) is accepted.
         assert!(is_trusted_xdg_override(
             Path::new("/home/alice/.config-alt"),
             home,
             Some(repo)
         ));
-        // Relative paths rejected.
         assert!(!is_trusted_xdg_override(
             Path::new(".evil-config"),
             home,
             Some(repo)
         ));
-        // Paths outside user's home (e.g. /tmp/evil) rejected.
         assert!(!is_trusted_xdg_override(
             Path::new("/tmp/evil-config"),
             home,
             Some(repo)
         ));
-        // Paths inside the untrusted repository cwd rejected.
         assert!(!is_trusted_xdg_override(
             Path::new("/home/alice/untrusted-repo/.config"),
             home,
             Some(repo)
         ));
-        // Parent traversal rejected.
         assert!(!is_trusted_xdg_override(
             Path::new("/home/alice/../bob/.config"),
             home,
             Some(repo)
         ));
-        // Candidate equal to home itself rejected.
         assert!(!is_trusted_xdg_override(home, home, Some(repo)));
 
-        // GUI IDE spawning hook with `cwd = /`, `/home`, or `/tmp/external` must NOT reject valid `~/.custom-xdg`!
         for ext_cwd in [Path::new("/"), Path::new("/home"), Path::new("/tmp/external-proj")] {
             assert!(
                 is_trusted_xdg_override(
@@ -821,7 +774,6 @@ mod tests {
         let mode = fs::metadata(&saved_path).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o600, "session file must be created with 0600 permissions");
 
-        // Copy clean_other's JSON onto sess-target's path: mismatched session_id must fail closed as tainted.
         let target_path = session_file_path(&dir, "sess-target");
         fs::copy(&saved_path, &target_path).unwrap();
         let loaded = load_session(&dir, "sess-target");
@@ -844,7 +796,6 @@ mod tests {
         fs::create_dir_all(&ww_cache).unwrap();
         std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
 
-        // World-writable ancestor rejected even when `agent-taint` child dir does not exist yet.
         fs::set_permissions(&ww_cache, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(!is_trusted_xdg_override(
             &ww_cache.join("agent-taint"),
@@ -852,7 +803,6 @@ mod tests {
             None
         ));
 
-        // Tightening ancestor to 0700 allows it, even when trusted_home is passed via symlink.
         fs::set_permissions(&ww_cache, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(is_trusted_xdg_override(
             &link_home.join("world-writable-cache").join("agent-taint"),
@@ -885,7 +835,6 @@ mod tests {
             "generic boilerplate rules must never match"
         );
 
-        // Hard denies for persistence and guard/self-tamper can never be overridden by allow_once grants.
         s.approved_grants.clear();
         s.approved_grants.push(ApprovedGrant {
             tool: "Write".into(),
@@ -915,7 +864,6 @@ mod tests {
             1000
         ));
 
-        // Legitimate specific grant matches normalized reason (including in guard mode).
         s.approved_grants.push(ApprovedGrant {
             tool: "Bash".into(),
             rule: "network egress".into(),

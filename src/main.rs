@@ -1504,7 +1504,6 @@ fn real_main() -> Result<ExitCode> {
                 session_id: session_id.as_deref(),
                 extra_allow_hosts: &allow_hosts,
                 path_grants: &path_grants,
-                // Signing stays possible after a credential read; taint or an untrusted repo turns it off.
                 allow_gpg_signing: !tainted
                     && policy::cwd_is_untrusted_repo(cwd.to_str(), &resolved.policy).is_none(),
                 allow_all_net: allow_net,
@@ -2008,8 +2007,6 @@ fn real_main() -> Result<ExitCode> {
             dry_run,
         } => {
             let resolved_token = token.or_else(|| std::env::var("AGENT_TAINT_TOKEN").ok());
-            // Write synced fleet policy to sibling `fleet-policy.json` by default so local
-            // `policy.json` allowlists/overrides are layered additively instead of clobbered.
             let sync_target = if explicit_policy {
                 policy_path
             } else {
@@ -2078,13 +2075,6 @@ fn expand_tilde_pathbuf(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-/// Resolve whether an allowlist CLI action targets a per-project `repo_profile` or global policy:
-/// - `--global` -> `None` (explicit global)
-/// - `--project <dir>` -> `Some(canonical(<dir>))` (expanding leading `~/`)
-/// - Otherwise inspect `cwd`:
-///   1. Longest matching existing `repo_profiles` entry in `pol`
-///   2. Nearest ancestor containing `.git`
-///   3. Otherwise `None` (global)
 fn detect_project_scope(
     pol: &Policy,
     cwd: Option<&Path>,
@@ -2221,8 +2211,6 @@ fn format_age(ts_unix: u64, now: u64) -> String {
     }
 }
 
-/// True when this process already runs under a seccomp filter (`Seccomp: 2` in
-/// `/proc/self/status`), i.e. it was started from inside `agent-taint supervise`.
 fn already_seccomp_filtered() -> bool {
     fs::read_to_string("/proc/self/status")
         .map(|s| seccomp_mode_is_filter(&s))
@@ -2369,31 +2357,25 @@ mod tests {
         pol.repo_profiles
             .insert(ws_canon.clone(), RepoProfile::default());
 
-        // 1. Existing parent repo_profile wins over nested .git dir
         assert_eq!(
             detect_project_scope(&pol, Some(&nested_sub), false, None).as_deref(),
             Some(ws_canon.as_str())
         );
 
-        // 2. Standalone git repo without profile detects .git root
         assert_eq!(
             detect_project_scope(&pol, Some(&standalone_sub), false, None).as_deref(),
             Some(standalone_canon.as_str())
         );
 
-        // 3. Explicit --global overrides repo detection
         assert_eq!(detect_project_scope(&pol, Some(&standalone_sub), true, None), None);
 
-        // 4. Explicit --project overrides cwd
         assert_eq!(
             detect_project_scope(&pol, Some(&plain), false, Some(&standalone)).as_deref(),
             Some(standalone_canon.as_str())
         );
 
-        // 5. Plain non-repo directory falls back to global (None)
         assert_eq!(detect_project_scope(&pol, Some(&plain), false, None), None);
 
-        // 6. Quoted tilde `--project "~/sub"` expands against trusted home directory
         if let Ok(home) = crate::state::trusted_home_dir() {
             let tilde_proj = PathBuf::from("~/nonexistent-taint-proj-check");
             let expected = home

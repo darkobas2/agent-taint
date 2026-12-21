@@ -1,7 +1,5 @@
 use std::io::IsTerminal;
 
-/// Minimal zero-dependency ANSI terminal styling helper.
-/// Automatically disables color when stdout is not a TTY or `NO_COLOR` is set.
 #[derive(Clone, Copy)]
 pub struct Style {
     color: bool,

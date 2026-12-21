@@ -5,13 +5,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 
 use anyhow::{Context, Result, bail};
 
-/// Map value stored in BPF hash maps:
-/// - `1` = allow all ports to this IP (allowlisted host)
-/// - `2` = allow port 53 only (DNS resolver from /etc/resolv.conf)
 pub const ALLOW_ALL_PORTS: u8 = 1;
 pub const ALLOW_DNS_ONLY: u8 = 2;
 
-/// Resolved per-host IP allowlist ready to be loaded into Linux cgroup v2 eBPF socket filters.
 #[derive(Debug, Clone, Default)]
 pub struct EgressAllowlist {
     pub hosts: Vec<String>,
@@ -25,7 +21,6 @@ pub struct EgressAllowlist {
     pub dns_v6: BTreeSet<Ipv6Addr>,
 }
 
-/// Normalize a host/URL entry (e.g. `https://api.github.com:443/foo` -> `api.github.com`).
 pub fn normalize_host_entry(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     if s.is_empty() {
@@ -36,15 +31,12 @@ pub fn normalize_host_entry(raw: &str) -> Option<String> {
     } else if let Some(rest) = s.strip_prefix("http://") {
         s = rest;
     }
-    // Strip path/query/fragment
     if let Some(idx) = s.find(['/', '?', '#']) {
         s = &s[..idx];
     }
-    // Strip userinfo if present
     if let Some(idx) = s.rfind('@') {
         s = &s[idx + 1..];
     }
-    // Handle bracketed IPv6 `[::1]:443`
     if let Some(rest) = s.strip_prefix('[')
         && let Some(end) = rest.find(']')
     {
@@ -55,7 +47,6 @@ pub fn normalize_host_entry(raw: &str) -> Option<String> {
             Some(host.to_ascii_lowercase())
         };
     }
-    // Strip :port for IPv4 or hostname (only if there is a single colon, so raw IPv6 isn't mangled)
     if s.matches(':').count() == 1
         && let Some((h, _port)) = s.split_once(':')
     {
@@ -82,9 +73,6 @@ fn is_cloud_imds_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Return true if a DNS-resolved IP for a non-literal hostname is disallowed (link-local/cloud IMDS
-/// `169.254.0.0/16`, `100.100.100.200`, `fe80::/10`, `fd00:ec2::254`, unspecified `0.0.0.0`/`::`, or
-/// loopback for non-`localhost` hostnames, including IPv4-mapped IPv6 equivalents).
 pub fn is_disallowed_resolved_hostname_ip(ip: IpAddr, host: &str) -> bool {
     let is_localhost_name = host.eq_ignore_ascii_case("localhost");
     match ip {
@@ -113,7 +101,6 @@ pub fn is_disallowed_resolved_hostname_ip(ip: IpAddr, host: &str) -> bool {
     }
 }
 
-/// Parse `nameserver <ip>` lines from `/etc/resolv.conf` content.
 pub fn parse_resolv_conf(contents: &str) -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv6Addr>) {
     let mut v4 = BTreeSet::new();
     let mut v6 = BTreeSet::new();
@@ -123,7 +110,6 @@ pub fn parse_resolv_conf(contents: &str) -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv6Ad
         if parts.next() == Some("nameserver")
             && let Some(addr_str) = parts.next()
         {
-            // Strip IPv6 zone id like fe80::1%eth0
             let clean = addr_str.split('%').next().unwrap_or(addr_str);
             if let Ok(ip) = clean.parse::<IpAddr>() {
                 match ip {
@@ -141,9 +127,6 @@ pub fn parse_resolv_conf(contents: &str) -> (BTreeSet<Ipv4Addr>, BTreeSet<Ipv6Ad
 }
 
 impl EgressAllowlist {
-    /// Resolve a list of hostnames or literal IPs into concrete IPv4/IPv6 addresses,
-    /// filtering out link-local/IMDS and rebinding loopback results on non-literal hostnames,
-    /// plus `/etc/resolv.conf` nameservers (restricted to port 53).
     pub fn resolve(raw_hosts: &[String]) -> Result<Self> {
         let mut out = Self::default();
         for raw in raw_hosts {
@@ -208,7 +191,6 @@ impl EgressAllowlist {
                     continue;
                 }
                 out.dns_v4.insert(ip4);
-                // Also allow dual-stack IPv4-mapped IPv6 DNS sockets
                 out.dns_v6.insert(ip4.to_ipv6_mapped());
             }
             for ip6 in dns_v6 {
@@ -248,7 +230,6 @@ impl EgressAllowlist {
         match ip {
             IpAddr::V4(ip4) => {
                 self.ipv4.insert(ip4);
-                // Dual-stack AF_INET6 sockets connect to IPv4 peers using ::ffff:a.b.c.d
                 self.ipv6.insert(ip4.to_ipv6_mapped());
             }
             IpAddr::V6(ip6) => {
@@ -260,7 +241,6 @@ impl EgressAllowlist {
         }
     }
 
-    /// Human-readable summary for `--print` dry-run output.
     pub fn describe(&self) -> String {
         let mut lines = Vec::new();
         lines.push(format!(
@@ -290,7 +270,6 @@ impl EgressAllowlist {
     }
 }
 
-/// Raw eBPF instruction (`struct bpf_insn` in `<linux/bpf.h>`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BpfInsn {
@@ -315,7 +294,6 @@ impl BpfInsn {
     }
 }
 
-// eBPF instruction opcodes (from <linux/bpf_common.h> & <linux/bpf.h>)
 const BPF_LD: u8 = 0x00;
 const BPF_LDX: u8 = 0x01;
 const BPF_STX: u8 = 0x03;
@@ -346,7 +324,6 @@ const BPF_EXIT: u8 = 0x90;
 const BPF_PSEUDO_MAP_FD: u8 = 1;
 const BPF_FUNC_MAP_LOOKUP_ELEM: i32 = 1;
 
-// struct bpf_sock_addr field offsets (verified against <linux/bpf.h>)
 const SOCK_ADDR_USER_IP4: i16 = 4;
 const SOCK_ADDR_USER_IP6_0: i16 = 8;
 const SOCK_ADDR_USER_IP6_1: i16 = 12;
@@ -355,12 +332,10 @@ const SOCK_ADDR_USER_IP6_3: i16 = 20;
 const SOCK_ADDR_USER_PORT: i16 = 24;
 const SOCK_ADDR_TYPE: i16 = 32;
 
-// struct bpf_sock field offsets (verified against <linux/bpf.h>)
 const SOCK_FAMILY: i16 = 4;
 const SOCK_TYPE: i16 = 8;
 const SOCK_PROTOCOL: i16 = 12;
 
-// Linux socket constants
 const LINUX_AF_INET: i32 = 2;
 const LINUX_AF_INET6: i32 = 10;
 const LINUX_AF_PACKET: i32 = 17;
@@ -369,7 +344,6 @@ const LINUX_SOCK_DGRAM: i32 = 2;
 const LINUX_IPPROTO_TCP: i32 = 6;
 const LINUX_IPPROTO_UDP: i32 = 17;
 
-// Registers
 const R0: u8 = 0;
 const R1: u8 = 1;
 const R2: u8 = 2;
@@ -431,12 +405,6 @@ fn ld_map_fd(dst: u8, map_fd: i32) -> [BpfInsn; 2] {
     ]
 }
 
-/// Build the `BPF_PROG_TYPE_CGROUP_SOCK` (`BPF_CGROUP_INET_SOCK_CREATE`) program.
-///
-/// Blocks any `AF_PACKET` socket and any `AF_INET` / `AF_INET6` socket that is not
-/// `(SOCK_STREAM, IPPROTO_TCP)` or `(SOCK_DGRAM, IPPROTO_UDP)` — preventing bypass of
-/// `CONNECT`/`SENDMSG` hooks via unprivileged `IPPROTO_ICMP`/`ICMPV6` ping sockets,
-/// `IPPROTO_SCTP`, or `SOCK_RAW`!
 pub fn build_sock_create_prog() -> Vec<BpfInsn> {
     // Instruction layout (indices 0..15):
     //  0: r2 = *(u32 *)(r1 + 4)          // ctx->family
@@ -475,16 +443,6 @@ pub fn build_sock_create_prog() -> Vec<BpfInsn> {
     ]
 }
 
-/// Build the eBPF program for `BPF_CGROUP_INET4_CONNECT` and `BPF_CGROUP_UDP4_SENDMSG`.
-///
-/// Logic:
-/// 1. Allow `127.0.0.0/8` loopback on non-53 ports, and UDP (`SOCK_DGRAM`) only on port 53
-///    (blocking TCP `:53` DNS exfiltration bypass to `127.0.0.53:53` / `127.0.0.1:53`).
-/// 2. Look up `ctx->user_ip4` in the IPv4 `BPF_MAP_TYPE_HASH` (`map_fd`).
-/// 3. If found and value == `ALLOW_ALL_PORTS` (1), return 1 (allow).
-/// 4. If found and value == `ALLOW_DNS_ONLY` (2), `ctx->user_port == htons(53)`, and
-///    `ctx->type == SOCK_DGRAM` (UDP only; TCP `:53` is denied), return 1 (allow).
-/// 5. Otherwise return 0 (deny with `EPERM`).
 pub fn build_ipv4_egress_prog(map_fd: i32) -> Vec<BpfInsn> {
     let loopback_mask = u32::from_ne_bytes([0xff, 0, 0, 0]) as i32;
     let loopback_net = u32::from_ne_bytes([127, 0, 0, 0]) as i32;
@@ -595,7 +553,6 @@ pub fn build_ipv6_egress_prog(map_fd: i32) -> Vec<BpfInsn> {
     ]
 }
 
-/// Diagnostic snapshot returned by `agent-taint ebpf check`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct EbpfDiagnostics {
     pub supported_os: bool,
@@ -727,7 +684,6 @@ pub mod linux {
         unsafe { libc::syscall(libc::SYS_bpf, cmd, attr, size) }
     }
 
-    /// Attempt to obtain a delegated Linux 6.9+ BPF token FD from `AGENT_TAINT_BPFFS` or `/sys/fs/bpf`.
     fn try_create_bpf_token() -> Option<RawFd> {
         let bpffs_path = std::env::var("AGENT_TAINT_BPFFS")
             .ok()
@@ -974,7 +930,6 @@ pub mod linux {
         }
     }
 
-    /// Find a writable cgroup v2 directory where we can create a transient child cgroup.
     pub fn find_writable_cgroup_parent() -> Option<PathBuf> {
         let root = Path::new("/sys/fs/cgroup");
         if !root.join("cgroup.controllers").exists() {
@@ -1011,7 +966,6 @@ pub mod linux {
         None
     }
 
-    /// Probe kernel, cgroup v2, BPF token delegation (Linux 6.9+), and CAP_BPF/CAP_NET_ADMIN readiness.
     pub fn check_support() -> EbpfDiagnostics {
         let cgroup_v2_mounted = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
         let writable_cgroup_parent = find_writable_cgroup_parent()
@@ -1062,8 +1016,6 @@ pub mod linux {
         }
     }
 
-    /// RAII guard that owns a transient cgroup v2 directory with attached eBPF egress filters
-    /// and a background DNS TTL refresher thread for rotating CDN IPs.
     pub struct CgroupEgressGuard {
         cgroup_dir: PathBuf,
         cgroup_fd: File,
@@ -1160,7 +1112,6 @@ pub mod linux {
                 refresh_thread: None,
             };
 
-            // Insert DNS resolvers first (port 53 only), then allowlisted hosts (all ports)
             for ip4 in &allowlist.dns_v4 {
                 map_update_elem(guard.map_v4_fd, &ip4.octets(), ALLOW_DNS_ONLY)?;
             }
@@ -1180,7 +1131,6 @@ pub mod linux {
 
             let cg_raw = guard.cgroup_fd.as_raw_fd();
 
-            // 1. Attach BPF_CGROUP_INET_SOCK_CREATE to block non-TCP/UDP protocols (ICMP ping, SCTP, SOCK_RAW).
             let sock_prog_fd = load_cgroup_prog(
                 "taint_sc",
                 BPF_PROG_TYPE_CGROUP_SOCK,
@@ -1194,7 +1144,6 @@ pub mod linux {
             }
             guard.attached.push((sock_prog_fd, BPF_CGROUP_INET_SOCK_CREATE));
 
-            // 2. Attach IPv4/IPv6 TCP connect + UDP sendmsg per-destination filters.
             for (name, attach_type, insns) in [
                 ("taint_c4", BPF_CGROUP_INET4_CONNECT, &v4_insns),
                 ("taint_u4", BPF_CGROUP_UDP4_SENDMSG, &v4_insns),
@@ -1215,8 +1164,6 @@ pub mod linux {
                 guard.attached.push((prog_fd, attach_type));
             }
 
-            // Spawn background DNS refresher for non-literal external hostnames:
-            // filters out rebinding loopback/IMDS records and deletes stale rotated CDN IPs via BPF_MAP_DELETE_ELEM.
             let refresh_hosts: Vec<String> = allowlist
                 .hosts
                 .iter()
@@ -1330,12 +1277,10 @@ pub mod linux {
             Ok(guard)
         }
 
-        /// Raw file descriptor of `<cgroup>/cgroup.procs` for race-free enrollment in `pre_exec`.
         pub fn procs_raw_fd(&self) -> RawFd {
             self.procs_fd.as_raw_fd()
         }
 
-        /// Move the calling process into the guarded cgroup (safe to call in `CommandExt::pre_exec`).
         pub fn enroll_self_fd(procs_fd: RawFd) -> std::io::Result<()> {
             let buf = b"0\n";
             let written = unsafe {
@@ -1453,7 +1398,6 @@ nameserver fe80::1%eth0
         assert!(desc.contains("1.1.1.1"));
         assert!(desc.contains("skipped wildcards"));
 
-        // Non-literal external hostnames must filter out IMDS (including Alibaba 100.100.100.200), link-local, and loopback
         for bad in [
             "169.254.169.254".parse::<IpAddr>().unwrap(),
             "100.100.100.200".parse().unwrap(),
@@ -1470,16 +1414,13 @@ nameserver fe80::1%eth0
             "93.184.216.34".parse().unwrap(),
             "api.example.com"
         ));
-        // Tailscale CGNAT (100.64.0.0/10 excluding Alibaba IMDS) remains allowed
         assert!(!is_disallowed_resolved_hostname_ip(
             "100.64.1.2".parse().unwrap(),
             "api.example.com"
         ));
-        // Literal Alibaba IMDS must also be refused by EgressAllowlist::resolve
         assert!(EgressAllowlist::resolve(&["100.100.100.200".into()]).is_err());
     }
 
-    /// Verify all jump targets in a BPF program land strictly in bounds and every path exits.
     fn assert_valid_bpf_control_flow(insns: &[BpfInsn]) {
         assert!(!insns.is_empty());
         assert_eq!(insns.last().unwrap().code, BPF_JMP | BPF_EXIT);
@@ -1505,8 +1446,6 @@ nameserver fe80::1%eth0
         }
     }
 
-    /// Minimal pure-Rust BPF interpreter for verifying `build_sock_create_prog`, `build_ipv4_egress_prog`,
-    /// and `build_ipv6_egress_prog` semantics across all socket types and map values.
     fn eval_bpf_prog(insns: &[BpfInsn], ctx: &[u8], map_lookup: Option<u8>) -> u64 {
         let mut regs = [0u64; 11];
         let mut stack = [0u8; 64];
@@ -1582,7 +1521,6 @@ nameserver fe80::1%eth0
 
     #[test]
     fn sock_create_ipv4_and_ipv6_bpf_programs_have_valid_jumps_and_exact_semantics() {
-        // 1. Verify BPF_CGROUP_INET_SOCK_CREATE program blocks ICMP/ICMPv6/SCTP/SOCK_RAW/AF_PACKET
         let sc = build_sock_create_prog();
         assert_eq!(sc.len(), 16);
         assert_valid_bpf_control_flow(&sc);
@@ -1593,20 +1531,17 @@ nameserver fe80::1%eth0
             b[12..16].copy_from_slice(&proto.to_ne_bytes());
             b
         };
-        // Allowed: AF_INET/AF_INET6 TCP & UDP, plus AF_UNIX (1)
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(2, 1, 6), None), 1);
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(2, 2, 17), None), 1);
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(10, 1, 6), None), 1);
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(10, 2, 17), None), 1);
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(1, 1, 0), None), 1);
-        // Blocked: ICMP ping (proto=1), ICMPv6 ping (proto=58), SCTP (proto=132), SOCK_RAW (ty=3, even with proto=6!), AF_PACKET (17)
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(2, 2, 1), None), 0);
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(10, 2, 58), None), 0);
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(2, 1, 132), None), 0);
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(2, 3, 6), None), 0);
         assert_eq!(eval_bpf_prog(&sc, &mk_sock(17, 3, 6), None), 0);
 
-        // 2. Verify IPv4 program checks R3 == ALLOW_DNS_ONLY and blocks TCP :53 on both loopback and DNS resolvers
         let v4 = build_ipv4_egress_prog(42);
         assert_eq!(v4.len(), 25);
         assert_valid_bpf_control_flow(&v4);
@@ -1622,7 +1557,6 @@ nameserver fe80::1%eth0
             eval_bpf_prog(&v4, &mk_v4_ctx([127, 0, 0, 1], 8080, LINUX_SOCK_STREAM as u32), None),
             1
         );
-        // Loopback DNS: UDP :53 allowed, TCP :53 DENIED (prevents dig +tcp @127.0.0.53 bypass)
         assert_eq!(
             eval_bpf_prog(&v4, &mk_v4_ctx([127, 0, 0, 53], 53, LINUX_SOCK_DGRAM as u32), None),
             1
@@ -1639,7 +1573,6 @@ nameserver fe80::1%eth0
             ),
             1
         );
-        // ALLOW_DNS_ONLY: UDP :53 allowed, TCP :53 DENIED, port 443 DENIED
         assert_eq!(
             eval_bpf_prog(
                 &v4,
@@ -1664,7 +1597,6 @@ nameserver fe80::1%eth0
             ),
             0
         );
-        // Unexpected map value `0` on port 53 MUST be denied (R3 == ALLOW_DNS_ONLY check!)
         assert_eq!(
             eval_bpf_prog(
                 &v4,
@@ -1682,7 +1614,6 @@ nameserver fe80::1%eth0
             0
         );
 
-        // 3. Verify IPv6 program checks R3 == ALLOW_DNS_ONLY and blocks TCP :53 on ::1 and DNS resolvers
         let v6 = build_ipv6_egress_prog(99);
         assert_eq!(v6.len(), 32);
         assert_valid_bpf_control_flow(&v6);

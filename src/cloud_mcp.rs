@@ -100,8 +100,6 @@ fn is_loopback_http_url(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
-/// Normalize and validate the control-plane MCP endpoint URL.
-/// Requires `https://` except for explicit loopback (`http://127.0.0.1`, `http://localhost`, `http://[::1]`).
 pub fn resolve_mcp_endpoint_url(raw_server: &str) -> Result<String> {
     let trimmed = raw_server.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -372,7 +370,6 @@ fn resolve_bearer_token(
     allow_file_key: bool,
     policy_path: &Path,
 ) -> Result<String> {
-    // 1. Fast-path: systemd `LoadCredentialEncrypted=admin_token:...` ephemeral tmpfs
     if let Ok(cred_dir) = std::env::var("CREDENTIALS_DIRECTORY")
         && !cred_dir.trim().is_empty()
     {
@@ -384,12 +381,10 @@ fn resolve_bearer_token(
         }
     }
 
-    // 2. Explicit encrypted `--cred-file <path>` via `systemd-creds decrypt --user`
     if let Some(src) = cred_file {
         return decrypt_systemd_cred_file(src);
     }
 
-    // 3. Explicit `--token-file` requires `--allow-file-key` (plaintext files are refused by default)
     if let Some(path) = token_file {
         if !allow_file_key {
             bail!(
@@ -402,21 +397,18 @@ fn resolve_bearer_token(
         return validate_bearer_token(&raw, &path.display().to_string());
     }
 
-    // 4. Explicit `--token-env <VAR>`
     if let Some(var) = token_env.map(str::trim).filter(|s| !s.is_empty()) {
         let raw = std::env::var(var)
             .with_context(|| format!("environment variable `{var}` is not set"))?;
         return validate_bearer_token(&raw, &format!("${var}"));
     }
 
-    // 5. Default encrypted `systemd-creds` file `~/.config/agent-taint/admin.token.cred`
     let config_dir = config_dir_for_policy(policy_path);
     let default_cred = admin_cred_path(&config_dir);
     if default_cred.is_file() {
         return decrypt_systemd_cred_file(&default_cred);
     }
 
-    // 6. Standard environment variables (e.g. CI or ephemeral shell export)
     for var in DEFAULT_TOKEN_ENV_VARS {
         if let Ok(val) = std::env::var(var)
             && !val.trim().is_empty()
@@ -425,7 +417,6 @@ fn resolve_bearer_token(
         }
     }
 
-    // 7. OS keyring lookup (macOS Keychain or Linux libsecret `secret-tool`)
     if cfg!(target_os = "macos")
         && (Path::new("/usr/bin/security").exists() || command_exists("security"))
     {
@@ -467,7 +458,6 @@ fn resolve_bearer_token(
         }
     }
 
-    // 8. Legacy plaintext file check: refuse unless `--allow-file-key` was passed
     let default_file = admin_file_token_path(&config_dir);
     if default_file.is_file() {
         if !allow_file_key {
@@ -515,7 +505,6 @@ fn tool_blocked_result(id: Value, message: impl Into<String>) -> Value {
     })
 }
 
-/// Filter `tools/list` response in `--read-only` mode so only `READONLY_TAINTD_MCP_TOOLS` are advertised.
 pub fn filter_readonly_tools_list(mut resp: Value) -> Value {
     if let Value::Array(arr) = resp {
         return Value::Array(arr.into_iter().map(filter_readonly_tools_list).collect());
@@ -534,9 +523,6 @@ pub fn filter_readonly_tools_list(mut resp: Value) -> Value {
     resp
 }
 
-/// Evaluate local defense-in-depth restrictions before forwarding a JSON-RPC message to `agent-taint-cloud`.
-/// Blocks mutating control-plane tools when `read_only` is enabled, when `cwd` is inside an `untrusted_repo`,
-/// or when an explicit `session_id` is tainted or `secrets_accessed`.
 pub fn check_local_cloud_mcp_guard(
     msg: &Value,
     read_only: bool,
@@ -742,7 +728,6 @@ fn print_harness_config_snippet(
     Ok(())
 }
 
-/// Run the `agent-taint cloud-mcp` stdio-to-HTTPS JSON-RPC 2.0 MCP bridge.
 pub fn run_cloud_mcp(
     opts: CloudMcpOptions,
     state_dir: &Path,
@@ -963,7 +948,6 @@ mod tests {
             ..Policy::default()
         };
 
-        // 1. Read-only tool allowed even when tainted, read_only=true, and inside untrusted repo
         assert!(
             check_local_cloud_mcp_guard(
                 &read_call,
@@ -976,11 +960,9 @@ mod tests {
             .is_none()
         );
 
-        // 2. Mutating tool blocked by --read-only
         let ro_err = check_local_cloud_mcp_guard(&write_call, true, &tmp, None, None, &pol).unwrap();
         assert_eq!(ro_err["result"]["isError"], true);
 
-        // 3. Mutating tool blocked by tainted session
         let taint_err = check_local_cloud_mcp_guard(
             &write_call,
             false,
@@ -992,7 +974,6 @@ mod tests {
         .unwrap();
         assert_eq!(taint_err["result"]["isError"], true);
 
-        // 4. Mutating tool blocked by untrusted repo cwd
         let repo_err = check_local_cloud_mcp_guard(
             &write_call,
             false,
@@ -1004,7 +985,6 @@ mod tests {
         .unwrap();
         assert_eq!(repo_err["result"]["isError"], true);
 
-        // 5. filter_readonly_tools_list strips mutating tools
         let full_list = json!({
             "jsonrpc": "2.0",
             "id": 9,
@@ -1085,7 +1065,6 @@ mod tests {
         let plain_file = admin_file_token_path(&tmp);
         fs::write(&plain_file, "plaintext-tok\n").unwrap();
 
-        // Plaintext `admin.token` and `--token-file` must be refused without `--allow-file-key`
         let err_default = resolve_bearer_token(None, None, None, false, &pol_path).unwrap_err();
         assert!(
             err_default.to_string().contains("refusing plaintext token file"),
@@ -1100,14 +1079,12 @@ mod tests {
             "unexpected error: {err_explicit}"
         );
 
-        // Allowed only when `--allow-file-key` is explicitly set
         assert_eq!(
             resolve_bearer_token(None, None, Some(&plain_file), true, &pol_path).unwrap(),
             "plaintext-tok"
         );
         fs::remove_file(&plain_file).unwrap();
 
-        // If `systemd-creds --user` is available on this host, verify full encrypted `.cred` round-trip!
         if let Ok(KeyBackend::SystemdCreds) = detect_key_backend(false) {
             let (backend, loc) =
                 store_cloud_mcp_token("at_systemd_encrypted_tok_123", None, false, &pol_path)

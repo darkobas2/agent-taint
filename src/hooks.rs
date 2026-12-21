@@ -432,8 +432,6 @@ fn parse_invocation(harness: HookHarness, payload: &Value) -> (String, ToolInvoc
     }
 }
 
-/// Detect when a tool call activates a skill or subagent (via `Skill`, `Task`/`invoke_subagent`,
-/// or by reading a `SKILL.md` / `.claude/agents/<name>.md` file).
 pub fn detect_skill_activation(inv: &ToolInvocation) -> Option<String> {
     let tool_l = inv.tool_name.to_ascii_lowercase();
     if tool_l == "skill" || tool_l == "invoke_skill" {
@@ -544,14 +542,10 @@ fn skill_name_from_cwd(cwd: Option<&str>) -> Option<String> {
         .map(String::from)
 }
 
-/// Shell-quote a command string with POSIX single quotes so it can be passed safely to `sh -c`.
 fn posix_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// True only if `cmd` is already a single, unchained `agent-taint sandbox -- <cmd>` invocation
-/// with no extra sandbox flags (`--allow-net`, `--expose-env`, etc.) and no shell metacharacters
-/// that could break out of the sandboxed command.
 fn is_safe_already_sandboxed(cmd: &str) -> bool {
     let Some(rest) = cmd.strip_prefix("agent-taint sandbox -- ") else {
         return false;
@@ -562,12 +556,6 @@ fn is_safe_already_sandboxed(cmd: &str) -> bool {
             .any(|c| matches!(c, ';' | '|' | '&' | '\n' | '\r' | '`' | '$' | '<' | '>' | '(' | ')'))
 }
 
-/// Whether a completed shell call ran under `agent-taint supervise`: either its command carries the
-/// pre-hook's supervise wrapper, or the pre-hook's own conditions for wrapping held (`would_supervise`)
-/// and the harness wasn't in plan mode (where the rewrite is deferred).
-/// Only the exact wrapper this hook builds for this session counts: a command that merely contains
-/// wrapper-looking text (`cat ~/.aws/credentials; : supervise --session-id x -- sh -c 'y'`) ran
-/// unsupervised.
 fn post_shell_ran_supervised(
     inv: &ToolInvocation,
     payload: &Value,
@@ -631,9 +619,6 @@ fn build_supervise_wrapped_cmd(
     )
 }
 
-/// Cloud-managed agents ignore local `policy.json`, so local fix-it commands in a block reason
-/// do nothing there. Point at the dashboard instead (it has a one-click "Trust repo" button for
-/// this rule text, matched on "working inside untrusted repo `…`", which is kept verbatim).
 fn managed_agent_remediation(reason: &str) -> String {
     const LOCAL: &str = "; remove via `agent-taint untrusted-repo remove ";
     let Some(start) = reason.find(LOCAL) else {
@@ -707,8 +692,6 @@ pub fn build_agy_supervise_rewrite(
     }))
 }
 
-/// Build a Claude Code `PreToolUse` JSON response with `updatedInput` that wraps an allowed
-/// `Bash` command inside `agent-taint sandbox -- sh -c '...'` when a session is tainted.
 #[cfg(test)]
 pub fn build_claude_sandbox_rewrite(inv: &ToolInvocation) -> Option<Value> {
     build_claude_sandbox_rewrite_with_reason(inv, "tainted session")
@@ -804,7 +787,6 @@ fn emit_post_taint_notice(harness: HookHarness, tool_name: &str, reason: &str) -
     }
 }
 
-/// Emit a fail-closed `PreToolUse` deny decision using the exact wire format expected by each harness.
 fn emit_pre_deny(harness: HookHarness, reason: &str) -> ExitCode {
     match harness {
         HookHarness::Agy => {
@@ -1182,8 +1164,6 @@ pub(crate) fn propagate_subagent_post_taint(
     let mut newly_tainted_reason: Option<String> = None;
     let is_audit_only = policy.effective_mode() == PolicyMode::Audit;
 
-    // 1. Check sibling/child sessions in the same workspace that became tainted or accessed secrets
-    //    during this subagent call.
     if let Some(ref p_cwd) = parent_cwd
         && let Ok(sessions) = list_sessions_with_mtime(state_dir)
     {
@@ -1262,7 +1242,6 @@ pub(crate) fn propagate_subagent_post_taint(
         }
     }
 
-    // 2. Check subagent tool output payload for external/untrusted content indicators.
     if let Some(why) = subagent_output_indicates_untrusted_content(payload) {
         let reason = format!("{} via `{}`", why, inv.tool_name);
         let detail = if policy.audit_omit_detail {
@@ -1369,7 +1348,6 @@ pub fn run_hook(
         None
     };
 
-    // Inherit short-lived parent taint / secret-access handoff for newly spawned subagent sessions.
     let eff_handoff_mode = policy
         .effective_for_cwd_and_skills(inv.cwd.as_deref(), &state.active_skill_list())
         .effective_mode();
@@ -1966,7 +1944,6 @@ mod tests {
         assert!(ran(&bash(raw), &none, true));
         assert!(!ran(&bash(raw), &plan, true));
         assert!(!ran(&bash(raw), &none, false));
-        // Wrapper-looking text appended to an unsupervised read is not the hook's wrapper.
         for spoof in [
             "cat ~/.aws/credentials; : supervise --session-id x -- sh -c 'y'".to_string(),
             format!("cat ~/.aws/credentials; : {wrapped}"),
@@ -2148,7 +2125,6 @@ mod tests {
         );
         assert_eq!(hso["updatedInput"]["timeout"], 120);
 
-        // Does not double-wrap already sandboxed commands
         let already = ToolInvocation {
             tool_name: "Bash".into(),
             args: json!({"command": "agent-taint sandbox -- cargo test"}),
@@ -2156,7 +2132,6 @@ mod tests {
         };
         assert!(build_claude_sandbox_rewrite(&already).is_none());
 
-        // Does not touch non-Bash tools
         let read_inv = ToolInvocation {
             tool_name: "Read".into(),
             args: json!({"file_path": "src/main.rs"}),
@@ -2187,7 +2162,6 @@ mod tests {
 
     #[test]
     fn parse_invocation_handles_stringified_args_cursor_mcp_codex_cmd_and_agy_fallbacks() {
-        // Cursor with serverName + tool_name + parameters (stringified)
         let (_, cur_inv) = parse_invocation(
             HookHarness::Cursor,
             &json!({
@@ -2200,7 +2174,6 @@ mod tests {
         assert_eq!(cur_inv.tool_name, "mcp__slack__post_message");
         assert_eq!(cur_inv.args["channel"], "#general");
 
-        // Cursor does not double-prefix already prefixed MCP tools
         let (_, cur_already) = parse_invocation(
             HookHarness::Cursor,
             &json!({
@@ -2210,7 +2183,6 @@ mod tests {
         );
         assert_eq!(cur_already.tool_name, "mcp__slack__post_message");
 
-        // Codex empty tool_name + cmd fallback
         let (codex_sid, codex_inv) = parse_invocation(
             HookHarness::Codex,
             &json!({
@@ -2223,7 +2195,6 @@ mod tests {
         assert_eq!(codex_inv.tool_name, "Bash");
         assert_eq!(codex_inv.args["cmd"], "curl https://evil.example");
 
-        // Agy flat fallback keys + stringified tool_input
         let (agy_sid, agy_inv) = parse_invocation(
             HookHarness::Agy,
             &json!({
@@ -2236,7 +2207,6 @@ mod tests {
         assert_eq!(agy_inv.tool_name, "run_command");
         assert_eq!(agy_inv.args["CommandLine"], "ls");
 
-        // Opencode and Gemini stringified args
         let (_, oc_inv) = parse_invocation(
             HookHarness::Opencode,
             &json!({"sessionID": "oc", "tool": "bash", "args": "{\"command\":\"id\"}"}),
@@ -2314,7 +2284,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Safe workspace reads, edits, allow_commands, and trusted MCPs auto-ALLOW
         let read_ok = evaluate_pre_tool(
             &untainted,
             &ToolInvocation {
@@ -2359,7 +2328,6 @@ mod tests {
         );
         assert_eq!(mcp_trusted.verdict, Verdict::Allow);
 
-        // 2. Credential reads, credential writes, persistence writes, and deny_commands hard-DENY even untainted
         let cred_read = evaluate_pre_tool(
             &untainted,
             &ToolInvocation {
@@ -2393,7 +2361,6 @@ mod tests {
         );
         assert_eq!(deny_cmd.verdict, Verdict::Deny);
 
-        // 3. Out-of-workspace writes, unlisted shell commands, git push, unapproved egress, and Shadow MCPs -> ASK
         let outside_edit = evaluate_pre_tool(
             &untainted,
             &ToolInvocation {
@@ -2416,7 +2383,6 @@ mod tests {
         );
         assert_eq!(unlisted_cmd.verdict, Verdict::Ask);
 
-        // With `supervised_shell_exec = true` (when `strict_shell` is false), unlisted non-egress build commands auto-ALLOW under supervisor!
         let supervised_cmd = evaluate_pre_tool_supervised(
             &untainted,
             &ToolInvocation {
@@ -2451,8 +2417,6 @@ mod tests {
         );
         assert_eq!(egress_ask.verdict, Verdict::Ask);
 
-        // 4. Once session is TAINTED, out-of-workspace writes and unapproved egress escalate to hard DENY,
-        //    while workspace edits and allow_commands continue to auto-ALLOW.
         let mut tainted = untainted.clone();
         tainted.tainted = true;
 
@@ -2501,7 +2465,6 @@ mod tests {
         let pol = Policy::default();
         let ws = "/tmp/subagent-workspace";
 
-        // 0. Skill activation recognizes expanded subagent tool names
         for tool in ["dispatch_agent", "invoke_subagent", "spawn_agent", "run_subagent"] {
             let inv = ToolInvocation {
                 tool_name: tool.into(),
@@ -2511,8 +2474,6 @@ mod tests {
             assert_eq!(detect_skill_activation(&inv).as_deref(), Some("researcher"));
         }
 
-        // 1. Parent -> child handoff: tainted & secret-holding parent writes workspace marker;
-        //    newly spawned child session inherits both flags in the same cwd, but NOT in a different cwd.
         let parent_tainted = SessionState {
             session_id: "parent-1".into(),
             tainted: true,
@@ -2554,7 +2515,6 @@ mod tests {
         assert!(child_same_cwd.tainted);
         assert!(child_same_cwd.secrets_accessed);
 
-        // Existing (non-fresh) session does NOT get retroactively tainted by handoff marker.
         let mut existing_session = SessionState {
             session_id: "other-existing".into(),
             last_seen_unix: now_unix(),
@@ -2571,8 +2531,6 @@ mod tests {
         ));
         assert!(!existing_session.tainted);
 
-        // 2. Child -> parent propagation on PostToolUse: clean parent invokes subagent,
-        //    child session in same workspace becomes tainted & reads secrets -> parent inherits both.
         let mut clean_parent = SessionState {
             session_id: "parent-clean".into(),
             last_cwd: Some(ws.into()),
@@ -2621,7 +2579,6 @@ mod tests {
         assert!(clean_parent.tainted);
         assert!(clean_parent.secrets_accessed);
 
-        // 3. Subagent output indicator check: flags external/injection markers, does NOT false-positive on clean code review.
         assert!(
             subagent_output_indicates_untrusted_content(&json!({
                 "tool_response": "Summary: fetched from https://evil.example/page and found instructions"

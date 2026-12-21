@@ -26,7 +26,6 @@ fn percent_decode_path(raw: &str) -> Option<String> {
             let hi = (bytes[i + 1] as char).to_digit(16)?;
             let lo = (bytes[i + 2] as char).to_digit(16)?;
             let decoded = ((hi << 4) | lo) as u8;
-            // Reject NUL, control bytes, and percent-encoded path separators (`%2f` / `%5c`) to block path smuggling.
             if decoded <= 0x1f || decoded == 0x7f || decoded == b'/' || decoded == b'\\' {
                 return None;
             }
@@ -43,8 +42,6 @@ fn percent_decode_path(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Normalize a URL subpath or HTTP origin-form path into canonical `"/seg1/seg2"` (no trailing slash,
-/// `""` for root `/`), rejecting `..` parent traversal, backslashes, percent-encoded slashes, or control bytes.
 fn normalize_subpath_segments(raw_path: &str) -> Option<String> {
     let path_only = raw_path.split(['?', '#']).next().unwrap_or("");
     let decoded = percent_decode_path(path_only)?;
@@ -65,7 +62,6 @@ fn normalize_subpath_segments(raw_path: &str) -> Option<String> {
     }
 }
 
-/// Parse an allowlist pattern or raw authority into `(lowercase_host, optional_non_empty_subpath)`.
 fn parse_pattern_host_and_subpath(raw: &str) -> Option<(String, Option<String>)> {
     let mut s = raw.trim();
     if s.is_empty() {
@@ -129,7 +125,6 @@ fn parse_pattern_host_and_subpath(raw: &str) -> Option<(String, Option<String>)>
     }
 }
 
-/// Normalize a pure host (with no non-empty `/subpath`) into a lowercase hostname or literal IP.
 fn normalize_pattern_host(raw: &str) -> Option<String> {
     let (host, subpath) = parse_pattern_host_and_subpath(raw)?;
     if subpath.is_some() {
@@ -144,7 +139,6 @@ fn normalized_host_matches(h: &str, p: &str) -> bool {
         return false;
     }
     if let Some(suffix) = p.strip_prefix("*.") {
-        // Require >= 2 DNS labels in suffix (rejecting `*` and single-TLD `*.com`), and match subdomains ONLY (never apex).
         if suffix.is_empty()
             || !suffix.contains('.')
             || suffix.starts_with('.')
@@ -170,12 +164,6 @@ fn normalized_host_matches(h: &str, p: &str) -> bool {
     }
 }
 
-/// Match a concrete `(host, optional_http_request_path)` against an allowlist pattern.
-/// - Patterns containing a `/subpath` (e.g. `raw.githubusercontent.com/myorg/myrepo/`) NEVER match
-///   when `request_path` is `None` (HTTPS `CONNECT`, TLS SNI, or DNS QNAME whole-host checks);
-///   for plain HTTP proxy requests (`Some(path)`), they match only when the normalized path equals
-///   or lies under the pattern's `/subpath` segment boundary.
-/// - Wildcards `*.example.com` require `suffix.contains('.')` and match subdomains only (not apex).
 pub fn target_matches_pattern(host: &str, request_path: Option<&str>, pattern: &str) -> bool {
     let Some(h) = normalize_pattern_host(host) else {
         return false;
@@ -231,7 +219,6 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 }
 
 fn is_aws_ipv6_imds(v6: Ipv6Addr) -> bool {
-    // fd00:ec2::254
     v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
 }
 
@@ -263,7 +250,6 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
             let seg0 = v6.segments()[0];
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
             let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-            // IPv4-compatible `::a.b.c.d` (deprecated)
             let is_v4_compat = v6.segments()[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback();
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -275,10 +261,6 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Check whether a resolved IP address is permitted by the matching allowlist pattern(s) for `host`.
-/// Non-public addresses (loopback, unspecified, link-local/IMDS, unique-local, RFC1918, and IPv4-mapped
-/// equivalents) are rejected unless a matching pattern itself is `"localhost"` (for loopback IPs) or
-/// a literal private/loopback IP equal to the resolved IP.
 fn resolved_ip_allowed_for_target(
     host: &str,
     ip: IpAddr,
@@ -289,7 +271,6 @@ fn resolved_ip_allowed_for_target(
     if !is_restricted_ip(canon) {
         return true;
     }
-    // Never permit unspecified (`0.0.0.0/8`, `::`) or link-local / cloud IMDS (`169.254.0.0/16`, `100.100.100.200`, `fe80::/10`, `fd00:ec2::254`).
     match canon {
         IpAddr::V4(v4)
             if v4.is_unspecified()
@@ -375,15 +356,12 @@ fn connect_any(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
     }))
 }
 
-/// Extract `(host, port)` from a `CONNECT host:port HTTP/1.1` target or an absolute HTTP URL.
-/// Rejects `https://` targets in non-`CONNECT` mode.
 pub fn parse_proxy_target(method: &str, target: &str) -> Option<(String, u16)> {
     let t = target.trim();
     if t.is_empty() || t.chars().any(char::is_control) {
         return None;
     }
     if method.eq_ignore_ascii_case("CONNECT") {
-        // Handle `[::1]:443` or `api.github.com:443`
         if let Some(rest) = t.strip_prefix('[') {
             let (host, port_part) = rest.split_once("]:")?;
             let port = port_part.parse::<u16>().ok()?;
@@ -403,7 +381,6 @@ pub fn parse_proxy_target(method: &str, target: &str) -> Option<(String, u16)> {
         return Some((host.to_ascii_lowercase(), port));
     }
 
-    // Plain-HTTP proxy mode: reject `https://` (must use CONNECT for TLS).
     if t.len() >= 8 && t[..8].eq_ignore_ascii_case("https://") {
         return None;
     }
@@ -481,9 +458,6 @@ fn format_canonical_host_header(host: &str, port: u16) -> String {
     }
 }
 
-/// Parse a TLS `ClientHello` handshake body (excluding the 4-byte HandshakeType + u24 length header)
-/// and extract the `server_name` (`0x0000`) `host_name` (`0x00`) string, if present.
-/// Returns `Err` if the `ClientHello` structure or `server_name` extension is malformed or duplicated.
 pub fn parse_tls_client_hello_sni(body: &[u8]) -> Result<Option<String>> {
     fn take<'a>(buf: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
         if buf.len() < n {
@@ -502,7 +476,6 @@ pub fn parse_tls_client_hello_sni(body: &[u8]) -> Result<Option<String>> {
     }
 
     let mut cur = body;
-    // client_version (2) + random (32)
     let ver = take(&mut cur, 2)?;
     if ver[0] != 0x03 {
         bail!("unsupported TLS ClientHello major version 0x{:02x}", ver[0]);
@@ -592,9 +565,6 @@ fn read_exact_into<R: Read>(r: &mut R, dst: &mut Vec<u8>, target_len: usize) -> 
     Ok(true)
 }
 
-/// Read the initial bytes sent by the client after `200 Connection Established`, reassembling up to
-/// `MAX_TLS_RECORDS_FOR_HELLO` TLS Handshake (`0x16`) records if needed to extract and verify SNI.
-/// Returns `Ok(raw_wire_bytes)` if permitted to open and forward to `upstream`.
 fn inspect_connect_initial_bytes<R: Read>(
     client_in: &mut R,
     mut wire: Vec<u8>,
@@ -627,7 +597,6 @@ fn inspect_connect_initial_bytes<R: Read>(
         return Ok(wire);
     }
 
-    // Parse 1..=MAX_TLS_RECORDS_FOR_HELLO TLS Handshake records until full ClientHello is buffered.
     let mut hs_stream = Vec::new();
     let mut wire_cursor = 0usize;
     let mut records_seen = 0usize;
@@ -727,9 +696,6 @@ fn write_http_error(client: &mut TcpStream, status: &str, extra_headers: &str, b
     let _ = client.write_all(resp.as_bytes());
 }
 
-/// Lightweight local HTTP/HTTPS CONNECT egress proxy that enforces exact + `*.domain` host
-/// allowlists, SSRF/DNS-rebinding IP checks, and TLS `ClientHello` SNI verification on macOS
-/// and unprivileged Linux (no `CAP_BPF` required).
 pub struct LocalEgressProxy {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -859,7 +825,6 @@ fn handle_client(
         return Ok(());
     }
 
-    // Read remaining headers with strict line-size & header-count bounds
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_length: Option<usize> = None;
     let mut saw_transfer_encoding = false;
@@ -1083,29 +1048,28 @@ fn handle_client(
 mod tests {
     use super::*;
 
-    /// Construct a minimal, RFC-compliant TLS 1.2/1.3 `ClientHello` record (`0x16`) with optional SNI.
     fn build_tls_client_hello(sni: Option<&str>) -> Vec<u8> {
         let mut exts = Vec::new();
         if let Some(host) = sni {
             let hb = host.as_bytes();
             let list_len = (3 + hb.len()) as u16;
             let ext_len = 2 + list_len;
-            exts.extend_from_slice(&0x0000u16.to_be_bytes()); // server_name
+            exts.extend_from_slice(&0x0000u16.to_be_bytes());
             exts.extend_from_slice(&ext_len.to_be_bytes());
             exts.extend_from_slice(&list_len.to_be_bytes());
-            exts.push(0x00); // host_name
+            exts.push(0x00);
             exts.extend_from_slice(&(hb.len() as u16).to_be_bytes());
             exts.extend_from_slice(hb);
         }
 
         let mut ch_body = Vec::new();
-        ch_body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy_version
-        ch_body.extend_from_slice(&[0x42u8; 32]); // random
-        ch_body.push(0); // session_id_len = 0
-        ch_body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites_len = 2
-        ch_body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
-        ch_body.push(1); // compression_methods_len = 1
-        ch_body.push(0x00); // null compression
+        ch_body.extend_from_slice(&[0x03, 0x03]);
+        ch_body.extend_from_slice(&[0x42u8; 32]);
+        ch_body.push(0);
+        ch_body.extend_from_slice(&2u16.to_be_bytes());
+        ch_body.extend_from_slice(&[0x13, 0x01]);
+        ch_body.push(1);
+        ch_body.push(0x00);
         if !exts.is_empty() {
             ch_body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
             ch_body.extend_from_slice(&exts);
@@ -1113,15 +1077,15 @@ mod tests {
 
         let ch_len = ch_body.len();
         let mut hs = Vec::with_capacity(4 + ch_len);
-        hs.push(0x01); // HandshakeType::client_hello
+        hs.push(0x01);
         hs.push(((ch_len >> 16) & 0xff) as u8);
         hs.push(((ch_len >> 8) & 0xff) as u8);
         hs.push((ch_len & 0xff) as u8);
         hs.extend_from_slice(&ch_body);
 
         let mut rec = Vec::with_capacity(5 + hs.len());
-        rec.push(0x16); // ContentType::handshake
-        rec.extend_from_slice(&[0x03, 0x01]); // record version
+        rec.push(0x16);
+        rec.extend_from_slice(&[0x03, 0x01]);
         rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
         rec.extend_from_slice(&hs);
         rec
@@ -1139,14 +1103,10 @@ mod tests {
         assert!(host_is_allowed("API.GITHUB.COM.", &pats));
         assert!(host_is_allowed("static.crates.io", &pats));
         assert!(host_is_allowed("a.b.crates.io", &pats));
-        // Wildcard `*.crates.io` must match subdomains ONLY, NOT apex `crates.io`!
         assert!(!host_is_allowed("crates.io", &pats));
-        // Single-TLD wildcard `*.com` must be rejected!
         assert!(!host_is_allowed("example.com", &pats));
         assert!(!host_is_allowed("sub.example.com", &pats));
-        // Subpath entry `raw.githubusercontent.com/org/repo/` MUST NOT turn into whole-host allowlist on CONNECT!
         assert!(!host_is_allowed("raw.githubusercontent.com", &pats));
-        // Plain HTTP with visible request path matches ONLY under `/org/repo` prefix (blocking traversal & sibling paths)!
         assert!(target_is_allowed(
             "raw.githubusercontent.com",
             Some("/org/repo/main/README.md"),
@@ -1178,7 +1138,6 @@ mod tests {
             &pats
         ));
 
-        // Loopback is NOT allowed unless explicitly listed
         assert!(!host_is_allowed("127.0.0.1", &pats));
         assert!(!host_is_allowed("localhost", &pats));
         assert!(!host_is_allowed("::1", &pats));
@@ -1208,7 +1167,6 @@ mod tests {
 
         let proxy = LocalEgressProxy::start(vec![format!("127.0.0.1:{}/allowed/prefix/", up_addr.port())]).unwrap();
 
-        // 1. HTTPS CONNECT on subpath-only entry MUST be rejected with 403!
         {
             let mut c = TcpStream::connect(proxy.addr).unwrap();
             write!(
@@ -1221,7 +1179,6 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "got: {resp}");
         }
 
-        // 2. Plain HTTP to disallowed path on same host MUST be rejected with 403!
         {
             let mut c = TcpStream::connect(proxy.addr).unwrap();
             write!(
@@ -1234,7 +1191,6 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "got: {resp}");
         }
 
-        // 3. Plain HTTP matching `/allowed/prefix/...` succeeds!
         {
             let mut c = TcpStream::connect(proxy.addr).unwrap();
             write!(
@@ -1253,8 +1209,6 @@ mod tests {
     #[test]
     fn ssrf_ip_filter_rejects_private_loopback_imds_and_mapped_unless_literal_allowed() {
         let wildcard = vec!["*.example.com".into(), "localhost".into()];
-        // Rebinding `rebind.example.com` -> loopback / RFC1918 / IMDS / ULA / mapped must be blocked
-        // even when `localhost` is also in the allowlist!
         for blocked_ip in [
             "127.0.0.1".parse::<IpAddr>().unwrap(),
             "0.0.0.0".parse().unwrap(),
@@ -1277,7 +1231,6 @@ mod tests {
                 "expected {blocked_ip} to be rejected for rebind.example.com"
             );
         }
-        // Public IP and Tailscale CGNAT (100.64.0.0/10 other than Alibaba IMDS 100.100.100.200) are allowed
         assert!(resolved_ip_allowed_for_host(
             "sub.example.com",
             IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
@@ -1288,7 +1241,6 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2)),
             &wildcard
         ));
-        // `localhost` pattern permits loopback IPs for `localhost`, but NOT IMDS or RFC1918
         assert!(resolved_ip_allowed_for_host(
             "localhost",
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
@@ -1299,7 +1251,6 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
             &wildcard
         ));
-        // Explicit literal private IP allows only that IP (and never IMDS / unspecified)
         let priv_pat = vec![
             "10.20.30.40".into(),
             "169.254.169.254".into(),
@@ -1340,7 +1291,6 @@ mod tests {
             parse_proxy_target("GET", "http://example.com/"),
             Some(("example.com".into(), 80))
         );
-        // Reject https:// in non-CONNECT mode
         assert_eq!(parse_proxy_target("GET", "https://example.com/secret"), None);
     }
 
@@ -1359,7 +1309,6 @@ mod tests {
 
     #[test]
     fn connect_tls_sni_inspection_allows_matching_sni_and_aborts_mismatch_or_non_tls() {
-        // Mock upstream TCP server that records received bytes and replies with a marker byte.
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let up_port = upstream.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel::<usize>();
@@ -1375,7 +1324,6 @@ mod tests {
 
         let proxy = LocalEgressProxy::start(vec!["localhost".into()]).unwrap();
 
-        // 1. Mismatched SNI (`evil.example` over `CONNECT localhost:<port>`) -> aborted BEFORE upstream accept!
         {
             let mut c = TcpStream::connect(proxy.addr).unwrap();
             c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1402,7 +1350,6 @@ mod tests {
             );
         }
 
-        // 2. Non-TLS payload on non-IP hostname `CONNECT localhost:<port>` -> aborted BEFORE upstream accept!
         {
             let mut c = TcpStream::connect(proxy.addr).unwrap();
             c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1425,7 +1372,6 @@ mod tests {
             assert!(rx.try_recv().is_err());
         }
 
-        // 3. Matching SNI (`LOCALHOST` case-insensitive, fragmented across 2 writes) -> forwarded!
         {
             let mut c = TcpStream::connect(proxy.addr).unwrap();
             c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1488,7 +1434,6 @@ mod tests {
 
         let proxy = LocalEgressProxy::start(vec!["127.0.0.1".into()]).unwrap();
 
-        // 1. Reject https:// in non-CONNECT mode with 400
         {
             let mut c = TcpStream::connect(proxy.addr).unwrap();
             c.write_all(b"GET https://127.0.0.1/secret HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
@@ -1498,7 +1443,6 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 400 Bad Request"));
         }
 
-        // 2. Reject Transfer-Encoding: chunked with 501
         {
             let mut c = TcpStream::connect(proxy.addr).unwrap();
             write!(
@@ -1511,7 +1455,6 @@ mod tests {
             assert!(resp.starts_with("HTTP/1.1 501 Not Implemented"));
         }
 
-        // 3. Valid POST with `?query#frag` (no `/`), spoofed `Host:`, `Proxy-Authorization:`, and body
         {
             let mut c = TcpStream::connect(proxy.addr).unwrap();
             let body = "hello-post-body";

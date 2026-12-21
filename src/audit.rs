@@ -64,8 +64,6 @@ pub fn append_audit(state_dir: &Path, entry: &AuditEntry) {
     }
 }
 
-/// Extract a compact, single-line, secret-redacted summary of a tool invocation's arguments
-/// (command line, file path, URL, or subagent role) so `agent-taint review` shows *what* was blocked.
 pub fn summarize_invocation_detail(args: &Value) -> Option<String> {
     let raw = [
         "command",
@@ -169,10 +167,6 @@ fn expand_tilde_repo_key(path: &str) -> String {
     path.to_string()
 }
 
-/// Collapse deep working subdirectories (`~/acmeorg/infra/infra/ansible/roles/fds/files/nginx-sites`)
-/// to their enclosing project root (`~/acmeorg/infra`) when an ancestor directory on disk has a
-/// standard project/agent root marker (`.git`, `.claude`, `.agents`, `CLAUDE.md`, `AGENTS.md`).
-/// Stops strictly below `$HOME`, `/tmp`, `/var`, and `/` so `$HOME/.claude` never swallows projects.
 fn collapse_project_cwd(raw_cwd: &str) -> String {
     let trimmed = raw_cwd.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -205,8 +199,6 @@ fn collapse_project_cwd(raw_cwd: &str) -> String {
     shorten_home(trimmed)
 }
 
-/// Drop child project paths when an ancestor project path is already present in the same set
-/// (e.g. `[~/acmeorg/infra, ~/acmeorg/infra/infra/chat-bot]` -> `[~/acmeorg/infra]`).
 fn dedup_ancestor_projects(projects: BTreeSet<String>) -> Vec<String> {
     let all: Vec<String> = projects.into_iter().collect();
     all.iter()
@@ -397,17 +389,14 @@ pub struct SkillActivityItem {
     pub hosts: Vec<String>,
 }
 
-/// A runtime block that an operator grant could remember (`agent-taint allow …`, clean sessions only).
 #[derive(Debug, Clone, Serialize)]
 pub struct RememberableItem {
-    /// `egress:<host>` or `path:<prefix>`
     pub spec: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub write: bool,
     pub count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
-    /// Command the operator runs themselves (the agent can't add grants).
     pub command: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub configured: bool,
@@ -452,8 +441,6 @@ fn rememberable_items(entries: &[AuditEntry]) -> Vec<RememberableItem> {
             slot.1.insert(shorten_home(&collapse_project_cwd(cwd)));
         }
     }
-    // Merge sibling fixture prefixes (`/tmp/agent-taint-cat`, `/tmp/agent-taint-wrap-`, …) into their
-    // longest common prefix ending at a `-`/`_` boundary, when that prefix is still grantable.
     let mut merged: BTreeMap<(String, String, bool), (usize, BTreeSet<String>)> = BTreeMap::new();
     type Agg = ((String, String, bool), (usize, BTreeSet<String>));
     let mut paths: Vec<Agg> = Vec::new();
@@ -578,7 +565,6 @@ fn extract_strict_shell_command(reason: &str, detail: Option<&str>) -> Option<St
         return None;
     }
     let cmdline = detail?.trim();
-    // Walk tokens of the first segment to find the leading executable name (skipping env assignments).
     for tok in cmdline.split_whitespace() {
         if matches!(tok, "&&" | "||" | ";" | "|") {
             break;
@@ -1046,7 +1032,6 @@ fn format_review_with_style(
         });
 
         let _ = writeln!(out, "{}", st.section("Policy & Guard Blocks"));
-        // (rememberable sandbox blocks are listed again under "Allow Forever" below)
         for ((action, reason), grp) in rows {
             let badge = match action.as_str() {
                 "deny" => st.red_bold("[DENY]"),
@@ -1147,8 +1132,6 @@ pub fn load_audit_entries(state_dir: &Path) -> Result<(PathBuf, Vec<AuditEntry>)
     Ok((path, entries))
 }
 
-/// Build a concise 1-line startup nudge for recurring unapproved MCPs, hosts, or `gh api` prefixes.
-/// Returns `None` when nothing actionable is pending (silent on clean sessions).
 pub fn format_startup_nudge(
     path: &Path,
     entries: &[AuditEntry],
@@ -1251,10 +1234,6 @@ fn is_review_item_configured(pol: &Policy, kind: ReviewKind, value: &str, cwd: O
     }
 }
 
-/// Determine which project(s) an unapproved audit item still needs configuration for.
-/// Prefers the actual project(s) recorded on the audit events; only falls back to `default_project`
-/// (the caller's cwd) when the audit events had no recorded project.
-/// Returns `None` if the item is already configured everywhere it was observed.
 fn unconfigured_projects_for_item(
     pol: &Policy,
     kind: ReviewKind,
@@ -1829,7 +1808,6 @@ mod tests {
     #[test]
     fn review_cleans_guard_mode_parens_persistence_blobs_semver_hosts_and_groups_tools() {
         let entries = vec![
-            // Bogus semver target_host from legacy audit log must be filtered out
             AuditEntry {
                 timestamp_unix: 1,
                 session_id: "s1".into(),
@@ -1846,7 +1824,6 @@ mod tests {
                 harness: None,
                 fleet_managed: None,
             },
-            // Guard-mode trailer previously produced broken `) (guard mode — ...` mismatched parens
             AuditEntry {
                 timestamp_unix: 2,
                 session_id: "s1".into(),
@@ -1863,7 +1840,6 @@ mod tests {
                 harness: None,
                 fleet_managed: None,
             },
-            // Identical rule across Bash + run_command and different guard-mode trailers should merge cleanly
             AuditEntry {
                 timestamp_unix: 3,
                 session_id: "s1".into(),
@@ -1896,7 +1872,6 @@ mod tests {
                 harness: None,
                 fleet_managed: None,
             },
-            // Legacy 400-char persistence path blob collapses to clean `shell write to persistence path`
             AuditEntry {
                 timestamp_unix: 5,
                 session_id: "s1".into(),
@@ -1913,7 +1888,6 @@ mod tests {
                 harness: None,
                 fleet_managed: None,
             },
-            // Asked commands sort by descending frequency and collapse ancestor/child projects
             AuditEntry {
                 timestamp_unix: 6,
                 session_id: "s1".into(),
@@ -1976,7 +1950,6 @@ mod tests {
             out.contains("[DENY]   1x  shell write to persistence path  (run_command)"),
             "expected collapsed persistence write row:\n{out}"
         );
-        // `git push` (2x) appears before `ansible-playbook` (1x), and `/tmp/swarm/infra/sub` collapses into `/tmp/swarm`
         let push_pos = out.find("2x  git push").expect("git push row");
         let ans_pos = out.find("1x  ansible-playbook").expect("ansible row");
         assert!(push_pos < ans_pos, "higher count item must sort first:\n{out}");
@@ -1986,7 +1959,6 @@ mod tests {
     #[test]
     fn interactive_review_scopes_to_observed_projects_not_caller_cwd() {
         let mut pol = Policy::default();
-        // Observed in /home/u/acmeorg/infra while caller runs `review -i` from /home/u/fieldapp
         let missing = unconfigured_projects_for_item(
             &pol,
             ReviewKind::Host,
@@ -1996,7 +1968,6 @@ mod tests {
         );
         assert_eq!(missing, Some(vec!["/home/u/acmeorg/infra".to_string()]));
 
-        // Once allowed in /home/u/acmeorg/infra, it must not be re-prompted from /home/u/fieldapp
         pol.repo_profiles
             .entry("/home/u/acmeorg/infra".to_string())
             .or_default()
@@ -2013,7 +1984,6 @@ mod tests {
             None
         );
 
-        // Multi-project item keeps only projects where it is still unconfigured
         let multi = unconfigured_projects_for_item(
             &pol,
             ReviewKind::Host,
@@ -2026,7 +1996,6 @@ mod tests {
         );
         assert_eq!(multi, Some(vec!["/home/u/other".to_string()]));
 
-        // Legacy audit entry without recorded cwd falls back to caller's cwd
         let fallback = unconfigured_projects_for_item(
             &pol,
             ReviewKind::Host,
@@ -2097,7 +2066,6 @@ mod tests {
             .allowed_hosts
             .push("shared.example".to_string());
 
-        // Caller runs `/taint-review` from `/tmp/unrelated`: target projects still come from log!
         let summary = summarize_review_with_policy(
             Path::new("/tmp/audit.jsonl"),
             &entries,
@@ -2122,7 +2090,6 @@ mod tests {
         assert!(!fieldapp_only.configured);
         assert_eq!(fieldapp_only.unconfigured_projects, vec!["/tmp/fieldapp"]);
 
-        // Once `/tmp/fieldapp` also allows `api.fieldapp.example`, `configured` flips to true
         pol.repo_profiles
             .entry("/tmp/fieldapp".to_string())
             .or_default()

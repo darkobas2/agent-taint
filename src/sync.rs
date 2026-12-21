@@ -46,7 +46,6 @@ fn random_nonce() -> Result<String> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Write `bytes` atomically via a `0o600` temp file (`create_new(true).mode(0o600)`) + `rename`.
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -88,7 +87,6 @@ pub struct CloudEnrollment {
     pub server_pubkey_b64: String,
     pub machine: String,
     pub kind: String,
-    /// `"macos-keychain"` | `"systemd-creds"` | `"secret-tool"` | `"file"`
     pub key_backend: String,
 }
 
@@ -202,7 +200,6 @@ pub(crate) fn command_exists(bin: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Detect the best available OS-native secret storage prerequisite for the device Ed25519 key.
 pub fn detect_key_backend(allow_file_key: bool) -> Result<KeyBackend> {
     if allow_file_key {
         return Ok(KeyBackend::File);
@@ -349,8 +346,6 @@ fn load_device_signing_key(
     machine: &str,
 ) -> Result<SigningKey> {
     validate_machine_id(machine)?;
-    // Fast-path: when launched by systemd with `LoadCredentialEncrypted=device_key:...`,
-    // systemd places the decrypted credential on an ephemeral tmpfs at $CREDENTIALS_DIRECTORY/device_key.
     if let Ok(cred_dir) = std::env::var("CREDENTIALS_DIRECTORY")
         && !cred_dir.is_empty()
     {
@@ -426,8 +421,6 @@ pub struct DeviceAuth<'a> {
 // The signed messages are a version tag followed by a JSON array of the fields, so no field can run into the
 // next one. agent-taint-cloud builds the same strings in `signing.rs`; change both together.
 
-/// Sign an HTTP request as `device:v2:["<METHOD>","<path?query>",<ts>,"<nonce>","<sha256 hex of body>"]`.
-/// The server accepts each nonce once.
 pub fn sign_device_request(
     sk: &SigningKey,
     method: &str,
@@ -449,7 +442,6 @@ pub fn sign_device_request(
     B64.encode(sk.sign(msg.as_bytes()).to_bytes())
 }
 
-/// Percent-encode a value for use in a URL query, so it is sent (and signed) exactly as written.
 fn query_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
@@ -539,8 +531,6 @@ pub struct PersistedOrgGatePins {
     pub signature_b64: String,
 }
 
-/// Verify an Ed25519 signature over
-/// `mcp-pins:v1:[<version>,"<updated_at>","<canonical pin_map json>"]`.
 pub fn verify_signed_mcp_pins(
     public_key_b64: &str,
     version: i64,
@@ -570,8 +560,6 @@ pub fn verify_signed_mcp_pins(
     Ok(vk.verify(msg.as_bytes(), &sig).is_ok())
 }
 
-/// Verify an Ed25519-signed `/api/v1/mcp-pins` catalog (`mcp-pins:v1`) from `taintd cloud`
-/// and extract `pin_key -> sha256`.
 pub fn verify_and_extract_mcp_pins(
     public_key_b64: &str,
     resp: &SignedMcpPinsResponse,
@@ -623,8 +611,6 @@ pub fn org_mcp_pins_meta_path(state_dir: &Path) -> PathBuf {
     state_dir.join(".org-mcp-pins.meta.json")
 }
 
-/// Verify `SignedMcpPinsResponse` (`mcp-pins:v1`), enforce monotonic version anti-rollback against
-/// `.org-mcp-pins.meta.json`, and (unless `dry_run`) atomically persist `org-mcp-pins.json` + sidecar.
 pub fn apply_verified_org_mcp_pins(
     state_dir: &Path,
     public_key_b64: &str,
@@ -669,8 +655,6 @@ pub fn apply_verified_org_mcp_pins(
     Ok(pins)
 }
 
-/// Verify an Ed25519 signature over
-/// `gate-pins:v1:[<version>,"<updated_at>","<canonical pins json>"]`.
 pub fn verify_signed_gate_pins(
     public_key_b64: &str,
     version: i64,
@@ -700,8 +684,6 @@ pub fn verify_signed_gate_pins(
     Ok(vk.verify(msg.as_bytes(), &sig).is_ok())
 }
 
-/// Verify an Ed25519-signed `/api/v1/gate-pins` catalog (`gate-pins:v1`) from `taintd cloud`
-/// and extract `<scope>::<path> -> <64-hex-hash>`.
 pub fn verify_and_extract_gate_pins(
     public_key_b64: &str,
     resp: &SignedGatePinsResponse,
@@ -772,8 +754,6 @@ pub fn org_gate_pins_meta_path(gate_dir: &Path) -> PathBuf {
     gate_dir.join(".org-gate-pins.meta.json")
 }
 
-/// Verify `SignedGatePinsResponse` (`gate-pins:v1`), enforce monotonic version anti-rollback against
-/// `.org-gate-pins.meta.json`, and (unless `dry_run`) atomically persist `org-pins.json` (`0o600`) + sidecar.
 pub fn apply_verified_org_gate_pins(
     gate_dir: &Path,
     public_key_b64: &str,
@@ -823,8 +803,6 @@ pub fn apply_verified_org_gate_pins(
     Ok(pins)
 }
 
-/// Verify an Ed25519 signature over
-/// `policy:v2:["<profile>",<version>,"<updated_at>","<canonical policy json>"]`.
 pub fn verify_signed_policy(
     public_key_b64: &str,
     profile: &str,
@@ -852,7 +830,6 @@ pub fn verify_signed_policy(
     Ok(vk.verify(msg.as_bytes(), &sig).is_ok())
 }
 
-/// `url` is `base` followed by the API path and query; that suffix is what a device signature covers.
 fn curl_request(
     method: &str,
     base: &str,
@@ -970,8 +947,6 @@ pub struct RemoteGrant {
     pub signature_b64: Option<String>,
 }
 
-/// Verify an Ed25519-signed remote approval or taint-clear grant:
-/// `grant:v2:[<id>,"<machine>","<session_id>","<kind>","<tool>","<rule>","<target>",<exp_unix>,"<nonce>"]`.
 pub fn verify_signed_grant(
     public_key_b64: &str,
     grant: &RemoteGrant,
@@ -1055,8 +1030,6 @@ enum UsedGrantsDisk {
     LegacyList(Vec<String>),
 }
 
-/// Load `used_grants.json` (`nonce -> exp_unix`), failing closed on corrupt JSON or read error,
-/// and backward-compatibly upgrading legacy `Vec<String>`/`BTreeSet<String>` files.
 fn load_used_nonces(state_dir: &Path, now_secs: u64) -> Result<BTreeMap<String, u64>> {
     let path = used_grants_path(state_dir);
     let bytes = match fs::read(&path) {
@@ -1096,9 +1069,6 @@ fn save_used_nonces(state_dir: &Path, nonces: &BTreeMap<String, u64>) -> Result<
     write_private_atomic(&path, &serde_json::to_vec_pretty(nonces)?)
 }
 
-/// Verify and apply a single remote grant to a local session, rejecting replays via `used_grants.json`.
-/// Acquires `.used_grants.lock` + `lock_session`, prunes expired nonces, and atomically persists
-/// `used_grants.json` (`0o600`) *before* mutating session state.
 pub fn apply_verified_grant(
     state_dir: &Path,
     public_key_b64: &str,
@@ -1160,8 +1130,6 @@ pub fn apply_verified_grant(
     Ok(true)
 }
 
-/// Client-side E2EE encryption for `audit.jsonl`: uses `age` for `age1...` recipients,
-/// otherwise `gpg --batch --yes --trust-model always --encrypt --recipient <recipient>`.
 pub fn encrypt_for_recipient(plaintext: &[u8], recipient: &str) -> Result<Vec<u8>> {
     let recipient = recipient.trim();
     if recipient.is_empty() {
@@ -1317,9 +1285,6 @@ fn save_audit_offset(state_dir: &Path, offset: u64) -> Result<()> {
     write_private_atomic(&path, format!("{offset}\n").as_bytes())
 }
 
-/// Read only complete new lines appended to `audit_path` since `prev_offset`.
-/// If the file shrank (rotated/cleared), resets to offset 0.
-/// Returns `(lines, new_offset)`.
 pub fn read_new_audit_lines(audit_path: &Path, prev_offset: u64) -> Result<(Vec<String>, u64)> {
     if !audit_path.exists() {
         return Ok((Vec::new(), 0));
@@ -1349,7 +1314,6 @@ pub fn read_new_audit_lines(audit_path: &Path, prev_offset: u64) -> Result<(Vec<
     Ok((lines, start + consumed))
 }
 
-/// Which signed policy the fleet policy file holds, kept beside it to refuse an older one later.
 #[derive(Debug, serde::Serialize, Deserialize)]
 struct PolicyMeta {
     profile: String,
@@ -1407,11 +1371,6 @@ struct EnrollResponse {
     server_pubkey_b64: String,
 }
 
-/// Enroll this endpoint with a one-time join token:
-/// 1. Verify OS-native secret-store prerequisite (macOS Keychain, Linux `systemd-creds`, `secret-tool`, or `--allow-file-key`).
-/// 2. Validate `machine` strictly (`1..=128` `[A-Za-z0-9._-]`) and generate a per-machine Ed25519 keypair.
-/// 3. Exchange the one-time join token + public key at `POST /api/v1/enroll` and verify `resp.machine == machine`.
-/// 4. Store the private seed in OS secret storage (`0600` for file backend) and write `cloud.json`.
 pub fn run_enroll(
     server: &str,
     join_token: &str,
@@ -1550,7 +1509,6 @@ pub fn run_sync(
     let pubkey_b64 = resolved_pubkey.as_str();
     let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
 
-    // 1. Pull & verify Ed25519-signed fleet policy (by explicit --profile or server-assigned machine profile)
     let requested_profile = profile.map(str::trim).filter(|s| !s.is_empty());
     let policy_url = if let Some(prof) = requested_profile {
         format!("{base}/api/v1/policy?profile={}", query_escape(prof))
@@ -1642,7 +1600,6 @@ pub fn run_sync(
         );
     }
 
-    // 2. Optionally push discover posture + Shadow MCP snapshot
     if push_discover {
         let report = discover_local()?;
         let mut mcp_servers = Vec::new();
@@ -1774,7 +1731,6 @@ pub fn run_sync(
         }
     }
 
-    // 4. Optionally fetch, Ed25519-verify, and apply approved remote grants
     if apply_grants {
         let raw_reqs = curl_request(
             "GET",
@@ -1813,7 +1769,6 @@ pub fn run_sync(
         }
     }
 
-    // 5. Optionally fetch, Ed25519-verify (`mcp-pins:v1`), and save the org-wide signed MCP pin catalog
     if sync_mcp_pins {
         let raw_pins = curl_request(
             "GET",
@@ -1845,7 +1800,6 @@ pub fn run_sync(
         }
     }
 
-    // 6. Fetch, Ed25519-verify (`gate-pins:v1`), and atomically save org gate/skill pins (`~/.config/agent-gate/org-pins.json`)
     let gate_dir = default_agent_gate_dir()?;
     let gate_meta_exists = org_gate_pins_meta_path(&gate_dir).exists();
     match curl_request(
@@ -1885,8 +1839,6 @@ pub fn run_sync(
     Ok(())
 }
 
-/// Request a short-lived `oauth-wag+jwt` Workload Authorization Grant from `taintd cloud`
-/// using the enrolled machine's `device:v2` Ed25519 signature.
 pub fn request_wag_mint(
     policy_path: &Path,
     server_override: Option<&str>,
@@ -2095,7 +2047,6 @@ mod tests {
         assert!(!verify_signed_grant(&pk_b64, &grant, 2000).unwrap());
         assert!(!verify_signed_grant(&pk_b64, &grant, 2500).unwrap());
 
-        // Empty nonce rejected even if signed
         let empty_nonce = sign_test_grant(&sk, 43, "sess-a", "clear_taint", "*", 2000, "   ");
         assert!(!verify_signed_grant(&pk_b64, &empty_nonce, 1500).unwrap());
 
@@ -2129,7 +2080,6 @@ mod tests {
         let sk = SigningKey::from_bytes(&[5u8; 32]);
         let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
 
-        // Seed a tainted session and a legacy array `used_grants.json`
         let mut s = load_session(&state_dir, "sess-1");
         s.tainted = true;
         save_session(&state_dir, &s).unwrap();
@@ -2139,7 +2089,6 @@ mod tests {
         )
         .unwrap();
 
-        // Legacy nonce must still be blocked against replay
         let legacy_grant = sign_test_grant(
             &sk,
             99,
@@ -2152,7 +2101,6 @@ mod tests {
         assert!(!apply_verified_grant(&state_dir, &pk_b64, "devbox", &legacy_grant, 1500).unwrap());
         assert!(load_session(&state_dir, "sess-1").tainted);
 
-        // 1. allow_once attaches a one-shot grant and blocks replay
         let allow_grant = sign_test_grant(
             &sk,
             1,
@@ -2175,7 +2123,6 @@ mod tests {
         assert!(loaded.consume_matching_grant("Bash", reason, Some("evil.example"), 1600));
         assert!(!loaded.consume_matching_grant("Bash", reason, Some("evil.example"), 1600));
 
-        // 2. Corrupt `used_grants.json` MUST fail closed (`Err`), never wipe replay state!
         fs::write(used_grants_path(&state_dir), b"{corrupt json").unwrap();
         let clear_grant = sign_test_grant(
             &sk,
@@ -2189,7 +2136,6 @@ mod tests {
         assert!(apply_verified_grant(&state_dir, &pk_b64, "devbox", &clear_grant, 1500).is_err());
         assert!(load_session(&state_dir, "sess-1").tainted);
 
-        // Fix file -> clear_taint succeeds once and prunes expired nonces
         fs::write(
             used_grants_path(&state_dir),
             r#"{"expired-old-nonce": 1000}"#,
@@ -2327,7 +2273,6 @@ mod tests {
         let payload_json = serde_json::to_string(&pin_map).unwrap();
         let updated_at = "2026-12-08T09:00:00Z".to_string();
 
-        // 1. Old `policy:v2:["mcp_pins",...]` domain signature MUST be rejected!
         let legacy_policy_msg = format!(
             "policy:v2:{}",
             json!(["mcp_pins", 2i64, &updated_at, &payload_json])
@@ -2342,7 +2287,6 @@ mod tests {
         };
         assert!(verify_and_extract_mcp_pins(&pk_b64, &bad_domain_resp).is_err());
 
-        // 2. Valid `mcp-pins:v1:[2,"...","..."]` signature succeeds and writes sidecar
         let sign_v = |ver: i64| -> SignedMcpPinsResponse {
             let msg = format!(
                 "mcp-pins:v1:{}",
@@ -2369,11 +2313,9 @@ mod tests {
         assert_eq!(extracted.len(), 1);
         assert!(org_mcp_pins_meta_path(&dir).is_file());
 
-        // 3. Replaying an older validly-signed catalog (v4 < v5) MUST be refused!
         let resp_v4 = sign_v(4);
         assert!(apply_verified_org_mcp_pins(&dir, &pk_b64, &resp_v4, false).is_err());
 
-        // 4. Tampered pin digest must be rejected
         let mut tampered = sign_v(6);
         tampered.pin_map = json!({
             "github::list_issues": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -2431,7 +2373,6 @@ mod tests {
         let payload_json = serde_json::to_string(&pins).unwrap();
         let updated_at = "2026-12-08T18:00:00Z".to_string();
 
-        // 1. Cross-domain signatures (`mcp-pins:v1` and `policy:v2`) MUST be rejected!
         for wrong_msg in [
             format!("mcp-pins:v1:{}", json!([3i64, &updated_at, &payload_json])),
             format!(
@@ -2472,7 +2413,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // 2. Valid v3 catalog applies and persists 0600 signed envelope + sidecar
         let resp_v3 = sign_v(3, &pins);
         let extracted = apply_verified_org_gate_pins(&dir, &pk_b64, &resp_v3, false).unwrap();
         assert_eq!(extracted.len(), 2);
@@ -2490,11 +2430,9 @@ mod tests {
         assert_eq!(persisted.server_pubkey_b64, pk_b64);
         assert_eq!(persisted.pins.len(), 2);
 
-        // 3. Rollback to v2 (< v3) MUST be refused!
         let resp_v2 = sign_v(2, &pins);
         assert!(apply_verified_org_gate_pins(&dir, &pk_b64, &resp_v2, false).is_err());
 
-        // 4. Corrupt sidecar MUST fail closed!
         fs::write(&meta_file, b"{corrupt").unwrap();
         let resp_v4 = sign_v(4, &pins);
         assert!(apply_verified_org_gate_pins(&dir, &pk_b64, &resp_v4, false).is_err());

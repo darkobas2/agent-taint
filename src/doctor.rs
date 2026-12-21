@@ -190,7 +190,6 @@ fn check_harnesses(home: Option<&Path>) -> DoctorCheck {
         .collect();
     let unhooked: Vec<String> = report.unhooked_harnesses.iter().cloned().collect();
 
-    // Check if Claude Code hook is fail-closed when Claude is hooked.
     let claude_missing_fail_closed = hooked.iter().any(|h| h == "claude")
         && home.is_some_and(|h| {
             let settings = h.join(".claude").join("settings.json");
@@ -502,12 +501,10 @@ mod tests {
         let dir = make_temp_dir("policy");
         let pol_path = dir.join("policy.json");
 
-        // Default (missing) policy -> enforce -> Ok
         let ok = check_policy(&pol_path);
         assert_eq!(ok.status, CheckStatus::Ok);
         assert!(ok.detail.contains("mode=enforce"));
 
-        // Audit mode -> Warn
         let audit_pol = Policy {
             mode: Some(PolicyMode::Audit),
             audit_only: true,
@@ -518,7 +515,6 @@ mod tests {
         assert_eq!(warn.status, CheckStatus::Warn);
         assert!(warn.detail.contains("mode=audit"));
 
-        // Corrupt JSON -> Fail
         fs::write(&pol_path, "{not valid json").unwrap();
         let fail = check_policy(&pol_path);
         assert_eq!(fail.status, CheckStatus::Fail);

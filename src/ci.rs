@@ -11,7 +11,6 @@ pub struct CiContext {
     pub untrusted_pr: bool,
 }
 
-/// Detect GitHub Actions / GitLab CI environment and whether the current run is an untrusted PR/MR.
 pub fn detect_ci_context(force_untrusted_pr: bool) -> CiContext {
     if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
         let event = std::env::var("GITHUB_EVENT_NAME").ok();
@@ -41,7 +40,6 @@ pub fn detect_ci_context(force_untrusted_pr: bool) -> CiContext {
     }
 }
 
-/// Generate a ready-to-drop `.github/workflows/agent-guard.yml` workflow template.
 pub fn generate_github_action_workflow(harness: &str, allow_hosts: &[String]) -> String {
     let hosts: Vec<String> = if allow_hosts.is_empty() {
         vec!["api.anthropic.com".into(), "api.github.com".into()]
@@ -115,8 +113,6 @@ pub fn run_ci(
         );
     }
 
-    // In CI mode, if `--harness` is set, launch via workspace-jailed `wrap` (hiding credentials & .env*).
-    // Otherwise launch arbitrary command via `sandbox`.
     if let Some(h) = harness {
         let no_net = allow_hosts.is_empty() && ctx.untrusted_pr;
         let extra = if cmd.first().map(|s| s.as_str()) == Some(h) {

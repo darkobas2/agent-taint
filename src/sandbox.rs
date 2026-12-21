@@ -115,8 +115,6 @@ fn collect_scrubbed_env_vars() -> Vec<String> {
     out
 }
 
-/// Non-secret user toolchain / runtime paths under `$HOME` that are safe to expose read-only
-/// inside a sandboxed shell when `$HOME` itself is replaced by an isolated `tmpfs`.
 const SAFE_HOME_TOOLCHAINS: &[&str] = &[
     ".cargo/bin",
     ".cargo/config.toml",
@@ -157,9 +155,6 @@ fn is_cwd_secret_filename(name_str: &str) -> bool {
     false
 }
 
-/// Return `.env` / `.env.*` / `.envrc` / `.dev.vars` files inside `cwd` (walking up to depth 4,
-/// skipping `.git`, `node_modules`, and `target`, without following directory symlinks) that should
-/// be masked in a tainted sandbox, excluding inert templates like `.env.example`.
 pub fn find_cwd_secret_files(cwd: &Path) -> Vec<PathBuf> {
     const MAX_DEPTH: usize = 4;
 
@@ -236,9 +231,6 @@ fn canonical_extra_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// If `raw` canonicalizes to a macOS per-user temp directory under `/private/var/folders/<a>/<b>/T`
-/// (or `/var/folders/<a>/<b>/T`), return that canonical path so Seatbelt allows writes only to that
-/// user's `T` directory instead of all of `/var/folders`.
 fn resolved_macos_user_tmpdir(raw: &Path) -> Option<PathBuf> {
     let canon = std::fs::canonicalize(raw).ok()?;
     let rel = canon
@@ -302,7 +294,6 @@ pub fn build_bwrap_args(
         args.push("--unshare-net".into());
     }
 
-    // Read-only system mounts (only include paths that exist on this distro)
     for sys_dir in [
         "/usr",
         "/bin",
@@ -320,8 +311,6 @@ pub fn build_bwrap_args(
         }
     }
 
-    // Isolate $HOME with an empty tmpfs so sibling repos, shell history, and dotfiles are not
-    // visible, then selectively bind safe read-only toolchains that exist.
     let home_str = home.to_string_lossy().to_string();
     args.push("--tmpfs".into());
     args.push(home_str.clone());
@@ -344,7 +333,6 @@ pub fn build_bwrap_args(
     args.push(cwd_str.clone());
     args.push(cwd_str.clone());
 
-    // Mask repo-local .env* / .envrc / .dev.vars files inside cwd so tainted shell commands cannot read them.
     for secret_file in find_cwd_secret_files(cwd) {
         bwrap_mask_secret_file(&mut args, cwd, &secret_file);
     }
@@ -368,7 +356,6 @@ pub fn build_bwrap_args(
     args.push("--chdir".into());
     args.push(cwd_str);
 
-    // Scrub secret environment variables (static + dynamic suffix matches)
     for var in collect_scrubbed_env_vars() {
         args.push("--unsetenv".into());
         args.push(var);
@@ -379,10 +366,6 @@ pub fn build_bwrap_args(
     args
 }
 
-/// Build a macOS Seatbelt (`sandbox-exec -p`) profile that blocks network egress (unless
-/// `allow_net` is true), hides `$HOME` outside `cwd` + safe toolchains, denies read/write to
-/// credential & agent hook directories/files (plus `.env*` inside `cwd`), and restricts writes
-/// to `cwd` and temp directories.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn build_seatbelt_profile(home: &Path, cwd: &Path, allow_net: bool) -> String {
     build_seatbelt_profile_with_proxy(home, cwd, allow_net, None)
@@ -412,7 +395,6 @@ pub fn build_seatbelt_profile_with_proxy(
         lines.push("(deny network*)".to_string());
     }
 
-    // Isolate $HOME reads to workspace + safe toolchains so sibling repos and shell history stay hidden
     lines.push(format!("(deny file-read* (subpath \"{home_str}\"))"));
     lines.push(format!("(allow file-read* (literal \"{home_str}\"))"));
     lines.push(format!("(allow file-read* (subpath \"{cwd_str}\"))"));
@@ -426,7 +408,6 @@ pub fn build_seatbelt_profile_with_proxy(
         }
     }
 
-    // Restrict file writes outside workspace + scoped temp directories
     lines.push("(deny file-write*)".to_string());
     lines.push(format!("(allow file-write* (subpath \"{cwd_str}\"))"));
     lines.push("(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\"))".to_string());
@@ -438,7 +419,6 @@ pub fn build_seatbelt_profile_with_proxy(
     }
     lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))".to_string());
 
-    // Deny reads and writes to repo-local .env* / .envrc / .dev.vars files inside cwd (and symlink targets)
     for secret_file in find_cwd_secret_files(cwd) {
         let p = escape_sb(&secret_file.to_string_lossy());
         lines.push(format!("(deny file-read* file-write* (literal \"{p}\"))"));
@@ -472,10 +452,6 @@ pub fn build_seatbelt_profile_with_proxy(
     lines.join("\n")
 }
 
-/// Native Linux Landlock LSM sandbox (zero external binaries, works even when unprivileged user
-/// namespaces / `bwrap` are disabled by AppArmor). Restricts filesystem reads to system paths,
-/// safe toolchains, and `cwd`; restricts writes to `cwd` and `/tmp`; and blocks TCP bind/connect
-/// on Landlock ABI v4+ when `allow_net` is false.
 #[cfg(target_os = "linux")]
 pub(crate) mod landlock_lsm {
     use std::ffi::CString;
@@ -659,8 +635,6 @@ pub(crate) mod landlock_lsm {
     }
 }
 
-/// Cloud/vault/git tokens scrubbed in `wrap` mode (keeps LLM provider API keys so the wrapped
-/// coding harness can still talk to its model backend).
 const WRAP_SCRUBBED_ENV_VARS: &[&str] = &[
     "AWS_SECRET_ACCESS_KEY",
     "AWS_ACCESS_KEY_ID",
@@ -679,10 +653,6 @@ const WRAP_SCRUBBED_ENV_VARS: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
-/// Relative paths under `$HOME` that a wrapped coding harness needs read-write access to in order
-/// to authenticate, store session history, and invoke `agent-taint` hooks.
-/// Note: `.config/agent-taint` is intentionally mounted READ-ONLY so a prompt-injected agent
-/// cannot weaken its own policy.json.
 pub fn wrap_harness_home_paths(harness: &str) -> Vec<&'static str> {
     let mut paths = vec![".cache/agent-taint", ".local/state/agent-taint"];
     let bin = Path::new(harness)
@@ -770,8 +740,6 @@ pub fn build_wrap_bwrap_args(
         }
     }
 
-    // Mount `.config/agent-taint` read-only so the wrapped harness can read policy/enrollment
-    // without being able to tamper with `policy.json`.
     let at_cfg = home.join(".config/agent-taint");
     if at_cfg.exists() {
         let p_str = at_cfg.to_string_lossy().to_string();
@@ -801,7 +769,6 @@ pub fn build_wrap_bwrap_args(
         }
     }
 
-    // Never expose SSH/cloud/vault credential dirs even if cwd == $HOME
     let allowed_harness_paths = wrap_harness_home_paths(harness);
     for rel in HIDDEN_HOME_DIRS {
         if allowed_harness_paths.contains(rel) || *rel == ".config/agent-taint" {
@@ -1487,7 +1454,6 @@ mod tests {
         std::fs::create_dir_all(dir.join(".ssh")).unwrap();
         std::fs::write(dir.join(".netrc"), "x").unwrap();
 
-        // Workspace = home: the masks must still be the last mounts over those paths.
         let args = build_bwrap_args(&dir, &dir, false, &["true".to_string()]);
         let home_str = dir.to_string_lossy().to_string();
         let ssh = dir.join(".ssh").to_string_lossy().to_string();
@@ -1545,7 +1511,6 @@ mod tests {
         let env_local = project.join(".env.local").to_string_lossy().to_string();
         let env_example = project.join(".env.example").to_string_lossy().to_string();
 
-        // $HOME is isolated as tmpfs rather than --ro-bind
         assert!(args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == home_str));
         assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == env_file));
         assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == env_local));
@@ -1583,7 +1548,6 @@ mod tests {
         let ssh_dir = dir.join(".ssh").to_string_lossy().to_string();
         let env_file = project.join(".env").to_string_lossy().to_string();
 
-        // Network allowed by default in wrap mode, claude dir bound RW, .ssh masked, .env masked
         assert!(!args.contains(&"--unshare-net".to_string()));
         assert!(args.windows(3).any(|w| w[0] == "--bind" && w[1] == claude_dir && w[2] == claude_dir));
         assert!(args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ssh_dir));
@@ -1591,7 +1555,6 @@ mod tests {
         assert!(args.contains(&"AWS_SECRET_ACCESS_KEY".to_string()));
         assert!(!args.contains(&"ANTHROPIC_API_KEY".to_string()));
 
-        // Seatbelt profile allows .claude while denying .ssh and .aws
         let sb = build_wrap_seatbelt_profile(&dir, &project, "claude", false, false);
         assert!(sb.contains("(deny network*)"));
         assert!(sb.contains(&format!("(allow file-read* file-write* (subpath \"{claude_dir}\"))")));
@@ -1684,8 +1647,8 @@ mod tests {
 
         std::fs::write(ws.join(".envrc"), "export A=1").unwrap();
         std::fs::write(ws.join(".dev.vars"), "CF=1").unwrap();
-        std::fs::write(ws.join("a/b/c/.env.production"), "PROD=1").unwrap(); // depth 4
-        std::fs::write(ws.join("a/b/c/d/.env"), "TOO_DEEP=1").unwrap(); // depth 5
+        std::fs::write(ws.join("a/b/c/.env.production"), "PROD=1").unwrap();
+        std::fs::write(ws.join("a/b/c/d/.env"), "TOO_DEEP=1").unwrap();
         std::fs::write(ws.join("node_modules/pkg/.env"), "NM=1").unwrap();
         std::fs::write(ws.join(".git/.env"), "GIT=1").unwrap();
         std::fs::write(ws.join("target/.env"), "TGT=1").unwrap();
@@ -1700,8 +1663,6 @@ mod tests {
         assert!(!found.iter().any(|p| p.to_string_lossy().contains("node_modules")));
         assert!(!found.iter().any(|p| p.to_string_lossy().contains("linked_dir")));
 
-        // Landlock validation refuses workspace with secret files unless expose_env is true,
-        // and refuses network-isolated mode when no eBPF filter is active.
         assert!(validate_landlock_fallback(&ws, true, false, false).is_err());
         assert!(validate_landlock_fallback(&ws, true, false, true).is_ok());
         assert!(validate_landlock_fallback(&outside, false, false, true).is_err());

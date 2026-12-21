@@ -1,15 +1,4 @@
 //! Linux unprivileged runtime syscall & network supervisor (`seccomp_unotify` + `LocalEgressProxy`).
-//!
-//! Instead of trying to statically parse Turing-complete Bash/Python/Makefile text before execution,
-//! `agent-taint supervise` runs the command under a kernel `SECCOMP_RET_USER_NOTIF` filter paired
-//! with `LocalEgressProxy`:
-//! - Intercepts actual `openat`/`openat2`/`open` and filesystem mutation syscalls (`unlinkat`,
-//!   `unlink`, `renameat`, `renameat2`, `symlinkat`, `linkat`), checking resolved paths against
-//!   credential-read and persistence-write policy rules (with `/proc/<pid>/exe` client-config
-//!   awareness and zero-TOCTOU `SECCOMP_IOCTL_NOTIF_ADDFD` FD injection on regular file reads).
-//! - Intercepts `connect`, non-NULL `sendto`, and `sendmsg` syscalls to enforce `allowed_hosts`
-//!   (exact hosts, `*.domain` wildcards via `LocalEgressProxy` + live UDP DNS QNAME inspection,
-//!   literal IPs, and CIDR ranges) and records any blocked host or file straight into `audit.jsonl`.
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
@@ -20,23 +9,19 @@ use anyhow::{Result, bail};
 
 use crate::policy::{Policy, PolicyMode};
 
-/// Options for `agent-taint supervise`.
 pub struct SuperviseOptions<'a> {
     pub state_dir: &'a Path,
     pub policy: &'a Policy,
     pub cwd: &'a Path,
     pub session_id: Option<&'a str>,
     pub extra_allow_hosts: &'a [String],
-    /// Operator path grants active for this (clean) session; see `grants::active`.
     pub path_grants: &'a [crate::grants::PathGrant],
-    /// Let trusted `gpg` clients sign/verify with `~/.gnupg` + the agent socket (untainted sessions).
     pub allow_gpg_signing: bool,
     pub allow_all_net: bool,
     pub audit_only: bool,
     pub cmd: &'a [String],
 }
 
-/// Probe whether the running kernel & architecture support unprivileged `seccomp_unotify`.
 pub fn is_supported() -> bool {
     #[cfg(all(
         target_os = "linux",
@@ -83,10 +68,6 @@ fn is_gpg_client_exe(base: Option<&str>) -> bool {
     base.is_some_and(|b| GPG_CLIENT_EXES.contains(&b))
 }
 
-/// True when a `gpg` argv only signs, verifies or lists keys — what `git commit -S`, `git tag -s`
-/// and `git log --show-signature` run. Anything that could decrypt, export secret keys or change
-/// keys is refused, including gpg's unambiguous long-option abbreviations (`--dec`, `--export-se`)
-/// and the implicit decrypt of a bare `gpg <file>`.
 fn gpg_signing_argv_allowed(argv: &[String]) -> bool {
     const SAFE_LONG: &[&str] = &[
         "sign",
@@ -164,8 +145,6 @@ fn gpg_home_path_allowed(path: &str, write_intent: bool) -> bool {
     true
 }
 
-/// Environment of a gpg client allowed to sign: no dynamic-loader overrides and no redirected
-/// GnuPG home / agent (which would load another config or talk to another agent).
 fn gpg_env_allowed(environ: &[u8]) -> bool {
     environ.split(|&b| b == 0).all(|kv| {
         let key = kv.split(|&b| b == b'=').next().unwrap_or(kv);
@@ -179,10 +158,8 @@ fn gpg_env_allowed(environ: &[u8]) -> bool {
 
 const SYSTEM_LIB_DIRS: &[&str] = &["/usr/", "/lib/", "/lib64/", "/nix/store/", "/gnu/store/"];
 
-/// Every file-backed mapping of the gpg process comes from the system library dirs.
 fn gpg_maps_allowed(maps: &str) -> bool {
     maps.lines().all(|line| {
-        // address perms offset dev inode [path]
         let path = line.split_whitespace().nth(5).unwrap_or("");
         // glibc keeps the root-owned loader cache mapped for the life of the process.
         !path.starts_with('/')
@@ -191,7 +168,6 @@ fn gpg_maps_allowed(maps: &str) -> bool {
     })
 }
 
-/// The gpg-agent / keyboxd sockets a signing client talks to (not the ssh/extra/browser ones).
 fn is_gpg_signing_socket(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);
@@ -230,7 +206,6 @@ mod linux {
     use crate::proxy::{self, LocalEgressProxy};
     use crate::state::load_session;
 
-    // --- Linux seccomp & BPF UAPI definitions ---
     const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
     const SECCOMP_GET_ACTION_AVAIL: libc::c_uint = 2;
 
@@ -240,16 +215,15 @@ mod linux {
     pub(super) const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
     pub(super) const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 
-    /// Linux 6.6+ `fchmodat2` syscall number (unified asm-generic value 452 on both x86_64 and aarch64).
     pub(super) const SYS_FCHMODAT2: libc::c_long = 452;
 
     const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1 << 0;
     const SECCOMP_ADDFD_FLAG_SEND: u32 = 1 << 1;
 
     #[cfg(target_arch = "x86_64")]
-    pub(super) const CURRENT_AUDIT_ARCH: u32 = 62 | 0x8000_0000 | 0x4000_0000; // AUDIT_ARCH_X86_64 (0xc000003e)
+    pub(super) const CURRENT_AUDIT_ARCH: u32 = 62 | 0x8000_0000 | 0x4000_0000;
     #[cfg(target_arch = "aarch64")]
-    pub(super) const CURRENT_AUDIT_ARCH: u32 = 183 | 0x8000_0000 | 0x4000_0000; // AUDIT_ARCH_AARCH64 (0xc00000b7)
+    pub(super) const CURRENT_AUDIT_ARCH: u32 = 183 | 0x8000_0000 | 0x4000_0000;
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy, Default)]
@@ -319,7 +293,6 @@ mod linux {
     const SECCOMP_IOCTL_NOTIF_ADDFD: libc::c_ulong =
         ioc(1, b'!', 3, std::mem::size_of::<SeccompNotifAddfd>());
 
-    // Classic BPF opcodes
     pub(super) const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JA: u16 = 0x05;
     pub(super) const BPF_JMP_JEQ_K: u16 = 0x15;
@@ -341,7 +314,6 @@ mod linux {
     pub(super) fn build_seccomp_filter() -> Vec<SockFilter> {
         let mut insns: Vec<SockFilter> = Vec::with_capacity(48);
 
-        // 0. Verify `seccomp_data.arch == CURRENT_AUDIT_ARCH` (offset 4)
         insns.push(SockFilter {
             code: BPF_LD_W_ABS,
             jt: 0,
@@ -361,7 +333,6 @@ mod linux {
             k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
         });
 
-        // 1. Load `seccomp_data.nr` (offset 0)
         insns.push(SockFilter {
             code: BPF_LD_W_ABS,
             jt: 0,
@@ -461,70 +432,60 @@ mod linux {
             });
         }
 
-        // [+0] Check SYS_sendto
         insns.push(SockFilter {
             code: BPF_JMP_JEQ_K,
-            jt: 1, // jump to [+2] LD args[4] lo
-            jf: 0, // fall through to [+1] RET ALLOW
+            jt: 1,
+            jf: 0,
             k: libc::SYS_sendto as u32,
         });
-        // [+1] Default allow
         insns.push(SockFilter {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         });
-        // [+2] SYS_sendto: load low 32 bits of args[4] (offset 16 + 4*8 = 48)
         insns.push(SockFilter {
             code: BPF_LD_W_ABS,
             jt: 0,
             jf: 0,
             k: 48,
         });
-        // [+3] If lo != 0 -> jump to [+7] RET USER_NOTIF (jf = 3)
         insns.push(SockFilter {
             code: BPF_JMP_JEQ_K,
             jt: 0,
             jf: 3,
             k: 0,
         });
-        // [+4] Load high 32 bits of args[4] (offset 52)
         insns.push(SockFilter {
             code: BPF_LD_W_ABS,
             jt: 0,
             jf: 0,
             k: 52,
         });
-        // [+5] If hi != 0 -> jump to [+7] RET USER_NOTIF (jf = 1)
         insns.push(SockFilter {
             code: BPF_JMP_JEQ_K,
             jt: 0,
             jf: 1,
             k: 0,
         });
-        // [+6] args[4] == NULL -> connected socket write, allow in kernel
         insns.push(SockFilter {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         });
-        // [+7] Notify supervisor
         insns.push(SockFilter {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_USER_NOTIF,
         });
-        // [+8] In-kernel ENOSYS deny (`io_uring_*`)
         insns.push(SockFilter {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ERRNO | (libc::ENOSYS as u32),
         });
-        // [+9] In-kernel EPERM deny (`ptrace`, `process_vm_readv/writev`)
         insns.push(SockFilter {
             code: BPF_RET_K,
             jt: 0,
@@ -652,14 +613,12 @@ mod linux {
         }
     }
 
-    /// Parse the first QNAME from a raw DNS query packet (12-byte header + RFC 1035 labels).
     pub(super) fn parse_dns_query_qname(pkt: &[u8]) -> Option<String> {
         if pkt.len() < 17 {
             return None;
         }
         let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
         if (flags & 0x8000) != 0 {
-            // QR=1 (response), not a query
             return None;
         }
         let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
@@ -1069,7 +1028,6 @@ mod linux {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                        // Handle up to 16 RFC 1035/7766 2-byte length-prefixed DNS queries per TCP connection.
                         for _ in 0..16 {
                             let mut len_buf = [0u8; 2];
                             if stream.read_exact(&mut len_buf).is_err() {
@@ -1165,7 +1123,6 @@ mod linux {
         if n >= 0 {
             return Ok(n as usize);
         }
-        // Fallback to `/proc/<pid>/mem` (e.g., partial page crossing at end of mapping)
         let mem_path = format!("/proc/{pid}/mem");
         let Ok(cpath) = CString::new(mem_path) else {
             return Err(libc::EFAULT);
@@ -1321,9 +1278,6 @@ mod linux {
         pub(super) trusted_cli: Option<String>,
     }
 
-    /// Snapshot of verified executable `(st_dev, st_ino)` identities captured at supervisor
-    /// startup BEFORE spawning the untrusted child, preventing basename-only spoofing such as
-    /// `cp /bin/cat /tmp/gh` or `cp /bin/sh /tmp/agent-taint`.
     pub(super) struct TrustedExeRegistry {
         guard_exes: HashMap<(u64, u64), &'static str>,
         path_cli_exes: HashSet<(String, u64, u64)>,
@@ -1489,7 +1443,6 @@ mod linux {
         }
     }
 
-    /// Client binaries permitted to read their OWN non-key config files when executing directly.
     fn client_allowed_own_config(exe_base: Option<&str>, resolved_str: &str, write_intent: bool) -> bool {
         if write_intent {
             return false;
@@ -1520,8 +1473,6 @@ mod linux {
         }
     }
 
-    /// Parse `sun_path` from a Linux `sockaddr_un` buffer, returning `@name` for abstract
-    /// namespace sockets (leading NUL byte) or the filesystem path string.
     pub(super) fn parse_unix_sockaddr(raw: &[u8]) -> Option<String> {
         if raw.len() <= 2 {
             return None;
@@ -1576,8 +1527,6 @@ mod linux {
         out
     }
 
-    /// Return `Some(category)` when an `AF_UNIX` socket path targets a high-risk host, container
-    /// runtime, credential agent, or D-Bus/systemd control socket.
     pub(super) fn is_blocked_unix_socket_path(
         path: &str,
         ssh_auth_sock: Option<&str>,
@@ -1591,7 +1540,6 @@ mod linux {
         let lower = norm.to_ascii_lowercase();
         let file_name_lower = lower.rsplit('/').next().unwrap_or(&lower);
 
-        // 1. Exact `$SSH_AUTH_SOCK` captured at supervisor startup
         if let Some(sock) = ssh_auth_sock {
             let sock_trimmed = sock.trim();
             if !sock_trimmed.is_empty() {
@@ -1602,7 +1550,6 @@ mod linux {
             }
         }
 
-        // 2. Container runtimes
         if matches!(
             file_name_lower,
             "docker.sock"
@@ -1619,7 +1566,6 @@ mod linux {
             return Some("container runtime socket");
         }
 
-        // 3. Credential agents (SSH, GPG, smartcard, GNOME keyring)
         let has_ssh_parent_dir = lower
             .split('/')
             .any(|seg| seg.starts_with("ssh-"));
@@ -1636,7 +1582,6 @@ mod linux {
             return Some("credential agent socket");
         }
 
-        // 4. Session/system D-Bus & systemd control sockets (allowing journal/stdout etc.)
         if matches!(
             lower.as_str(),
             "/run/dbus/system_bus_socket"
@@ -1804,7 +1749,6 @@ mod linux {
                 .is_ok_and(|maps| gpg_maps_allowed(&maps))
         }
 
-        /// Operator grant check: every absolute form of the path must sit under a granted prefix.
         fn path_granted(&self, resolved: &str, raw: &str, write: bool) -> bool {
             if self.path_grants.is_empty() {
                 return false;
@@ -1817,8 +1761,6 @@ mod linux {
             crate::grants::path_granted(&self.path_grants, &candidates, write)
         }
 
-        /// Print a one-time `agent-taint allow …` hint (to the command's stderr) for a
-        /// rememberable block. Non-rememberable paths/hosts print nothing.
         fn hint_once(&self, kind: &str, target: Option<String>, write: bool) {
             let Some(target) = target else {
                 return;
@@ -1959,7 +1901,6 @@ mod linux {
 
             let truncate_granted = self.path_granted(&lex_resolved, &raw_path, true);
             if truncate_granted {
-                // Operator-granted temp-dir fixture path: fall through to CONTINUE.
             } else if (matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
                 || matches_persistence_write_path_with_cwd(&raw_path, Some(&child_cwd)))
                 && child_exe.trusted_guard.is_none()
@@ -2014,7 +1955,6 @@ mod linux {
             let (resolved, child_cwd) = resolve_child_path(notif.pid, dirfd, &raw_path);
             let resolved_str = resolved.to_string_lossy();
 
-            // Block setting setuid (`0o4000`) or setgid (`0o2000`) bits unconditionally.
             if (mode & 0o6000) != 0 {
                 let reason = format!(
                     "agent-taint (runtime): BLOCKED `{op_name}` setting setuid/setgid mode `0o{mode:o}` on `{resolved_str}`"
@@ -2111,8 +2051,6 @@ mod linux {
                 }
             }
 
-            // Normalize `/proc/self/...` & `/proc/thread-self/...` paths (`//`, `/./`) so aliases
-            // like `/proc/self/./environ` or `/proc/self/task/<tid>/environ` resolve consistently.
             let lex_raw = normalize_lexical_path(&raw_path);
             let lex_resolved = normalize_lexical_path(&resolved_str);
             let proc_normalized = if let Some(rest) = lex_raw
@@ -2354,7 +2292,6 @@ mod linux {
                 }
                 return None;
             }
-            // Match the child socket's address family (`getsockname`), not just `dst`.
             let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
             let mut slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             let is_sock_v6 = unsafe {
@@ -2478,7 +2415,6 @@ mod linux {
                     resolve_child_path(notif.pid, dirfd, &raw_path)
                 };
             let resolved_str = resolved.to_string_lossy();
-            // Skip `execvp` probing non-existent `PATH` entries unless it targets a persistence path.
             if fs::symlink_metadata(&resolved).is_err()
                 && !matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
             {
@@ -2545,8 +2481,6 @@ mod linux {
                 };
             };
             if proxy::host_is_allowed(&qname, &patterns) || host_is_allowed(&qname, &self.policy) {
-                // Pre-populate dynamic IP cache for this verified allowlisted domain so subsequent
-                // direct `connect()` calls (SSH, non-proxy clients, `curl --noproxy`) succeed.
                 if let Ok(addrs) = (qname.as_str(), 0u16).to_socket_addrs()
                     && let Ok(mut n) = self.net.lock()
                 {
@@ -2585,8 +2519,6 @@ mod linux {
             dst: SocketAddr,
             udp_payload: Option<&[u8]>,
         ) -> Result<(), i32> {
-            // 1. Always permit connections to our own `LocalEgressProxy` listener (which enforces
-            //    HTTP `Host` and TLS `ClientHello` SNI hostname rules itself).
             {
                 let Ok(n) = self.net.lock() else {
                     return Err(libc::EACCES);
@@ -2626,7 +2558,6 @@ mod linux {
                 };
             }
 
-            // 3. Non-DNS connections must target an allowlisted IP/CIDR or dynamically learned DNS IP.
             let allowed = {
                 let Ok(n) = self.net.lock() else {
                     return Err(libc::EACCES);
@@ -2689,7 +2620,6 @@ mod linux {
                 return;
             }
             if nr == libc::SYS_openat2 {
-                // `open_how` struct starts with `u64 flags` at offset 0.
                 let mut flags_buf = [0u8; 8];
                 let flags = if read_child_bytes(notif.pid, args[2], &mut flags_buf).is_ok() {
                     u64::from_ne_bytes(flags_buf) as i32
@@ -3139,7 +3069,6 @@ mod linux {
                 allowed_patterns.push(h.clone());
             }
         }
-        // When `allowed_gh_api_prefixes` is non-empty, `gh` needs `api.github.com` (and `github.com`).
         if !eff.allowed_gh_api_prefixes.is_empty() {
             for gh_host in ["api.github.com", "github.com"] {
                 if !allowed_patterns.iter().any(|p| p.eq_ignore_ascii_case(gh_host)) {
@@ -3304,7 +3233,6 @@ mod linux {
             }
         }
 
-        // --- Supervisor parent process ---
         unsafe {
             libc::close(c2p_pipe[1]);
             libc::close(p2c_pipe[0]);
@@ -3447,7 +3375,6 @@ mod linux {
             }
         });
 
-        // Release child `execvp` now that `LocalDnsProxy` and the `seccomp_unotify` worker are ready.
         let ack = [1u8];
         unsafe {
             let _ = libc::write(p2c_pipe[1], ack.as_ptr() as *const libc::c_void, 1);
@@ -3469,14 +3396,12 @@ mod linux {
             break;
         }
 
-        // Signal background supervisor loop to finish, join cleanly, then close `listener_fd`.
         stop_bg.store(true, Ordering::Release);
         let _ = bg_handle.join();
         unsafe {
             libc::close(listener_fd);
         }
 
-        // Record any hostnames rejected by `LocalEgressProxy` during this command run.
         for host in proxy.drain_blocked_hosts() {
             let reason = format!(
                 "agent-taint (runtime): BLOCKED HTTP/HTTPS egress to unallowlisted host `{host}`"
@@ -3580,33 +3505,30 @@ mod tests {
     ))]
     #[test]
     fn parse_dns_query_qname_extracts_domain_and_rejects_responses_or_pointers() {
-        // Minimal DNS query for `projects.stage.example.org`
         let mut pkt = vec![
-            0x12, 0x34, // ID
-            0x01, 0x00, // Flags: standard query (RD=1, QR=0)
-            0x00, 0x01, // QDCOUNT=1
-            0x00, 0x00, // ANCOUNT=0
-            0x00, 0x00, // NSCOUNT=0
-            0x00, 0x00, // ARCOUNT=0
+            0x12, 0x34,
+            0x01, 0x00,
+            0x00, 0x01,
+            0x00, 0x00,
+            0x00, 0x00,
+            0x00, 0x00,
         ];
         for lbl in ["projects", "stage", "example", "org"] {
             pkt.push(lbl.len() as u8);
             pkt.extend_from_slice(lbl.as_bytes());
         }
-        pkt.push(0); // root label
-        pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+        pkt.push(0);
+        pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
 
         assert_eq!(
             super::linux::parse_dns_query_qname(&pkt).as_deref(),
             Some("projects.stage.example.org")
         );
 
-        // QR=1 (response) must be rejected
         let mut resp = pkt.clone();
         resp[2] |= 0x80;
         assert!(super::linux::parse_dns_query_qname(&resp).is_none());
 
-        // Compression pointer `0xc0` in first QNAME must be rejected
         let mut ptr_pkt = pkt[..12].to_vec();
         ptr_pkt.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
         assert!(super::linux::parse_dns_query_qname(&ptr_pkt).is_none());
@@ -3620,7 +3542,6 @@ mod tests {
     fn parse_dns_response_ips_and_refused_reply_and_lexical_path() {
         use std::net::{Ipv4Addr, Ipv6Addr};
 
-        // Query for `example.com` -> build REFUSED reply preserving ID and question.
         let mut query = vec![0xaa, 0xbb, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
         for lbl in ["example", "com"] {
             query.push(lbl.len() as u8);
@@ -3634,16 +3555,12 @@ mod tests {
         assert_ne!(refused[2] & 0x80, 0, "QR=1 must be set");
         assert_eq!(refused[3] & 0x0f, 5, "RCODE=5 (REFUSED)");
 
-        // Response containing one A answer (`93.184.216.34`) via compressed name pointer `0xc0 0x0c`
-        // and one AAAA answer (`2606:2800:220:1:248:1893:25c8:1946`).
         let mut resp = query.clone();
         resp[2] = 0x81;
         resp[3] = 0x80;
-        resp[7] = 2; // ANCOUNT=2
-        // Answer 1: pointer 0xc00c, TYPE=A(1), CLASS=IN(1), TTL=60, RDLEN=4
+        resp[7] = 2;
         resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4]);
         resp.extend_from_slice(&[93, 184, 216, 34]);
-        // Answer 2: pointer 0xc00c, TYPE=AAAA(28), CLASS=IN(1), TTL=60, RDLEN=16
         resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0, 0, 0, 60, 0, 16]);
         let v6_bytes: [u8; 16] = "2606:2800:220:1:248:1893:25c8:1946"
             .parse::<Ipv6Addr>()
@@ -3680,7 +3597,6 @@ mod tests {
             build_seccomp_filter,
         };
 
-        // Pure-Rust classic BPF VM over a 64-byte `seccomp_data` buffer.
         fn eval_seccomp(insns: &[SockFilter], arch: u32, nr: libc::c_long, args: [u64; 6]) -> u32 {
             let mut data = [0u8; 64];
             data[0..4].copy_from_slice(&(nr as i32).to_ne_bytes());
@@ -3714,10 +3630,8 @@ mod tests {
         let enosys = SECCOMP_RET_ERRNO | (libc::ENOSYS as u32);
         let eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
 
-        // Wrong architecture is denied with EPERM
         assert_eq!(eval_seccomp(&filter, 0xdead_beef, libc::SYS_read, [0; 6]), eperm);
 
-        // io_uring syscalls are blocked in-kernel with ENOSYS
         for nr in [
             libc::SYS_io_uring_setup,
             libc::SYS_io_uring_enter,
@@ -3730,7 +3644,6 @@ mod tests {
             );
         }
 
-        // Cross-process memory inspection/debugging syscalls are blocked in-kernel with EPERM
         for nr in [
             libc::SYS_ptrace,
             libc::SYS_process_vm_readv,
@@ -3743,7 +3656,6 @@ mod tests {
             );
         }
 
-        // truncate, fchmodat, fchmodat2 (and chmod on x86_64) route to USER_NOTIF
         for nr in [
             libc::SYS_truncate,
             libc::SYS_fchmodat,
@@ -3763,7 +3675,6 @@ mod tests {
             SECCOMP_RET_USER_NOTIF
         );
 
-        // sendto with dest_addr == NULL fast-paths to ALLOW; non-NULL routes to USER_NOTIF
         assert_eq!(
             eval_seccomp(&filter, CURRENT_AUDIT_ARCH, libc::SYS_sendto, [0; 6]),
             SECCOMP_RET_ALLOW
@@ -3787,7 +3698,6 @@ mod tests {
             SECCOMP_RET_USER_NOTIF
         );
 
-        // Ordinary read syscall is allowed
         assert_eq!(
             eval_seccomp(&filter, CURRENT_AUDIT_ARCH, libc::SYS_read, [0; 6]),
             SECCOMP_RET_ALLOW
@@ -3819,7 +3729,6 @@ mod tests {
             Some(PathBuf::from("/home/user/project")),
         );
 
-        // Spoofed `/tmp/gh` (user-owned OR even root-owned) MUST be rejected
         assert_eq!(
             reg.classify_exe_meta(Path::new("/tmp/gh"), 30, 3001, 1000, 0o100755),
             ChildExeTrust::default()
@@ -3828,12 +3737,10 @@ mod tests {
             reg.classify_exe_meta(Path::new("/tmp/gh"), 30, 3001, 0, 0o100755),
             ChildExeTrust::default()
         );
-        // Spoofed `/tmp/agent-taint` with non-matching inode MUST be rejected
         assert_eq!(
             reg.classify_exe_meta(Path::new("/tmp/agent-taint"), 30, 9999, 1000, 0o100755),
             ChildExeTrust::default()
         );
-        // Spoofed workspace binary `<cwd>/gh` MUST be rejected
         assert_eq!(
             reg.classify_exe_meta(
                 Path::new("/home/user/project/gh"),
@@ -3844,12 +3751,10 @@ mod tests {
             ),
             ChildExeTrust::default()
         );
-        // Deleted binary `/usr/bin/gh (deleted)` MUST be rejected
         assert_eq!(
             reg.classify_exe_meta(Path::new("/usr/bin/gh (deleted)"), 1, 1, 0, 0o100755),
             ChildExeTrust::default()
         );
-        // World-writable or group-writable `/usr/local/bin/gh` MUST be rejected
         assert_eq!(
             reg.classify_exe_meta(Path::new("/usr/local/bin/gh"), 1, 1, 0, 0o100777),
             ChildExeTrust::default()
@@ -3858,13 +3763,11 @@ mod tests {
             reg.classify_exe_meta(Path::new("/usr/local/bin/gh"), 1, 1, 0, 0o100775),
             ChildExeTrust::default()
         );
-        // Unverified non-root binary in `/usr/local/bin/gh` not in pre-resolved PATH MUST be rejected
         assert_eq!(
             reg.classify_exe_meta(Path::new("/usr/local/bin/gh"), 1, 999, 1000, 0o100755),
             ChildExeTrust::default()
         );
 
-        // Root-owned, non-group/world-writable `/usr/bin/gh` PASSES
         assert_eq!(
             reg.classify_exe_meta(Path::new("/usr/bin/gh"), 1, 500, 0, 0o100755),
             ChildExeTrust {
@@ -3873,7 +3776,6 @@ mod tests {
             }
         );
 
-        // Pre-resolved PATH executable `/home/user/.local/bin/gh` PASSES with exact inode, fails with wrong inode
         assert_eq!(
             reg.classify_exe_meta(
                 Path::new("/home/user/.local/bin/gh"),
@@ -3898,7 +3800,6 @@ mod tests {
             ChildExeTrust::default()
         );
 
-        // Real `current_exe()` captured at startup matches by `(st_dev, st_ino)`
         let captured = TrustedExeRegistry::capture(Path::new("/nonexistent-workspace-test"));
         let cur_exe = std::env::current_exe().unwrap();
         let meta = std::fs::metadata(&cur_exe).unwrap();
@@ -3915,7 +3816,6 @@ mod tests {
     fn is_blocked_unix_socket_path_blocks_privileged_and_allows_benign_sockets() {
         use super::linux::{is_blocked_unix_socket_path, parse_unix_sockaddr};
 
-        // Parse filesystem and abstract sockaddr_un buffers
         let mut fs_sa = Vec::new();
         fs_sa.extend_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
         fs_sa.extend_from_slice(b"/var/run/docker.sock\0");
@@ -3926,7 +3826,7 @@ mod tests {
 
         let mut abs_sa = Vec::new();
         abs_sa.extend_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
-        abs_sa.push(0); // abstract socket prefix
+        abs_sa.push(0);
         abs_sa.extend_from_slice(b"/tmp/dbus-AbCdEf1234");
         assert_eq!(
             parse_unix_sockaddr(&abs_sa).as_deref(),
@@ -4002,8 +3902,6 @@ mod tests {
         let _ = std::fs::create_dir_all(&tmp_state);
 
         let dns_proxy = LocalDnsProxy::start().expect("start LocalDnsProxy");
-        // Even with allow_loopback = true, uninspected port-53 connections (including 127.0.0.53:53)
-        // MUST fail closed in `check_socket_dest`!
         let ctx = SupervisorCtx::new_for_test(
             tmp_state.clone(),
             true,
@@ -4034,7 +3932,6 @@ mod tests {
             ),
             Err(libc::EACCES)
         );
-        // Non-53 loopback remains allowed when allow_loopback = true
         assert_eq!(
             ctx.check_socket_dest(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
@@ -4043,8 +3940,6 @@ mod tests {
             Ok(())
         );
 
-        // Send a TCP length-prefixed DNS query for `secret.evil.com` to LocalDnsProxy's TCP listener
-        // and verify it returns RCODE=5 (REFUSED) instead of forwarding!
         let mut query = vec![0x42, 0x24, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
         for lbl in ["secret", "evil", "com"] {
             query.push(lbl.len() as u8);

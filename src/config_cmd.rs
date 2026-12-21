@@ -760,7 +760,6 @@ pub fn run_interactive_config_with_io<R: BufRead, W: Write>(
         let first = parts.next().unwrap_or("");
         let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
 
-        // Allow typing bare mode name directly (`guard`, `enforce`, `confirm`, `audit`)
         if rest.is_none()
             && matches!(
                 first.to_ascii_lowercase().as_str(),
@@ -846,14 +845,12 @@ mod tests {
         fs::create_dir_all(&repo_dir).unwrap();
         let repo_str = repo_dir.to_string_lossy().to_string();
 
-        // Write a fleet policy that enforces `taint_all_mcp: true` (with `mode: "audit"` floor) and adds a fleet host
         fs::write(
             &fleet_path,
             r#"{"mode": "audit", "taint_all_mcp": true, "allowed_hosts": ["fleet.internal"]}"#,
         )
         .unwrap();
 
-        // 1. Direct CLI toggle + set
         let v1 =
             apply_config_mutation(&policy_path, Some(&repo_str), ConfigKey::AutoSandbox, "toggle")
                 .unwrap();
@@ -863,13 +860,6 @@ mod tests {
             .unwrap();
         assert_eq!(v2, "guard");
 
-        // 2. Interactive loop:
-        //    - `3` toggles strict-shell -> on
-        //    - `7` toggles runtime-supervise -> on
-        //    - `1 confirm` sets mode -> confirm
-        //    - `9` cycles repo.strict-shell -> on, then `9` again -> off
-        //    - `4 off` sets local taint_all_mcp -> off (while fleet floor keeps effective true!)
-        //    - `q` quits
         let mut input = io::Cursor::new(b"3\n7\n1 confirm\n9\n9\n4 off\nq\n".to_vec());
         let mut output = Vec::new();
         run_interactive_config_with_io(
@@ -886,7 +876,6 @@ mod tests {
         assert!(view.auto_sandbox_on_taint);
         assert!(view.strict_shell);
         assert!(view.runtime_supervise);
-        // Local taint_all_mcp was set to false, while fleet floor keeps effective true
         assert!(!view.local_taint_all_mcp);
         assert!(view.taint_all_mcp);
 
@@ -894,7 +883,6 @@ mod tests {
         assert_eq!(ws.strict_shell_override, Some(false));
         assert!(!ws.effective_strict_shell);
 
-        // Verify fleet.internal was NEVER baked into local policy.json
         let raw_local = load_policy_raw(&policy_path).unwrap();
         assert!(
             !raw_local

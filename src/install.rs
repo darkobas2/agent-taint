@@ -138,7 +138,6 @@ pub fn is_harness_detected_in_home(harness: Harness, home: &Path, check_path_bin
     }
 }
 
-/// Resolve target concrete harnesses and whether this operation is a refresh of an existing install.
 pub fn resolve_install_harnesses_in_home(
     requested: Option<Harness>,
     all_flag: bool,
@@ -158,7 +157,6 @@ pub fn resolve_install_harnesses_in_home(
         .filter(|&h| is_taint_installed_in_home(h, home))
         .collect();
 
-    // Bare `agent-taint install` refreshes already-installed harnesses when at least one exists.
     if requested.is_none() && !all_flag && !installed.is_empty() {
         return Ok((installed, true));
     }
@@ -181,7 +179,6 @@ fn home_dir() -> Result<PathBuf> {
     crate::state::trusted_home_dir()
 }
 
-/// Shell-quote an executable path only when it contains whitespace or shell metacharacters.
 fn shell_quote_bin(path: &str) -> String {
     if path
         .chars()
@@ -193,14 +190,6 @@ fn shell_quote_bin(path: &str) -> String {
     }
 }
 
-/// Resolve the `agent-taint` binary path to embed in installed hooks so an untrusted repo
-/// overriding `PATH` cannot intercept hook execution.
-/// - For user installs (`system_install == false`): pins the canonical absolute path of the
-///   running `agent-taint` binary (falling back to `"agent-taint"` when invoked from a cargo
-///   test binary whose filename is not `agent-taint`).
-/// - For system/MDM installs (`system_install == true`): pins only when the running binary
-///   already lives in a standard system bin directory (`/usr/local/bin`, `/usr/bin`,
-///   `/opt/homebrew/bin`); otherwise emits `"agent-taint"` for cross-host MDM portability.
 fn resolve_hook_binary_raw(system_install: bool) -> String {
     let Ok(exe) = std::env::current_exe() else {
         return "agent-taint".to_string();
@@ -264,8 +253,6 @@ fn agy_pre_command(bin: &str, strict_flag: &str) -> String {
 
 static INSTALL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Parse an existing JSON config file, returning `default_fn()` when the file is absent or empty,
-/// and failing with context instead of silently clobbering malformed JSON / JSONC files.
 fn read_existing_json_or_default(
     path: &Path,
     default_fn: impl FnOnce() -> Value,
@@ -286,8 +273,6 @@ fn read_existing_json_or_default(
     })
 }
 
-/// Atomically write `content` to `path` via a unique sibling temp file + `fs::rename`, preserving
-/// existing permissions when updating a file in place.
 fn write_config_atomic(
     path: &Path,
     content: impl AsRef<[u8]>,
@@ -385,7 +370,6 @@ fn ensure_claude_event(
         .as_array_mut()
         .with_context(|| format!("hooks.{event} must be a JSON array"))?;
 
-    // An existing agent-taint hook is brought up to `cmd` (e.g. a plain pre hook from before fail-closed).
     let mut found = false;
     let mut changed = false;
     for entry in arr.iter_mut() {
@@ -425,8 +409,6 @@ fn is_agent_taint_statusline_cmd(cmd: &str) -> bool {
     cmd.contains("agent-taint") && cmd.contains("statusline")
 }
 
-/// Point Claude Code's `statusLine` at `agent-taint statusline`. Returns `Some(true)` when changed,
-/// `Some(false)` when already set, and `None` when the user has their own status line (left alone).
 fn ensure_claude_statusline(doc: &mut Value, cmd: &str) -> Option<bool> {
     let obj = doc.as_object_mut()?;
     let want = json!({ "type": "command", "command": cmd, "padding": 0 });
@@ -1464,11 +1446,8 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
     println!("\n{}", st.bold("agent-taint guided setup"));
     let report = discover_local()?;
     let is_first_run = !policy_path.exists();
-    // Read effective policy only as a read-only view for prompt defaults and filtering;
-    // all mutations below go through `update_policy` so `fleet-policy.json` is never baked into local `policy.json`.
     let view_pol = load_policy(policy_path)?;
 
-    // 1. Mode & enforcement decisions
     println!("\n{} {}", st.cyan("[1/4]"), st.bold("Enforcement mode & decisions"));
     let default_audit = if is_first_run {
         true
@@ -1495,7 +1474,6 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         view_pol.ask_on_git_push,
     )?;
 
-    // 2. Folders & per-project profiles
     println!("\n{} {}", st.cyan("[2/4]"), st.bold("Folders & project boundaries (supports ~/ and * / ** globs)"));
     let untrusted_input = prompt_line(
         "  Untrusted folders that always start tainted (e.g. /tmp/*,~/Downloads/**, or Enter to skip): ",
@@ -1523,7 +1501,6 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         false
     };
 
-    // 3. Discovered MCP servers
     println!("\n{} {}", st.cyan("[3/4]"), st.bold("MCP servers & network allowlists"));
     let new_mcps: Vec<String> = report
         .local_mcps
@@ -1569,7 +1546,6 @@ pub fn run_interactive_setup(policy_path: &Path) -> Result<()> {
         false
     };
 
-    // 4. Optional gh api prefixes
     println!("\n{} {}", st.cyan("[4/4]"), st.bold("GitHub API allowlist"));
     let gh_input = prompt_line(
         "  Optional read-only `gh api` prefixes to allow (e.g. repos/myorg/,orgs/myorg/, or Enter to skip): ",
@@ -1816,7 +1792,6 @@ mod tests {
             "fleet-policy hosts must never be baked into local policy.json"
         );
 
-        // Cloud-managed standalone agent (`kind: "agent"`) must reject local setup/install policy mutations.
         fs::write(dir.join("cloud.json"), r#"{"kind":"agent"}"#).unwrap();
         assert!(run_interactive_setup(&policy_path).is_err());
 
@@ -1831,7 +1806,6 @@ mod tests {
         fs::create_dir_all(dir.join(".gemini/antigravity-cli")).unwrap();
         fs::create_dir_all(dir.join(".config/opencode")).unwrap();
 
-        // 1. Fresh machine (no agent-taint hooks installed yet): bare `install` detects all 3 present harnesses.
         let (fresh_targets, had_existing) =
             resolve_install_harnesses_in_home(None, false, &dir, false).unwrap();
         assert!(!had_existing);
@@ -1840,8 +1814,6 @@ mod tests {
             vec![Harness::Claude, Harness::Agy, Harness::Opencode]
         );
 
-        // 2. Once `claude` and `agy` have agent-taint installed, bare `install` refreshes ONLY those 2,
-        //    whereas `install all` / `install --all` includes unhooked `opencode` too.
         fs::write(
             dir.join(".claude/settings.json"),
             r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"agent-taint hook claude pre"}]}]}}"#,

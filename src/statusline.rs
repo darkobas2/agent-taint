@@ -1,6 +1,4 @@
 //! `agent-taint statusline`: one-line live session status for harness status bars (Claude Code
-//! `statusLine`). Read-only and fail-soft: it never blocks, never writes state, and prints a short
-//! fallback instead of an error so a broken status line can't disturb the harness.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -12,10 +10,8 @@ use crate::audit::{AuditEntry, audit_log_path};
 use crate::policy::load_policy_for_context;
 use crate::state::{load_session, now_unix};
 
-/// Only the tail of `audit.jsonl` is read so the status line stays fast on large logs.
 const AUDIT_TAIL_BYTES: u64 = 256 * 1024;
 const MAX_REASON_CHARS: usize = 48;
-/// Blocks older than this drop off the status line; `agent-taint status` / `review` keep the history.
 const RECENT_DENY_SECS: u64 = 10 * 60;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -24,14 +20,10 @@ pub struct Snapshot {
     pub tainted: bool,
     pub taint_tool: Option<String>,
     pub secrets: bool,
-    /// Path (or short reason) of the most recent real secret read.
     pub secret_detail: Option<String>,
-    /// Tool calls the hook blocked in the last `RECENT_DENY_SECS`.
     pub denies: usize,
     pub last_deny: Option<String>,
-    /// Syscall-level denials by `agent-taint supervise` (one command can cause many).
     pub sandboxed: usize,
-    /// Distinct grants (`agent-taint allow …`) that would remember the recent sandbox denials.
     pub rememberable: usize,
 }
 
@@ -124,7 +116,6 @@ fn session_denies(path: &Path, session_id: &str, since_unix: u64) -> RecentDenie
     out
 }
 
-/// The backtick-quoted path in a secret event reason, shortened for the status bar.
 fn secret_label(reason: &str) -> Option<String> {
     let path = reason.split('`').nth(1).filter(|p| !p.is_empty())?;
     let home = std::env::var("HOME").unwrap_or_default();
@@ -144,7 +135,6 @@ fn secret_label(reason: &str) -> Option<String> {
 
 fn short_reason(reason: &str) -> String {
     let mut r = reason;
-    // `agent-taint: `, `agent-taint (runtime): `, `agent-taint (taintd): `, …
     if let Some(rest) = r.strip_prefix("agent-taint") {
         let rest = match rest.strip_prefix(" (") {
             Some(inner) => inner.split_once("): ").map_or(rest, |(_, after)| after),
@@ -172,7 +162,6 @@ pub fn render(s: &Snapshot, color: bool) -> String {
     };
     let mut parts = vec![format!("🛡 {}", s.mode)];
     if s.mode == "guard" || s.mode == "audit" {
-        // Stateless / log-only modes don't track taint; showing "clean" would mislead.
     } else if s.tainted {
         let via = s.taint_tool.as_deref().map(|t| format!(" via {t}")).unwrap_or_default();
         parts.push(paint("31", &format!("● tainted{via}")));

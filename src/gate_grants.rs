@@ -1,20 +1,4 @@
 //! Runtime verification of `agent-gate`-signed repository permission manifests.
-//!
-//! When a skill, subagent, rule, or instruction file (`SKILL.md`, `.claude/agents/*.md`,
-//! `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/*.mdc`, etc.) declares a `permissions`
-//! block (`tools`, `destinations`, `mcps`, `gh_api`, `scope`) and the repository has been
-//! cryptographically approved via `agent-gate approve` (GPG or SSH) or `agent-taint-cloud`
-//! (`org-pins.json` `gate-pins:v1` Ed25519), `agent-taint` verifies:
-//!   1. The cryptographic signature on `approved.json` (offline via `gpgv` or `ssh-keygen -Y verify`
-//!      — NEVER invoking `gpg` or `scdaemon`, keeping YubiKey PIV unlocked) or `org-pins.json`.
-//!      `SignMode::Unsigned` stores are strictly refused.
-//!   2. Clean directory ancestry from `cwd` to the approved repository root (refusing to inherit
-//!      across nested `.git` boundaries or unapproved intermediate agent-config directories).
-//!   3. Live BLAKE3 digests of ALL agent config files on disk in that repository (any modified,
-//!      deleted, or newly added unpinned config file invalidates all auto-grants for the repo).
-//!   4. Strict security validation of every declared grant entry (rejecting wildcards, bare
-//!      multi-tenant hosts without `/owner`, cloud IMDS addresses, shell-escape binaries, and
-//!      control-plane `taintd` MCP prefixes).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -28,7 +12,6 @@ use serde::{Deserialize, Serialize};
 const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const SSH_NAMESPACE: &str = "agent-gate";
 
-/// Single files at repo root scanned and pinned by `agent-gate`.
 const ROOT_FILES: &[&str] = &[
     "CLAUDE.md",
     "CLAUDE.local.md",
@@ -56,7 +39,6 @@ const ROOT_FILES: &[&str] = &[
     ".envrc",
 ];
 
-/// Directories recursively scanned and pinned by `agent-gate`.
 const CONFIG_DIRS: &[&str] = &[
     ".claude/hooks",
     ".claude/skills",
@@ -302,8 +284,6 @@ thread_local! {
     static TEST_GATE_ENV: std::cell::RefCell<Option<TestGateEnv>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Run `f` with an isolated `agent-gate` config directory and `cloud.json` path so unit tests
-/// remain 100% hermetic and never touch the host developer's `~/.config/agent-gate`.
 #[cfg(test)]
 pub fn with_test_gate_env<R>(
     agent_gate_dir: Option<&Path>,
@@ -1085,9 +1065,6 @@ fn collect_dir_files(canon_root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> R
     Ok(())
 }
 
-/// Collect all agent config files on disk in `canon_root` and verify they match `pinned` 1:1
-/// by exact BLAKE3 digest (no tampered file, no missing pinned file, no newly added unpinned
-/// config file, and no symlink escaping `canon_root`).
 fn verify_live_repo_files(
     canon_root: &Path,
     pinned: &BTreeMap<String, String>,
@@ -1228,7 +1205,6 @@ fn verify_local_gpg_store(store_path: &Path) -> bool {
     false
 }
 
-/// Offline SSH signature verification via `ssh-keygen -Y verify` against `trusted_ssh_signers`.
 fn verify_local_ssh_store(store_path: &Path) -> bool {
     let sig_path = PathBuf::from(format!("{}.sig", store_path.display()));
     let signers_path = match store_path.parent() {
@@ -1507,7 +1483,6 @@ fn try_resolve_from_org_pins(
                 return Some((ancestor.to_path_buf(), files.clone()));
             }
         }
-        // Do not walk above a `.git` boundary or an unpinned intermediate config directory.
         if ancestor.join(".git").symlink_metadata().is_ok() || dir_has_any_agent_config(ancestor) {
             break;
         }
@@ -1515,9 +1490,6 @@ fn try_resolve_from_org_pins(
     None
 }
 
-/// Resolve cryptographically verified `agent-gate` runtime grants for `cwd` and `active_skills`.
-/// Fails closed (returns empty grants) on any signature failure, unsigned store, nested `.git`
-/// boundary, unpinned config file, BLAKE3 hash mismatch, or validation error.
 pub fn resolve_verified_grants(cwd: &str, active_skills: &[String]) -> ResolvedGateGrants {
     let trimmed = cwd.trim();
     if trimmed.is_empty() {
@@ -1560,7 +1532,6 @@ pub fn resolve_verified_grants(cwd: &str, active_skills: &[String]) -> ResolvedG
             continue;
         };
         let parsed = parse_declared_permissions(text);
-        // Fail closed on any invalid permission entry inside the file.
         if !parsed.errors.is_empty() || parsed.permissions.is_empty() {
             continue;
         }
@@ -1761,7 +1732,6 @@ permissions:
             return;
         }
 
-        // Verify subagent & agent-file skill activation detectors
         assert_eq!(
             detect_skill_activation(&ToolInvocation {
                 tool_name: "Task".into(),
@@ -1789,7 +1759,6 @@ permissions:
                 ..SessionState::default()
             };
 
-            // 1. Repo-scoped grants work at repo root and clean subdirectories without skill activation
             let subdir = canon_repo.join("services/api");
             assert_eq!(
                 evaluate_pre_tool(
@@ -1815,10 +1784,8 @@ permissions:
                 "gate-approved MCP should not taint the session"
             );
 
-            // Enable `strict_shell` to also test `permissions.tools` (`allow_commands`)
             policy.strict_shell = true;
 
-            // 2. Skill-scoped grants stay inactive until the skill/subagent is activated
             assert_eq!(
                 evaluate_pre_tool(&tainted, &bash_inv("helm history bee", &canon_repo), &policy)
                     .verdict,
@@ -1842,7 +1809,6 @@ permissions:
                 .is_some()
             );
 
-            // 3. Activating `bee-deploy` and `devops-engineer` unlocks their declared tools/hosts/MCPs
             assert!(tainted.record_active_skill("bee-deploy"));
             assert!(tainted.record_active_skill("devops-engineer"));
             assert_eq!(
@@ -1859,7 +1825,6 @@ permissions:
                 .verdict,
                 Verdict::Allow
             );
-            // Mutating `ask_commands` (`kubectl rollout`) still require confirmation
             assert_eq!(
                 evaluate_pre_tool(
                     &tainted,
@@ -1894,7 +1859,6 @@ permissions:
                 .is_none()
             );
 
-            // 4. Hard guardrails CANNOT be bypassed even in an approved repo with active skills
             assert_eq!(
                 evaluate_pre_tool(
                     &tainted,
@@ -1941,7 +1905,6 @@ permissions:
                 Verdict::Deny
             );
 
-            // 5. `deny_network` repo_profile and `untrusted_repos` override gate network/all grants
             policy.repo_profiles.insert(
                 canon_repo.to_string_lossy().into_owned(),
                 RepoProfile {
@@ -1989,7 +1952,6 @@ destinations:
         let canon_repo = fs::canonicalize(&repo_dir).unwrap();
         let repo_key = canon_repo.to_string_lossy().into_owned();
 
-        // 1. `sign_mode: "unsigned"` store MUST be refused
         fs::write(
             gate_dir.join("approved.json"),
             serde_json::to_vec_pretty(&json!({
@@ -2009,7 +1971,6 @@ destinations:
             assert!(resolve_verified_grants(&repo_key, &[]).is_empty());
         });
 
-        // Sign properly with SSH
         let signed_json = json!({
             "version": 1,
             "repos": {
@@ -2029,7 +1990,6 @@ destinations:
                 vec!["alerts.example.com"]
             );
 
-            // 2. Nested `.git` repository inside approved parent MUST NOT inherit parent grants
             let nested_git = canon_repo.join("vendor/third-party");
             fs::create_dir_all(nested_git.join(".git")).unwrap();
             assert!(
@@ -2037,7 +1997,6 @@ destinations:
                 "nested .git boundary must block grant inheritance"
             );
 
-            // 3. Intermediate subdirectory with its own unapproved CLAUDE.md MUST NOT inherit
             let sub_cfg = canon_repo.join("packages/unapproved");
             write_file_all(&sub_cfg.join("CLAUDE.md"), "# Unapproved subdir\n");
             assert!(
@@ -2045,7 +2004,6 @@ destinations:
                 "unapproved intermediate config dir must block grant inheritance"
             );
 
-            // 4. Dropping an unpinned `CLAUDE.local.md` at repo root invalidates all repo grants
             let unpinned = canon_repo.join("CLAUDE.local.md");
             write_file_all(&unpinned, "# Extra unpinned file\n");
             assert!(
@@ -2058,7 +2016,6 @@ destinations:
                 vec!["alerts.example.com"]
             );
 
-            // 5. Modifying `CLAUDE.md` after signing (BLAKE3 mismatch) invalidates all repo grants
             write_file_all(
                 &canon_repo.join("CLAUDE.md"),
                 &format!("{claude_md}\n# tampered\n"),
@@ -2073,7 +2030,6 @@ destinations:
                 vec!["alerts.example.com"]
             );
 
-            // 6. Corrupting `approved.json.sig` invalidates grants
             fs::write(gate_dir.join("approved.json.sig"), "corrupted-sig\n").unwrap();
             assert!(
                 resolve_verified_grants(&repo_key, &[]).is_empty(),
@@ -2147,7 +2103,6 @@ mcps:
             assert_eq!(grants.destinations, vec!["alerts.example.com"]);
             assert_eq!(grants.mcps, vec!["grafana"]);
 
-            // Tampering with the file on disk immediately revokes org-pin auto-grants
             write_file_all(&canon_repo.join("CLAUDE.md"), "# Modified unapproved\n");
             assert!(resolve_verified_grants(&canon_repo.to_string_lossy(), &[]).is_empty());
         });

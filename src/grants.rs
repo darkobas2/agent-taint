@@ -16,13 +16,10 @@ const TEMP_ROOTS: &[&str] = &["/tmp/", "/var/tmp/"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
-    /// `egress` (exact hostname) or `path` (path prefix under a shared temp root).
     pub kind: String,
     pub target: String,
-    /// Path grants only: also allow write/create/truncate (default read-only).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub write: bool,
-    /// Directory the grant is limited to (repo root); `None` = everywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(default)]
@@ -35,7 +32,6 @@ pub struct PathGrant {
     pub write: bool,
 }
 
-/// Parse `egress:<host>` / `path:<prefix>` and enforce the rememberable tier.
 pub fn parse_spec(spec: &str) -> Result<(String, String), String> {
     let (kind, target) = spec
         .split_once(':')
@@ -45,7 +41,6 @@ pub fn parse_spec(spec: &str) -> Result<(String, String), String> {
     Ok((kind, target))
 }
 
-/// Normalize a grant target, or explain why it can never be granted.
 pub fn validate(kind: &str, target: &str) -> Result<String, String> {
     match kind {
         "egress" => validate_host(target),
@@ -102,12 +97,9 @@ fn validate_path_prefix(raw: &str) -> Result<String, String> {
     Ok(p.to_string())
 }
 
-/// The grant an operator could add for a blocked runtime path, when that path is rememberable.
 pub fn suggest_path_prefix(path: &str) -> Option<String> {
     let root = TEMP_ROOTS.iter().find(|r| path.starts_with(*r))?;
     let first = path[root.len()..].split('/').next()?;
-    // Strip trailing pid/random parts so the grant survives the next test run:
-    // `agent-taint-discover-3916534` -> `agent-taint-discover-`.
     let stem = match first.find(|c: char| c.is_ascii_digit()) {
         Some(i) => &first[..i],
         None => first,
@@ -124,9 +116,6 @@ pub fn suggest_host(host: &str) -> Option<String> {
     validate_host(host).ok()
 }
 
-/// The grant (`kind`, `target`, `write`) that would remember a recorded runtime block, if the block
-/// is rememberable. Only `supervise` file/egress denials qualify; setuid, process-env, AF_UNIX, exec
-/// and hook-level policy blocks never do.
 pub fn suggestion_for_block(
     harness: Option<&str>,
     target_host: Option<&str>,
@@ -145,7 +134,6 @@ pub fn suggestion_for_block(
     if !(write || reason.contains("credential open")) || reason.contains("setuid") {
         return None;
     }
-    // Prefer the resolved path quoted last in the reason; fall back to an absolute raw detail.
     let quoted = reason
         .rsplit('`')
         .nth(1)
@@ -154,7 +142,6 @@ pub fn suggestion_for_block(
     suggest_path_prefix(path).map(|p| ("path".to_string(), p, write))
 }
 
-/// True when an existing (valid) grant already covers this suggestion.
 pub fn is_granted(grants: &[Grant], kind: &str, target: &str, write: bool) -> bool {
     grants.iter().any(|g| {
         g.kind == kind
@@ -163,7 +150,6 @@ pub fn is_granted(grants: &[Grant], kind: &str, target: &str, write: bool) -> bo
     })
 }
 
-/// One-line operator hint printed when a rememberable runtime block happens.
 pub fn hint_line(kind: &str, target: &str, write: bool) -> String {
     let w = if write { " --write" } else { "" };
     format!(
@@ -182,8 +168,6 @@ fn scope_matches(scope: Option<&str>, cwd: &Path) -> bool {
     }
 }
 
-/// Grants usable by a supervised command in `cwd`, given the session's taint state.
-/// Invalid entries (e.g. hand-edited into `policy.json`) are ignored.
 pub fn active(
     grants: &[Grant],
     cwd: &Path,
@@ -214,8 +198,6 @@ pub fn active(
     (hosts, paths)
 }
 
-/// True when every candidate form of a path (canonical and lexical) sits under one granted prefix
-/// that covers the requested access. Symlinks out of the temp dir resolve elsewhere and fail.
 pub fn path_granted(grants: &[PathGrant], candidates: &[&str], write: bool) -> bool {
     if grants.is_empty() || candidates.is_empty() {
         return false;
@@ -294,23 +276,20 @@ mod tests {
         let grants = vec![
             g("egress", "index.crates.io", false, Some("/home/u/repo")),
             g("path", "/tmp/at-", true, None),
-            g("path", "/home/u/.ssh/", false, None), // hand-edited, never valid
-            g("egress", "*.evil.com", false, None),  // hand-edited, never valid
+            g("path", "/home/u/.ssh/", false, None),
+            g("egress", "*.evil.com", false, None),
         ];
         let repo = Path::new("/home/u/repo/sub");
         let (h, p) = active(&grants, repo, false, false);
         assert_eq!(h, vec!["index.crates.io"]);
         assert_eq!(p, vec![PathGrant { prefix: "/tmp/at-".into(), write: true }]);
 
-        // Credentials touched: egress grants drop, path grants stay.
         let (h, p) = active(&grants, repo, false, true);
         assert!(h.is_empty());
         assert_eq!(p.len(), 1);
 
-        // Tainted: nothing applies.
         assert_eq!(active(&grants, repo, true, false), (vec![], vec![]));
 
-        // Out of scope: repo-scoped egress grant doesn't apply.
         let (h, _) = active(&grants, Path::new("/home/u/other"), false, false);
         assert!(h.is_empty());
         let (h, _) = active(&grants, Path::new("/home/u/repo-evil"), false, false);
@@ -373,7 +352,6 @@ mod tests {
         assert!(path_granted(&ro, &["/tmp/at-1/id_rsa"], false));
         assert!(!path_granted(&ro, &["/tmp/at-1/id_rsa"], true));
         assert!(path_granted(&rw, &["/tmp/at-1/.claude/settings.json"], true));
-        // Symlink resolving out of the temp dir: canonical candidate is elsewhere.
         assert!(!path_granted(&rw, &["/tmp/at-1/link", "/home/u/.ssh/id_rsa"], false));
         assert!(!path_granted(&rw, &["/tmp/at-1/../../home/u/.ssh/id_rsa"], false));
         assert!(!path_granted(&rw, &["/tmp/other/x"], false));

@@ -27,7 +27,9 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::audit::{print_nudge, print_review, run_interactive_review};
+use crate::audit::{
+    print_nudge, print_review, print_skill_manifest_suggestions, run_interactive_review,
+};
 use crate::cloud_mcp::{CloudMcpOptions, run_cloud_mcp};
 use crate::config_cmd::{
     ConfigKey, apply_config_mutation, build_core_config_view, print_core_config,
@@ -358,6 +360,15 @@ enum Cmd {
         /// Print a 1-line startup reminder if frequent unapproved taints/blocks exist (silent otherwise)
         #[arg(long)]
         nudge: bool,
+        /// Emit ready-to-sign `agent-gate` `permissions:` YAML manifests synthesized from audit.jsonl
+        #[arg(long)]
+        to_skill: bool,
+        /// Filter `--to-skill` output to a specific skill name (or attribute repo events to this skill)
+        #[arg(long)]
+        skill: Option<String>,
+        /// Filter `--to-skill` events to a specific project directory (default: current project scope)
+        #[arg(long)]
+        project: Option<PathBuf>,
     },
     /// Switch enforcement mode (taintd, enforce, confirm, guard, audit) in policy.json
     Mode {
@@ -1725,9 +1736,32 @@ fn real_main() -> Result<ExitCode> {
             json,
             interactive,
             nudge,
+            to_skill,
+            skill,
+            project,
         } => {
             if nudge {
                 print_nudge(&state_dir, &policy_path)?;
+            } else if to_skill {
+                let pol = load_policy(&policy_path).ok();
+                let cwd = std::env::current_dir().ok();
+                let proj_scope = match project {
+                    Some(p) => Some(
+                        fs::canonicalize(&p)
+                            .unwrap_or(p)
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    None => pol
+                        .as_ref()
+                        .and_then(|p| detect_project_scope(p, cwd.as_deref(), false, None)),
+                };
+                print_skill_manifest_suggestions(
+                    &state_dir,
+                    proj_scope.as_deref(),
+                    skill.as_deref(),
+                    json,
+                )?;
             } else if interactive {
                 let pol = load_policy(&policy_path)?;
                 let cwd = std::env::current_dir().ok();

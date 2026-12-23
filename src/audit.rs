@@ -1569,6 +1569,350 @@ pub fn run_interactive_review(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SuggestedSkillManifest {
+    pub target: String,
+    pub scope: String,
+    pub events: usize,
+    pub permissions: crate::gate_grants::DeclaredPermissions,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    pub yaml: String,
+}
+
+fn is_high_impact_or_destructive_tool_prefix(cmd: &str) -> bool {
+    let lower = cmd.trim().to_ascii_lowercase();
+    let def = Policy::default();
+    def.deny_commands
+        .iter()
+        .chain(def.ask_commands.iter())
+        .any(|pat| {
+            let pl = pat.to_ascii_lowercase();
+            lower == pl || lower.starts_with(&format!("{pl} "))
+        })
+        || matches!(
+            lower.split_whitespace().next().unwrap_or(""),
+            "rm" | "mv" | "chmod" | "chown" | "dd" | "shred" | "truncate" | "kill" | "pkill"
+        )
+}
+
+fn extract_manifest_tool_candidate(reason: &str, detail: Option<&str>) -> Option<String> {
+    if !reason.contains("shell command not in allow_commands") {
+        return None;
+    }
+    let cmdline = detail?.trim();
+    let mut words: Vec<String> = Vec::new();
+    for tok in cmdline.split_whitespace() {
+        if matches!(tok, "&&" | "||" | ";" | "|") {
+            break;
+        }
+        if words.is_empty() && tok.contains('=') && !tok.starts_with('-') {
+            continue;
+        }
+        let clean = tok.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')'));
+        if clean.is_empty() || clean.starts_with('$') {
+            if words.is_empty() {
+                return None;
+            }
+            break;
+        }
+        if clean.starts_with('-') {
+            if words.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if words.is_empty() {
+            let base = clean.rsplit('/').next().unwrap_or(clean);
+            if base.is_empty() {
+                return None;
+            }
+            words.push(base.to_string());
+            if !matches!(
+                base.to_ascii_lowercase().as_str(),
+                "kubectl" | "docker" | "podman" | "helm" | "git" | "cargo" | "gh"
+            ) {
+                break;
+            }
+        } else {
+            words.push(clean.to_string());
+            break;
+        }
+    }
+    if words.is_empty() {
+        None
+    } else {
+        Some(words.join(" "))
+    }
+}
+
+pub fn format_declared_permissions_yaml(
+    perms: &crate::gate_grants::DeclaredPermissions,
+    in_frontmatter: bool,
+) -> String {
+    let mut out = String::new();
+    if in_frontmatter {
+        out.push_str("permissions:\n");
+        let scope_str = match perms.scope {
+            crate::gate_grants::GrantScope::Skill => "skill",
+            crate::gate_grants::GrantScope::Repo => "repo",
+        };
+        let _ = writeln!(out, "  scope: {scope_str}");
+        let write_list = |buf: &mut String, key: &str, items: &[String]| {
+            if !items.is_empty() {
+                let _ = writeln!(buf, "  {key}:");
+                for it in items {
+                    let _ = writeln!(buf, "    - {it}");
+                }
+            }
+        };
+        write_list(&mut out, "tools", &perms.tools);
+        write_list(&mut out, "destinations", &perms.destinations);
+        write_list(&mut out, "mcps", &perms.mcps);
+        write_list(&mut out, "gh_api", &perms.gh_api);
+    } else {
+        out.push_str("```permissions\n");
+        if perms.scope == crate::gate_grants::GrantScope::Skill {
+            out.push_str("scope: skill\n");
+        }
+        let write_list = |buf: &mut String, key: &str, items: &[String]| {
+            if !items.is_empty() {
+                let _ = writeln!(buf, "{key}:");
+                for it in items {
+                    let _ = writeln!(buf, "  - {it}");
+                }
+            }
+        };
+        write_list(&mut out, "tools", &perms.tools);
+        write_list(&mut out, "destinations", &perms.destinations);
+        write_list(&mut out, "mcps", &perms.mcps);
+        write_list(&mut out, "gh_api", &perms.gh_api);
+        out.push_str("```\n");
+    }
+    out
+}
+
+pub fn suggest_skill_manifests(
+    entries: &[AuditEntry],
+    project_filter: Option<&str>,
+    skill_filter: Option<&str>,
+) -> Vec<SuggestedSkillManifest> {
+    #[derive(Default)]
+    struct Bucket {
+        events: usize,
+        tools: BTreeSet<String>,
+        destinations: BTreeSet<String>,
+        mcps: BTreeSet<String>,
+        gh_api: BTreeSet<String>,
+        skipped: BTreeSet<String>,
+    }
+
+    let proj_norm = project_filter
+        .map(|p| p.trim_end_matches('/').to_string())
+        .filter(|p| !p.is_empty());
+    let skill_norm = skill_filter
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
+
+    for e in entries {
+        if let Some(ref pf) = proj_norm {
+            let matches_proj = e.cwd.as_deref().is_some_and(|c| {
+                let ct = c.trim_end_matches('/');
+                ct == pf || ct.starts_with(&format!("{pf}/"))
+            });
+            if !matches_proj {
+                continue;
+            }
+        }
+
+        let bucket_key = match (&skill_norm, e.skill.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+            (Some(target_skill), Some(ev_skill)) => {
+                if !ev_skill.eq_ignore_ascii_case(target_skill) {
+                    continue;
+                }
+                target_skill.clone()
+            }
+            (Some(target_skill), None) => {
+                // When `--skill <name>` is explicitly requested, fold matching repo traffic into `<name>`
+                // so operators can bootstrap a brand-new SKILL.md from unattributed repo sessions too.
+                target_skill.clone()
+            }
+            (None, Some(ev_skill)) => ev_skill.to_string(),
+            (None, None) => "repo".to_string(),
+        };
+
+        let b = buckets.entry(bucket_key).or_default();
+        b.events += 1;
+
+        if let Some(ref srv) = e.mcp_server {
+            match crate::gate_grants::validate_mcp_entry(srv) {
+                Ok(v) => {
+                    b.mcps.insert(v);
+                }
+                Err(why) => {
+                    b.skipped.insert(format!("mcp `{srv}`: {why}"));
+                }
+            }
+        }
+
+        if let Some(host) = e
+            .target_host
+            .as_deref()
+            .filter(|h| is_valid_host_or_url_prefix(h))
+            .map(String::from)
+            .or_else(|| {
+                if e.phase == "pre" {
+                    extract_web_tool_host_fallback(&e.reason, e.detail.as_deref())
+                } else {
+                    None
+                }
+            })
+            && !matches!(
+                host.to_ascii_lowercase().as_str(),
+                "localhost" | "127.0.0.1" | "::1" | "[::1]"
+            )
+        {
+            match crate::gate_grants::validate_destination_entry(&host) {
+                Ok(v) => {
+                    b.destinations.insert(v);
+                }
+                Err(why) => {
+                    b.skipped.insert(format!("destination `{host}`: {why}"));
+                }
+            }
+        }
+
+        if e.phase == "pre" {
+            if let Some(prefix) = extract_suggested_gh_api_prefix(&e.reason) {
+                match crate::gate_grants::validate_gh_api_entry(&prefix) {
+                    Ok(v) => {
+                        b.gh_api.insert(v);
+                    }
+                    Err(why) => {
+                        b.skipped.insert(format!("gh_api `{prefix}`: {why}"));
+                    }
+                }
+            }
+            if let Some(cmd) = extract_manifest_tool_candidate(&e.reason, e.detail.as_deref()) {
+                if is_high_impact_or_destructive_tool_prefix(&cmd) {
+                    b.skipped.insert(format!(
+                        "tool `{cmd}`: mutating/high-impact command excluded from auto-allow manifest"
+                    ));
+                } else {
+                    match crate::gate_grants::validate_tool_command_entry(&cmd) {
+                        Ok(v) => {
+                            b.tools.insert(v);
+                        }
+                        Err(why) => {
+                            b.skipped.insert(format!("tool `{cmd}`: {why}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (target, b) in buckets {
+        let is_skill = target != "repo";
+        let scope_enum = if is_skill {
+            crate::gate_grants::GrantScope::Skill
+        } else {
+            crate::gate_grants::GrantScope::Repo
+        };
+        let perms = crate::gate_grants::DeclaredPermissions {
+            scope: scope_enum,
+            tools: b.tools.into_iter().collect(),
+            destinations: b.destinations.into_iter().collect(),
+            mcps: b.mcps.into_iter().collect(),
+            gh_api: b.gh_api.into_iter().collect(),
+        };
+        if perms.is_empty() && b.skipped.is_empty() {
+            continue;
+        }
+        let yaml = format_declared_permissions_yaml(&perms, is_skill);
+        out.push(SuggestedSkillManifest {
+            target,
+            scope: if is_skill { "skill".into() } else { "repo".into() },
+            events: b.events,
+            permissions: perms,
+            skipped: b.skipped.into_iter().collect(),
+            yaml,
+        });
+    }
+    out.sort_by(|a, b| {
+        (a.target == "repo")
+            .cmp(&(b.target == "repo"))
+            .then_with(|| b.events.cmp(&a.events))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    out
+}
+
+pub fn print_skill_manifest_suggestions(
+    state_dir: &Path,
+    project_filter: Option<&str>,
+    skill_filter: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    let (path, entries) = load_audit_entries(state_dir)?;
+    let suggestions = suggest_skill_manifests(&entries, project_filter, skill_filter);
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&suggestions)?);
+        return Ok(());
+    }
+
+    if suggestions.is_empty() {
+        println!(
+            "No grantable skill/repo permissions observed in {}{}.",
+            path.display(),
+            project_filter
+                .map(|p| format!(" for project `{p}`"))
+                .unwrap_or_default()
+        );
+        return Ok(());
+    }
+
+    let st = crate::ui::Style::stdout();
+    println!(
+        "{}",
+        st.section("Suggested agent-gate Permission Manifests")
+    );
+    for s in &suggestions {
+        let header = if s.scope == "skill" {
+            format!(
+                "# Skill `{}` ({} audit event(s)) — paste into SKILL.md YAML frontmatter:",
+                s.target, s.events
+            )
+        } else {
+            format!(
+                "# Repository-wide ({} audit event(s)) — paste into CLAUDE.md / AGENTS.md:",
+                s.events
+            )
+        };
+        println!("{}", st.bold(&header));
+        if !s.permissions.is_empty() {
+            print!("{}", s.yaml);
+        } else {
+            println!("  (no safe auto-grantable items)");
+        }
+        for sk in &s.skipped {
+            println!("  {}", st.dim(&format!("# skipped: {sk}")));
+        }
+        println!();
+    }
+    println!(
+        "{} apply automatically to repo files with {} and sign with {}.",
+        st.bold("Next:"),
+        st.cyan("agent-gate suggest-permissions --apply"),
+        st.cyan("agent-gate approve")
+    );
+    Ok(())
+}
+
 pub fn print_review(
     state_dir: &Path,
     policy: Option<&Policy>,
@@ -2148,5 +2492,135 @@ mod tests {
         let log_path = audit_log_path(&state_dir);
         assert_eq!(fs::metadata(&log_path).unwrap().mode() & 0o777, 0o600);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn suggest_skill_manifests_emits_valid_scoped_yaml_and_skips_unsafe_or_multi_tenant() {
+        let entries = vec![
+            AuditEntry {
+                timestamp_unix: 100,
+                session_id: "s1".into(),
+                phase: "post".into(),
+                tool: "mcp__grafana__query_prometheus".into(),
+                action: "taint".into(),
+                audit_only: false,
+                mcp_server: Some("grafana".into()),
+                target_host: None,
+                reason: "MCP call".into(),
+                cwd: Some("/work/bee-ops".into()),
+                detail: None,
+                skill: Some("bee-monitoring".into()),
+                harness: Some("claude".into()),
+                fleet_managed: None,
+            },
+            AuditEntry {
+                timestamp_unix: 101,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: Some("prometheus.bee1.internal".into()),
+                reason: "agent-taint: BLOCKED (network egress (`curl`) to untrusted host `prometheus.bee1.internal` blocked in tainted session)".into(),
+                cwd: Some("/work/bee-ops/sub".into()),
+                detail: Some("curl -s https://prometheus.bee1.internal/api/v1/query".into()),
+                skill: Some("bee-monitoring".into()),
+                harness: Some("claude".into()),
+                fleet_managed: None,
+            },
+            AuditEntry {
+                timestamp_unix: 102,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "ask".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint (strict): shell command not in allow_commands requires confirmation".into(),
+                cwd: Some("/work/bee-ops".into()),
+                detail: Some("kubectl get pods -n monitoring".into()),
+                skill: Some("bee-monitoring".into()),
+                harness: Some("claude".into()),
+                fleet_managed: None,
+            },
+            // Unsafe/multi-tenant items that must be skipped, never blindly emitted:
+            AuditEntry {
+                timestamp_unix: 103,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: Some("github.com".into()),
+                reason: "blocked host".into(),
+                cwd: Some("/work/bee-ops".into()),
+                detail: None,
+                skill: Some("bee-monitoring".into()),
+                harness: Some("claude".into()),
+                fleet_managed: None,
+            },
+            AuditEntry {
+                timestamp_unix: 104,
+                session_id: "s1".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "ask".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint (strict): shell command not in allow_commands requires confirmation".into(),
+                cwd: Some("/work/bee-ops".into()),
+                detail: Some("python3 -c 'import os'".into()),
+                skill: Some("bee-monitoring".into()),
+                harness: Some("claude".into()),
+                fleet_managed: None,
+            },
+            // Repo-level `gh api` event without active skill:
+            AuditEntry {
+                timestamp_unix: 105,
+                session_id: "s2".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "ask".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: None,
+                reason: "agent-taint: `gh api` endpoint `orgs/ethersphere/members` is not allowlisted (run `agent-taint allow-gh-api add orgs/ethersphere/`)".into(),
+                cwd: Some("/work/bee-ops".into()),
+                detail: Some("gh api orgs/ethersphere/members".into()),
+                skill: None,
+                harness: Some("claude".into()),
+                fleet_managed: None,
+            },
+        ];
+
+        let manifests = suggest_skill_manifests(&entries, Some("/work/bee-ops"), None);
+        assert_eq!(manifests.len(), 2);
+
+        let skill_m = &manifests[0];
+        assert_eq!(skill_m.target, "bee-monitoring");
+        assert_eq!(skill_m.scope, "skill");
+        assert_eq!(skill_m.permissions.mcps, vec!["grafana"]);
+        assert_eq!(
+            skill_m.permissions.destinations,
+            vec!["prometheus.bee1.internal"]
+        );
+        assert_eq!(skill_m.permissions.tools, vec!["kubectl get"]);
+        assert!(skill_m.skipped.iter().any(|s| s.contains("github.com")));
+        assert!(skill_m.skipped.iter().any(|s| s.contains("python3")));
+
+        // Round-trip verify emitted frontmatter YAML with `gate_grants::parse_declared_permissions`!
+        let wrapped_md = format!("---\nname: bee-monitoring\n{}---\n# Body\n", skill_m.yaml);
+        let parsed = crate::gate_grants::parse_declared_permissions(&wrapped_md);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        assert_eq!(parsed.permissions, skill_m.permissions);
+
+        let repo_m = &manifests[1];
+        assert_eq!(repo_m.target, "repo");
+        assert_eq!(repo_m.scope, "repo");
+        assert_eq!(repo_m.permissions.gh_api, vec!["orgs/ethersphere"]);
     }
 }

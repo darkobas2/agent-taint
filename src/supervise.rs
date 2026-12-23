@@ -156,7 +156,19 @@ fn gpg_env_allowed(environ: &[u8]) -> bool {
     })
 }
 
-const SYSTEM_LIB_DIRS: &[&str] = &["/usr/", "/lib/", "/lib64/", "/nix/store/", "/gnu/store/"];
+const SYSTEM_LIB_DIRS: &[&str] = &[
+    "/usr/",
+    "/lib/",
+    "/lib64/",
+    "/bin/",
+    "/sbin/",
+    "/opt/",
+    "/snap/",
+    "/nix/store/",
+    "/gnu/store/",
+    "/run/current-system/",
+    "/home/linuxbrew/.linuxbrew/",
+];
 
 fn gpg_maps_allowed(maps: &str) -> bool {
     maps.lines().all(|line| {
@@ -172,6 +184,110 @@ fn is_gpg_signing_socket(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     matches!(name, "s.gpg-agent" | "s.keyboxd") && lower.contains("gnupg")
+}
+
+fn is_container_runtime_socket(why: &str) -> bool {
+    why == "container runtime socket"
+}
+
+fn is_ssh_agent_socket_reason(why: &str) -> bool {
+    matches!(
+        why,
+        "SSH agent socket ($SSH_AUTH_SOCK)" | "credential agent socket"
+    )
+}
+
+fn docker_readonly_argv_allowed(argv: &[String], untainted: bool) -> bool {
+    if argv.len() < 2 {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--" {
+            return false;
+        }
+        if matches!(a, "-D" | "--debug" | "-v" | "--version") {
+            if matches!(a, "-v" | "--version") && i + 1 == argv.len() {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(a, "-l" | "--log-level" | "-c" | "--context" | "--config") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--log-level=")
+            || a.starts_with("--context=")
+            || a.starts_with("--config=")
+        {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return false;
+        }
+        break;
+    }
+    let Some(sub) = argv.get(i).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    match sub.as_str() {
+        "ps" | "images" | "logs" | "stats" | "top" | "port" | "version" | "info" | "history" => {
+            true
+        }
+        "inspect" => untainted,
+        "container" => argv.get(i + 1).is_some_and(|s| {
+            let s2 = s.to_ascii_lowercase();
+            matches!(
+                s2.as_str(),
+                "ls" | "list" | "ps" | "logs" | "stats" | "top" | "port"
+            ) || (untainted && s2 == "inspect")
+        }),
+        "image" => argv.get(i + 1).is_some_and(|s| {
+            let s2 = s.to_ascii_lowercase();
+            matches!(s2.as_str(), "ls" | "list" | "history") || (untainted && s2 == "inspect")
+        }),
+        "network" | "volume" => argv.get(i + 1).is_some_and(|s| {
+            let s2 = s.to_ascii_lowercase();
+            matches!(s2.as_str(), "ls" | "list") || (untainted && s2 == "inspect")
+        }),
+        "compose" => argv.get(i + 1).is_some_and(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "ps" | "logs" | "ls" | "version"
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn ssh_client_argv_safe(argv: &[String]) -> bool {
+    let lower_joined = argv.iter().skip(1).map(|s| s.to_ascii_lowercase()).collect::<Vec<_>>();
+    !lower_joined.iter().any(|a| {
+        a.contains("proxycommand")
+            || a.contains("localcommand")
+            || a.contains("knownhostscommand")
+    })
+}
+
+fn trusted_cli_env_allowed(environ: &[u8]) -> bool {
+    environ.split(|&b| b == 0).all(|kv| {
+        let key = kv.split(|&b| b == b'=').next().unwrap_or(kv);
+        let key = String::from_utf8_lossy(key).to_ascii_uppercase();
+        !((key.starts_with("LD_") && key != "LD_LIBRARY_PATH")
+            || matches!(
+                key.as_str(),
+                "GCONV_PATH"
+                    | "MALLOC_CONF"
+                    | "SSH_ASKPASS"
+                    | "SSH_ASKPASS_REQUIRE"
+                    | "GIT_SSH_COMMAND"
+                    | "GIT_SSH"
+                    | "DOCKER_HOST"
+            ))
+    })
 }
 
 #[cfg(all(
@@ -1233,8 +1349,8 @@ mod linux {
     ];
 
     const TRUSTED_CLI_EXE_NAMES: &[&str] = &[
-        "ssh", "scp", "sftp", "gh", "glab", "kubectl", "helm", "aws", "gcloud", "ps", "pgrep",
-        "pkill", "pidof", "htop", "top",
+        "ssh", "scp", "sftp", "gh", "glab", "kubectl", "helm", "aws", "gcloud", "az", "vault",
+        "docker", "podman", "ps", "pgrep", "pkill", "pidof", "htop", "top",
     ];
 
     fn is_untrusted_exe_path(path: &Path, workspace_cwd: Option<&Path>) -> bool {
@@ -1443,7 +1559,12 @@ mod linux {
         }
     }
 
-    fn client_allowed_own_config(exe_base: Option<&str>, resolved_str: &str, write_intent: bool) -> bool {
+    fn client_allowed_own_config(
+        exe_base: Option<&str>,
+        resolved_str: &str,
+        write_intent: bool,
+        untainted_clean_proc: bool,
+    ) -> bool {
         if write_intent {
             return false;
         }
@@ -1453,17 +1574,28 @@ mod linux {
         let lower = resolved_str.to_ascii_lowercase();
         match exe {
             "ssh" | "scp" | "sftp" => {
-                (lower.ends_with("/.ssh/config")
-                    || lower.contains("/.ssh/config.d/")
-                    || lower.ends_with("/.ssh/known_hosts")
-                    || lower.ends_with("/.ssh/known_hosts2"))
-                    && !lower.contains("id_rsa")
-                    && !lower.contains("id_ed25519")
-                    && !lower.contains("id_ecdsa")
+                if untainted_clean_proc {
+                    lower.contains("/.ssh/") && !lower.ends_with("authorized_keys")
+                } else {
+                    (lower.ends_with("/.ssh/config")
+                        || lower.contains("/.ssh/config.d/")
+                        || lower.ends_with("/.ssh/known_hosts")
+                        || lower.ends_with("/.ssh/known_hosts2"))
+                        && !lower.contains("id_rsa")
+                        && !lower.contains("id_ed25519")
+                        && !lower.contains("id_ecdsa")
+                }
             }
             "gh" => lower.contains("/.config/gh/"),
             "glab" => lower.contains("/.config/glab-cli/"),
             "kubectl" | "helm" => lower.contains("/.kube/config") || lower.ends_with("kubeconfig"),
+            "aws" if untainted_clean_proc => lower.contains("/.aws/"),
+            "gcloud" if untainted_clean_proc => lower.contains("/.config/gcloud/"),
+            "az" if untainted_clean_proc => lower.contains("/.azure/"),
+            "vault" if untainted_clean_proc => lower.ends_with("/.vault-token"),
+            "docker" | "podman" if untainted_clean_proc => {
+                lower.ends_with("/.docker/config.json") || lower.contains("/.config/containers/")
+            }
             "agent-taint" | "agent-gate" => {
                 lower.contains("/.config/agent-taint/")
                     || lower.contains("/.config/agent-gate/")
@@ -1719,6 +1851,48 @@ mod linux {
             })
         }
 
+        fn child_has_unmodified_loader_and_maps(&self, pid: u32) -> bool {
+            let Ok(env) = fs::read(format!("/proc/{pid}/environ")) else {
+                return false;
+            };
+            if !trusted_cli_env_allowed(&env) {
+                return false;
+            }
+            fs::read_to_string(format!("/proc/{pid}/maps"))
+                .is_ok_and(|maps| gpg_maps_allowed(&maps))
+        }
+
+        fn read_live_child_argv(&self, pid: u32) -> Option<Vec<String>> {
+            let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            Some(
+                raw.split(|&b| b == 0)
+                    .filter(|a| !a.is_empty())
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect(),
+            )
+        }
+
+        fn docker_readonly_client(&self, pid: u32, trusted_cli: Option<&str>) -> bool {
+            if !matches!(trusted_cli, Some("docker" | "podman")) {
+                return false;
+            }
+            let Some(argv) = self.read_live_child_argv(pid) else {
+                return false;
+            };
+            docker_readonly_argv_allowed(&argv, self.allow_gpg_signing)
+                && self.child_has_unmodified_loader_and_maps(pid)
+        }
+
+        fn ssh_agent_client(&self, pid: u32, trusted_cli: Option<&str>) -> bool {
+            if !self.allow_gpg_signing || !matches!(trusted_cli, Some("ssh" | "scp" | "sftp")) {
+                return false;
+            }
+            let Some(argv) = self.read_live_child_argv(pid) else {
+                return false;
+            };
+            ssh_client_argv_safe(&argv) && self.child_has_unmodified_loader_and_maps(pid)
+        }
+
         /// True when `pid` is a trusted gpg client whose live argv only signs/verifies/lists.
         /// Reads `/proc/<pid>/cmdline` after exec, so an argv swapped during `execve` can't pass.
         fn gpg_signing_client(&self, pid: u32, trusted_cli: Option<&str>) -> bool {
@@ -1859,11 +2033,16 @@ mod linux {
                 }
             }
 
-            if blocked.is_some()
-                && is_gpg_signing_socket(&display_path)
-                && self.gpg_signing_client(pid, self.trusted_exes.classify_child(pid).trusted_cli.as_deref())
-            {
-                blocked = None;
+            if let Some(why) = blocked {
+                let trusted_cli = self.trusted_exes.classify_child(pid).trusted_cli;
+                let cli_ref = trusted_cli.as_deref();
+                if (is_gpg_signing_socket(&display_path) && self.gpg_signing_client(pid, cli_ref))
+                    || (is_container_runtime_socket(why)
+                        && self.docker_readonly_client(pid, cli_ref))
+                    || (is_ssh_agent_socket_reason(why) && self.ssh_agent_client(pid, cli_ref))
+                {
+                    blocked = None;
+                }
             }
             if let Some(why) = blocked {
                 let reason = format!(
@@ -2089,6 +2268,10 @@ mod linux {
                     child_exe.trusted_cli.as_deref(),
                     &proc_normalized,
                     write_intent,
+                    self.allow_gpg_signing
+                        && (matches!(child_exe.trusted_cli.as_deref(), Some("ssh" | "scp" | "sftp"))
+                            .then(|| self.ssh_agent_client(notif.pid, child_exe.trusted_cli.as_deref()))
+                            .unwrap_or_else(|| self.child_has_unmodified_loader_and_maps(notif.pid))),
                 )
                 && !self.path_granted(&proc_normalized, &raw_path, write_intent)
                 && !(gpg_home_path_allowed(&proc_normalized, write_intent)
@@ -3968,5 +4151,98 @@ mod tests {
         drop(stream);
         drop(dns_proxy);
         let _ = std::fs::remove_dir_all(&tmp_state);
+    }
+
+    #[test]
+    fn docker_readonly_argv_and_inode_registry_defeat_renamed_focker_and_mutations() {
+        use std::path::{Path, PathBuf};
+
+        use crate::supervise::docker_readonly_argv_allowed;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        use crate::supervise::linux::TrustedExeRegistry;
+
+        let split = |s: &str| -> Vec<String> { s.split_whitespace().map(String::from).collect() };
+
+        // Read-only container inspection allowed (both clean and tainted):
+        for cmd in [
+            "docker ps -a",
+            "docker --context prod logs --tail 50 web",
+            "docker compose logs api",
+            "docker container ls",
+            "docker image ls",
+            "podman stats --no-stream",
+            "docker version",
+        ] {
+            assert!(
+                docker_readonly_argv_allowed(&split(cmd), true),
+                "expected clean allow: {cmd}"
+            );
+            assert!(
+                docker_readonly_argv_allowed(&split(cmd), false),
+                "expected tainted allow: {cmd}"
+            );
+        }
+
+        // `docker inspect` may expose container `.Config.Env` secrets: allowed only when untainted!
+        assert!(docker_readonly_argv_allowed(&split("docker inspect web"), true));
+        assert!(!docker_readonly_argv_allowed(&split("docker inspect web"), false));
+        assert!(docker_readonly_argv_allowed(
+            &split("docker container inspect web"),
+            true
+        ));
+        assert!(!docker_readonly_argv_allowed(
+            &split("docker container inspect web"),
+            false
+        ));
+
+        // Container escape / mutation / custom host flags must NEVER pass:
+        for bad in [
+            "docker run --rm -v /:/host alpine cat /host/etc/shadow",
+            "docker exec -it web sh",
+            "docker cp web:/app/.env .",
+            "docker build .",
+            "docker -H unix:///tmp/custom.sock ps",
+            "docker compose up -d",
+            "docker system prune -af",
+        ] {
+            assert!(
+                !docker_readonly_argv_allowed(&split(bad), true),
+                "expected block on mutating/escape argv: {bad}"
+            );
+        }
+
+        // Renamed binary `/tmp/focker` or workspace `./docker` gets `trusted_cli: None` even if mode is 0755!
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let reg = TrustedExeRegistry::from_parts(
+                std::collections::HashMap::new(),
+                std::collections::HashSet::from([("docker".to_string(), 1, 9999)]),
+                Some(PathBuf::from("/home/u/proj")),
+            );
+            assert_eq!(
+                reg.classify_exe_meta(Path::new("/usr/bin/docker"), 1, 9999, 0, 0o100755)
+                    .trusted_cli
+                    .as_deref(),
+                Some("docker")
+            );
+            assert_eq!(
+                reg.classify_exe_meta(Path::new("/tmp/focker"), 1, 9999, 1000, 0o100755)
+                    .trusted_cli,
+                None,
+                "renamed /tmp/focker must never inherit docker trust"
+            );
+            assert_eq!(
+                reg.classify_exe_meta(Path::new("/home/u/proj/docker"), 1, 9999, 0, 0o100755)
+                    .trusted_cli,
+                None,
+                "workspace ./docker binary must never inherit docker trust"
+            );
+        }
     }
 }

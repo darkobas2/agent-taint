@@ -2287,6 +2287,10 @@ fn run_allow(
         eprintln!("agent-taint: --write only applies to path grants");
         return Ok(ExitCode::from(2));
     }
+    if write && !grants::is_temp_grant_target(&target) {
+        eprintln!("agent-taint: --write path grants are only permitted under /tmp/ and /var/tmp/");
+        return Ok(ExitCode::from(2));
+    }
     let scope = if global { None } else { Some(repo_scope_for_cwd()?) };
     let grant = grants::Grant {
         kind: kind.clone(),

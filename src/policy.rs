@@ -134,7 +134,7 @@ pub struct Policy {
     pub strict_shell: bool,
     #[serde(default)]
     pub auto_sandbox_on_taint: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub runtime_supervise: bool,
     #[serde(default = "default_true")]
     pub ask_on_git_push: bool,
@@ -283,6 +283,15 @@ fn default_ask_commands() -> Vec<String> {
         "docker service rm",
         "aws s3 cp",
         "aws s3 sync",
+        "npm install",
+        "npm i",
+        "npm add",
+        "pnpm add",
+        "yarn add",
+        "bun add",
+        "pip install",
+        "pip3 install",
+        "cargo install",
     ]
     .into_iter()
     .map(String::from)
@@ -356,7 +365,7 @@ impl Default for Policy {
             taint_all_mcp: true,
             strict_shell: false,
             auto_sandbox_on_taint: false,
-            runtime_supervise: false,
+            runtime_supervise: true,
             ask_on_git_push: true,
             untrusted_repos: Vec::new(),
             repo_profiles: BTreeMap::new(),
@@ -2310,14 +2319,148 @@ fn has_source_or_doc_extension(file_name: &str) -> bool {
     )
 }
 
+fn is_system_public_ca_cert_path(lower: &str) -> bool {
+    lower == "/etc/ssl/cert.pem"
+        || lower.starts_with("/etc/ssl/certs/")
+        || lower.starts_with("/etc/pki/tls/certs/")
+        || lower.starts_with("/etc/pki/ca-trust/extracted/")
+        || lower.starts_with("/usr/share/ca-certificates/")
+        || lower.starts_with("/usr/share/pki/trust/")
+        || lower.starts_with("/system/library/openssl/certs/")
+}
+
+fn is_public_only_pem_bytes(data: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let mut saw_public_block = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("-----BEGIN ")
+            && let Some(label) = rest.strip_suffix("-----")
+        {
+            let upper = label.trim().to_ascii_uppercase();
+            if matches!(
+                upper.as_str(),
+                "CERTIFICATE"
+                    | "TRUSTED CERTIFICATE"
+                    | "X509 CERTIFICATE"
+                    | "PUBLIC KEY"
+                    | "RSA PUBLIC KEY"
+                    | "EC PUBLIC KEY"
+            ) {
+                saw_public_block = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_public_block
+}
+
+fn resolve_existing_file_for_inspection(path: &str, cwd: Option<&str>) -> Option<PathBuf> {
+    let candidates = normalize_tool_path_candidates(path, cwd);
+    for cand in std::iter::once(path).chain(candidates.iter().map(String::as_str)) {
+        let pb = if Path::new(cand).is_absolute() {
+            PathBuf::from(cand)
+        } else if let Some(c) = cwd {
+            Path::new(c).join(cand)
+        } else {
+            continue;
+        };
+        if let Ok(meta) = fs::metadata(&pb)
+            && meta.is_file()
+        {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+fn is_verified_public_only_pem_on_disk(path: &str, cwd: Option<&str>) -> bool {
+    let Some(pb) = resolve_existing_file_for_inspection(path, cwd) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&pb) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 1_048_576 {
+        return false;
+    }
+    fs::read(&pb).is_ok_and(|bytes| is_public_only_pem_bytes(&bytes))
+}
+
+fn is_benign_schema_or_fixture_keyword_path(
+    lower: &str,
+    file_name: &str,
+    raw_path: &str,
+    cwd: Option<&str>,
+) -> bool {
+    let is_schema = [
+        ".schema.json",
+        "_schema.json",
+        "-schema.json",
+        ".schema.yaml",
+        "_schema.yaml",
+        "-schema.yaml",
+        ".schema.yml",
+        "_schema.yml",
+        "-schema.yml",
+    ]
+    .iter()
+    .any(|sfx| file_name.ends_with(sfx));
+
+    let norm = format!("/{}", lower.trim_start_matches('/'));
+    let in_workspace = cwd.is_none_or(|c| path_is_within_safe_workspace(raw_path, Some(c)));
+    let in_fixture_dir = in_workspace
+        && [
+            "/tests/fixtures/",
+            "/test/fixtures/",
+            "/testdata/",
+            "/__fixtures__/",
+            "/__mocks__/",
+        ]
+        .iter()
+        .any(|seg| norm.contains(seg));
+
+    if !is_schema && !in_fixture_dir {
+        return false;
+    }
+    if let Some(pb) = resolve_existing_file_for_inspection(raw_path, cwd) {
+        let Ok(meta) = fs::metadata(&pb) else {
+            return false;
+        };
+        if meta.len() > 262_144 {
+            return false;
+        }
+        if let Ok(bytes) = fs::read(&pb) {
+            let text_upper = String::from_utf8_lossy(&bytes).to_ascii_uppercase();
+            if text_upper.contains("PRIVATE KEY-----") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn matches_credential_path_single(
     path: &str,
+    cwd: Option<&str>,
     policy: &Policy,
     require_path_for_keywords: bool,
 ) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase();
-    for pat in CREDENTIAL_PATH_PATTERNS {
+    for &pat in CREDENTIAL_PATH_PATTERNS {
         if lower.contains(pat) {
+            if pat == ".pem"
+                && !CREDENTIAL_PATH_PATTERNS
+                    .iter()
+                    .any(|&other| other != ".pem" && lower.contains(other))
+                && (is_system_public_ca_cert_path(&lower)
+                    || is_verified_public_only_pem_on_disk(path, cwd))
+            {
+                continue;
+            }
             return Some("sensitive credential path");
         }
     }
@@ -2348,6 +2491,7 @@ fn matches_credential_path_single(
         || file_name.ends_with(".key")
         || (looks_like_file
             && !has_source_or_doc_extension(file_name)
+            && !is_benign_schema_or_fixture_keyword_path(&lower, file_name, path, cwd)
             && (file_name.contains("secret") || file_name.contains("credential")))
     {
         return Some("sensitive credential/env file");
@@ -2383,19 +2527,52 @@ fn matches_credential_path_impl(
     policy: &Policy,
     require_path_for_keywords: bool,
 ) -> Option<&'static str> {
-    if let Some(hit) = matches_credential_path_single(path, policy, require_path_for_keywords) {
+    if let Some(hit) = matches_credential_path_single(path, cwd, policy, require_path_for_keywords)
+    {
         return Some(hit);
     }
     if !require_path_for_keywords || is_path_like_shell_token(path) {
         for cand in normalize_tool_path_candidates(path, cwd) {
             if let Some(hit) =
-                matches_credential_path_single(&cand, policy, require_path_for_keywords)
+                matches_credential_path_single(&cand, cwd, policy, require_path_for_keywords)
             {
                 return Some(hit);
             }
         }
     }
     None
+}
+
+fn clean_session_path_is_granted(
+    state: &SessionState,
+    raw_path: &str,
+    cwd: Option<&str>,
+    policy: &Policy,
+    write: bool,
+) -> bool {
+    if state.tainted || policy.grants.is_empty() {
+        return false;
+    }
+    let cwd_path = cwd.map(Path::new).unwrap_or_else(|| Path::new("/"));
+    let (_, path_grants) =
+        crate::grants::active(&policy.grants, cwd_path, state.tainted, state.secrets_accessed);
+    if path_grants.is_empty() {
+        return false;
+    }
+    let mut cands = normalize_tool_path_candidates(raw_path, cwd);
+    if raw_path.starts_with('/') && !cands.iter().any(|c| c == raw_path) {
+        cands.push(raw_path.to_string());
+    }
+    if let Some(pb) = resolve_existing_file_for_inspection(raw_path, cwd)
+        && let Ok(canon) = fs::canonicalize(&pb)
+    {
+        let cs = canon.to_string_lossy().into_owned();
+        if !cands.contains(&cs) {
+            cands.push(cs);
+        }
+    }
+    let refs: Vec<&str> = cands.iter().map(String::as_str).collect();
+    crate::grants::path_granted(&path_grants, &refs, write)
 }
 
 pub(crate) fn matches_credential_path(
@@ -10500,7 +10677,18 @@ fn inline_script_spawns_subprocess(script_lower: &str) -> bool {
         || script_lower.contains("do shell script")
 }
 
-fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
+fn cmd_contains_decode_gadget(cmd_lower: &str) -> bool {
+    cmd_lower.contains("base64")
+        || cmd_lower.contains("xxd")
+        || cmd_lower.contains("openssl enc")
+        || cmd_lower.contains("uudecode")
+        || cmd_lower.contains("\\x")
+}
+
+fn shell_has_obfuscated_exec_with_supervise(
+    raw_cmd: &str,
+    supervised_shell_exec: bool,
+) -> Option<&'static str> {
     let norm = pre_normalize_shell(raw_cmd);
     let cmd = norm.as_str();
     if cmd.contains(NESTED_CAP_SENTINEL) {
@@ -10510,6 +10698,7 @@ fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
     if has_active_indirect_var_expansion(&stripped_docs) {
         return Some("indirect shell variable expansion (`${!...}`) blocked in tainted session");
     }
+    let has_decode_gadget = cmd_contains_decode_gadget(&cmd.to_ascii_lowercase());
 
     let var_env = ShellVarEnv::from_command(cmd);
     let parsed_segments = split_shell_segments_with_meta(cmd);
@@ -10557,14 +10746,18 @@ fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
             if is_inline_interpreter(&base) {
                 has_inline_script_interp = true;
             }
-            if matches!(base.as_str(), "awk" | "gawk" | "mawk" | "nawk")
+            if !supervised_shell_exec
+                && matches!(base.as_str(), "awk" | "gawk" | "mawk" | "nawk")
                 && args[1..]
                     .iter()
                     .any(|a| a.contains("system(") || a.contains("system ("))
             {
                 return Some("`awk` `system()` execution blocked in tainted session");
             }
-            if matches!(base.as_str(), "sed" | "gsed") && sed_args_have_exec(&args[1..]) {
+            if !supervised_shell_exec
+                && matches!(base.as_str(), "sed" | "gsed")
+                && sed_args_have_exec(&args[1..])
+            {
                 return Some("`sed` `e` command execution blocked in tainted session");
             }
             if matches!(base.as_str(), "tar" | "gtar" | "bsdtar")
@@ -10627,12 +10820,14 @@ fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
                 }
             }
 
-            if is_shell_interpreter(&base)
+            if !supervised_shell_exec
+                && is_shell_interpreter(&base)
                 && exp_seg.iter().any(|a| is_heredoc_or_herestring_token(a))
             {
                 return Some("heredoc interpreter execution blocked in tainted session");
             }
-            if (is_shell_or_script_interpreter(&base) || matches!(base.as_str(), "source" | "."))
+            if (!supervised_shell_exec || has_decode_gadget)
+                && (is_shell_or_script_interpreter(&base) || matches!(base.as_str(), "source" | "."))
                 && args[1..].iter().any(|a| {
                     a.contains("<(")
                         || a.starts_with("/dev/fd/")
@@ -10644,7 +10839,10 @@ fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
                 );
             }
 
-            if is_shell_or_script_interpreter(&base) && pseg.piped_stdin {
+            if (!supervised_shell_exec || has_decode_gadget)
+                && is_shell_or_script_interpreter(&base)
+                && pseg.piped_stdin
+            {
                 let mut clean_args: Vec<&str> = Vec::new();
                 let mut ai = 1;
                 while ai < args.len() {
@@ -10719,7 +10917,8 @@ fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
                 }
             }
 
-            if base == "xargs"
+            if !supervised_shell_exec
+                && base == "xargs"
                 && let Some(x_target) = extract_xargs_target_command(args)
                 && let Some(first_x) = split_shell_segments(&x_target)
                     .first()
@@ -10742,7 +10941,7 @@ fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
         }
     }
 
-    if has_inline_script_interp {
+    if !supervised_shell_exec && has_inline_script_interp {
         let scripts = strip_inline_script_comments(&collect_inline_script_bodies(cmd));
         if inline_script_spawns_subprocess(&scripts.to_ascii_lowercase()) {
             return Some("inline script spawning subprocess/shell blocked in tainted session");
@@ -10750,6 +10949,35 @@ fn shell_has_obfuscated_exec(raw_cmd: &str) -> Option<&'static str> {
     }
 
     None
+}
+
+fn policy_has_no_external_allowed_hosts(policy: &Policy) -> bool {
+    policy.allowed_gh_api_prefixes.is_empty()
+        && policy.allowed_hosts.iter().all(|h| {
+            matches!(
+                h.trim().to_ascii_lowercase().as_str(),
+                "" | "localhost" | "127.0.0.1" | "::1" | "[::1]"
+            )
+        })
+}
+
+fn egress_must_enforce_before_supervise(
+    why: &str,
+    host: &Option<String>,
+    policy: &Policy,
+    supervised_shell_exec: bool,
+) -> bool {
+    if !supervised_shell_exec || host.is_some() || policy_has_no_external_allowed_hosts(policy) {
+        return true;
+    }
+    let wl = why.to_ascii_lowercase();
+    wl.contains("/dev/tcp")
+        || wl.contains("/dev/udp")
+        || wl.contains("/inet/")
+        || wl.contains("`ssh`")
+        || wl.contains("`scp`")
+        || wl.contains("`sftp`")
+        || wl.contains("`rsync`")
 }
 
 fn is_benign_strict_env_assignment(tok: &str) -> bool {
@@ -14817,7 +15045,9 @@ fn evaluate_taintd_untainted(
 
     if is_read_tool(name_lower) {
         for p in extract_paths(&inv.args) {
-            if let Some(why) = matches_credential_path(&p, cwd, policy) {
+            if let Some(why) = matches_credential_path(&p, cwd, policy)
+                && !clean_session_path_is_granted(state, &p, cwd, policy, false)
+            {
                 return Decision::deny(format!(
                     "agent-taint (taintd): BLOCKED credential read ({why}: `{p}`)"
                 ));
@@ -14951,8 +15181,7 @@ fn evaluate_taintd_untainted(
             {
                 return Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(why)));
             }
-            if !supervised_shell_exec
-                && let Some(why) = shell_has_obfuscated_exec(cmd)
+            if let Some(why) = shell_has_obfuscated_exec_with_supervise(cmd, supervised_shell_exec)
             {
                 return Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(why)));
             }
@@ -14996,10 +15225,7 @@ fn evaluate_taintd_untainted(
                 };
             }
             if let Some((why, host)) = shell_has_network_egress(cmd, policy)
-                && (!supervised_shell_exec
-                    || (policy.allowed_hosts.is_empty()
-                        && policy.allowed_gh_api_prefixes.is_empty())
-                    || host.is_some())
+                && egress_must_enforce_before_supervise(&why, &host, policy, supervised_shell_exec)
             {
                 return Decision {
                     verdict: Verdict::Ask,
@@ -15193,8 +15419,8 @@ fn evaluate_pre_tool_inner(
                     state.session_id
                 ));
             }
-            if !supervised_shell_exec
-                && let Some(why) = shell_has_obfuscated_exec(&expanded)
+            if let Some(why) =
+                shell_has_obfuscated_exec_with_supervise(&expanded, supervised_shell_exec)
             {
                 let why = rewrite_rev(why);
                 return Decision::deny(format!(
@@ -15210,10 +15436,7 @@ fn evaluate_pre_tool_inner(
                 ));
             }
             if let Some((why, host)) = shell_has_network_egress(&expanded, policy)
-                && (!supervised_shell_exec
-                    || (policy.allowed_hosts.is_empty()
-                        && policy.allowed_gh_api_prefixes.is_empty())
-                    || host.is_some())
+                && egress_must_enforce_before_supervise(&why, &host, policy, supervised_shell_exec)
             {
                 let why = rewrite_rev(&why);
                 return soft_deny(
@@ -15302,7 +15525,9 @@ fn evaluate_pre_tool_inner(
 
     if is_read_tool(&name_lower) {
         for p in extract_paths(&inv.args) {
-            if let Some(why) = matches_credential_path(&p, cwd, policy) {
+            if let Some(why) = matches_credential_path(&p, cwd, policy)
+                && !clean_session_path_is_granted(state, &p, cwd, policy, false)
+            {
                 return soft_deny(
                     format!("agent-taint: BLOCKED credential read ({why}: `{p}`){suffix}"),
                     None,
@@ -15472,8 +15697,7 @@ fn evaluate_pre_tool_inner(
             {
                 return soft_deny(format!("agent-taint: BLOCKED ({why}){suffix}"), None);
             }
-            if !supervised_shell_exec
-                && let Some(why) = shell_has_obfuscated_exec(cmd)
+            if let Some(why) = shell_has_obfuscated_exec_with_supervise(cmd, supervised_shell_exec)
             {
                 return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
             }
@@ -15481,10 +15705,7 @@ fn evaluate_pre_tool_inner(
                 return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
             }
             if let Some((why, host)) = shell_has_network_egress(cmd, policy)
-                && (!supervised_shell_exec
-                    || (policy.allowed_hosts.is_empty()
-                        && policy.allowed_gh_api_prefixes.is_empty())
-                    || host.is_some())
+                && egress_must_enforce_before_supervise(&why, &host, policy, supervised_shell_exec)
             {
                 return soft_deny(format!("agent-taint: BLOCKED ({why}){suffix}"), host);
             }

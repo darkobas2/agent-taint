@@ -860,7 +860,7 @@ mod tests {
             .unwrap();
         assert_eq!(v2, "guard");
 
-        let mut input = io::Cursor::new(b"3\n7\n1 confirm\n9\n9\n4 off\nq\n".to_vec());
+        let mut input = io::Cursor::new(b"3\n7 off\n7 on\n1 confirm\n9\n9\n4 off\nq\n".to_vec());
         let mut output = Vec::new();
         run_interactive_config_with_io(
             &policy_path,

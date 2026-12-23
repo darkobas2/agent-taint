@@ -187,6 +187,7 @@ fn multi_turn_mode_x_sandbox_x_fleet_matrix_e2e() {
                 let local_policy = json!({
                     "mode": mode,
                     "auto_sandbox_on_taint": local_sb,
+                    "runtime_supervise": false,
                     "allowed_hosts": ["localhost", "127.0.0.1", "::1", "relayhost", "buildhost"],
                     "allowed_gh_api_prefixes": ["orgs/ethersphere/", "repos/ethersphere/", "users/"],
                 });
@@ -200,6 +201,7 @@ fn multi_turn_mode_x_sandbox_x_fleet_matrix_e2e() {
                     let fleet_policy = json!({
                         "mode": mode,
                         "auto_sandbox_on_taint": f_sb,
+                        "runtime_supervise": false,
                     });
                     fs::write(
                         cfg_dir.join("fleet-policy.json"),
@@ -541,6 +543,7 @@ fn real_world_operator_workflow_replay_corpus_e2e() {
         let local_policy = json!({
             "mode": mode,
             "auto_sandbox_on_taint": false,
+            "runtime_supervise": false,
             "allowed_hosts": [
                 "localhost",
                 "127.0.0.1",
@@ -560,6 +563,7 @@ fn real_world_operator_workflow_replay_corpus_e2e() {
         let fleet_policy = json!({
             "mode": mode,
             "auto_sandbox_on_taint": true,
+            "runtime_supervise": false,
         });
         fs::write(&policy_path, serde_json::to_vec_pretty(&local_policy).unwrap()).unwrap();
         fs::write(
@@ -666,6 +670,7 @@ fn mock_gh_keyring_executes_end_to_end_after_hook_rewrite() {
         serde_json::to_vec_pretty(&json!({
             "mode": "enforce",
             "auto_sandbox_on_taint": true,
+            "runtime_supervise": false,
             "allowed_gh_api_prefixes": ["orgs/ethersphere/", "users/"],
         }))
         .unwrap(),

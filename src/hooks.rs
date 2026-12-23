@@ -635,6 +635,78 @@ fn managed_agent_remediation(reason: &str) -> String {
     )
 }
 
+pub fn harness_supports_supervise_rewrite(harness: HookHarness, args: &Value) -> bool {
+    match harness {
+        HookHarness::Claude | HookHarness::Vscode | HookHarness::Codex | HookHarness::Gemini => {
+            true
+        }
+        HookHarness::Agy => args.get("BypassSandbox").and_then(Value::as_bool) == Some(true),
+        HookHarness::Cursor | HookHarness::Opencode => false,
+    }
+}
+
+pub fn build_vscode_supervise_rewrite(
+    inv: &ToolInvocation,
+    state_dir: &Path,
+    policy_path: &Path,
+    session_id: &str,
+    trigger_reason: &str,
+) -> Option<Value> {
+    if !is_shell_tool_name(&inv.tool_name) {
+        return None;
+    }
+    let (key, cmd) = extract_shell_cmd_key_and_str(&inv.args)?;
+    if cmd.is_empty() || is_safe_already_sandboxed(cmd) || is_safe_already_supervised(cmd) {
+        return None;
+    }
+    let wrapped = build_supervise_wrapped_cmd(cmd, state_dir, policy_path, session_id);
+    let mut updated = inv.args.as_object()?.clone();
+    updated.insert(key.to_string(), json!(wrapped));
+    let sys_msg = format!(
+        "agent-taint: running terminal command under seccomp_unotify runtime supervisor ({trigger_reason})"
+    );
+    Some(json!({
+        "permissionDecision": "allow",
+        "permissionDecisionReason": sys_msg,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "permissionDecisionReason": sys_msg,
+            "updatedInput": Value::Object(updated)
+        }
+    }))
+}
+
+pub fn build_gemini_supervise_rewrite(
+    inv: &ToolInvocation,
+    state_dir: &Path,
+    policy_path: &Path,
+    session_id: &str,
+    trigger_reason: &str,
+) -> Option<Value> {
+    if !is_shell_tool_name(&inv.tool_name) {
+        return None;
+    }
+    let (key, cmd) = extract_shell_cmd_key_and_str(&inv.args)?;
+    if cmd.is_empty() || is_safe_already_sandboxed(cmd) || is_safe_already_supervised(cmd) {
+        return None;
+    }
+    let wrapped = build_supervise_wrapped_cmd(cmd, state_dir, policy_path, session_id);
+    let mut updated = inv.args.as_object()?.clone();
+    updated.insert(key.to_string(), json!(wrapped));
+    let sys_msg = format!(
+        "agent-taint: running shell command under seccomp_unotify runtime supervisor ({trigger_reason})"
+    );
+    Some(json!({
+        "decision": "allow",
+        "systemMessage": sys_msg,
+        "hookSpecificOutput": {
+            "hookEventName": "BeforeTool",
+            "tool_input": Value::Object(updated)
+        }
+    }))
+}
+
 pub fn build_claude_supervise_rewrite(
     inv: &ToolInvocation,
     state_dir: &Path,
@@ -1444,7 +1516,7 @@ pub fn run_hook(
                 // denies (and audits) actual credential opens at syscall level.
                 // Mirror the pre-hook's decision with the state it saw: `was_tainted`, not a taint
                 // this same call just added (the pre-hook didn't supervise because of it).
-                let would_supervise = harness == HookHarness::Claude
+                let would_supervise = harness_supports_supervise_rewrite(harness, &inv.args)
                     && eff_post.runtime_supervise
                     && crate::supervise::is_supported()
                     && !is_audit_only
@@ -1553,16 +1625,8 @@ pub fn run_hook(
             // Note: Antigravity's standard sandbox (`BypassSandbox: false`/omitted) already installs
             // an outer `seccomp_unotify` listener (Linux allows one listener per process tree; nested
             // `NEW_LISTENER` returns `EBUSY`), whereas `BypassSandbox: true` runs unsandboxed on the host.
-            let harness_can_install_listener = match harness {
-                HookHarness::Claude => true,
-                HookHarness::Agy => {
-                    inv.args
-                        .get("BypassSandbox")
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                }
-                _ => false,
-            };
+            let harness_can_install_listener =
+                harness_supports_supervise_rewrite(harness, &inv.args);
             let will_sandbox_untrusted_repo = harness == HookHarness::Claude
                 && is_shell_tool_name(&inv.tool_name)
                 && eff.auto_sandbox_on_taint
@@ -1677,7 +1741,30 @@ pub fn run_hook(
                         let defer_for_plan = harness_plan_mode
                             && (is_write_tool_name(&inv.tool_name)
                                 || is_shell_tool_name(&inv.tool_name));
-                        if is_taintd_mode && !is_audit_only && !is_eff_audit && !defer_for_plan {
+                        let why = if in_untrusted_repo {
+                            "untrusted repository"
+                        } else if stateful_taint {
+                            "tainted session"
+                        } else if stateful_secrets {
+                            "session accessed credentials"
+                        } else if is_taintd_mode {
+                            "taintd mode"
+                        } else {
+                            "guard mode"
+                        };
+                        if should_supervise
+                            && !defer_for_plan
+                            && let Some(out) = build_vscode_supervise_rewrite(
+                                &inv,
+                                state_dir,
+                                policy_path,
+                                &session_id,
+                                why,
+                            )
+                        {
+                            println!("{out}");
+                        } else if is_taintd_mode && !is_audit_only && !is_eff_audit && !defer_for_plan
+                        {
                             println!("{}", vscode_pre_output("allow", None));
                         } else {
                             println!("{{}}");
@@ -1855,7 +1942,32 @@ pub fn run_hook(
                         let defer_for_plan = harness_plan_mode
                             && (is_write_tool_name(&inv.tool_name)
                                 || is_shell_tool_name(&inv.tool_name));
-                        if is_taintd_mode && !defer_for_plan {
+                        let why = if in_untrusted_repo {
+                            "untrusted repository"
+                        } else if stateful_taint {
+                            "tainted session"
+                        } else if stateful_secrets {
+                            "session accessed credentials"
+                        } else if is_taintd_mode {
+                            "taintd mode"
+                        } else {
+                            "guard mode"
+                        };
+                        let mut emitted = false;
+                        if should_supervise
+                            && !defer_for_plan
+                            && let Some(out) = build_claude_supervise_rewrite(
+                                &inv,
+                                state_dir,
+                                policy_path,
+                                &session_id,
+                                why,
+                            )
+                        {
+                            println!("{out}");
+                            emitted = true;
+                        }
+                        if !emitted && is_taintd_mode && !defer_for_plan {
                             let out = json!({
                                 "hookSpecificOutput": {
                                     "hookEventName": "PreToolUse",
@@ -1885,7 +1997,30 @@ pub fn run_hook(
                 },
                 HookHarness::Gemini => match decision.verdict {
                     Verdict::Allow => {
-                        println!("{}", json!({ "decision": "allow" }));
+                        let why = if in_untrusted_repo {
+                            "untrusted repository"
+                        } else if stateful_taint {
+                            "tainted session"
+                        } else if stateful_secrets {
+                            "session accessed credentials"
+                        } else if is_taintd_mode {
+                            "taintd mode"
+                        } else {
+                            "guard mode"
+                        };
+                        if should_supervise
+                            && let Some(out) = build_gemini_supervise_rewrite(
+                                &inv,
+                                state_dir,
+                                policy_path,
+                                &session_id,
+                                why,
+                            )
+                        {
+                            println!("{out}");
+                        } else {
+                            println!("{}", json!({ "decision": "allow" }));
+                        }
                         ExitCode::SUCCESS
                     }
                     Verdict::Ask => {

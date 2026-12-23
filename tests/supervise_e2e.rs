@@ -793,4 +793,244 @@ fn claude_hook_untrusted_repo_with_auto_sandbox_enforces_static_checks_before_bw
     let _ = fs::remove_dir_all(&base_dir);
 }
 
+#[test]
+fn default_runtime_supervise_rewrites_across_five_harnesses_and_handles_certs_fixtures_and_grants() {
+    // Omit `runtime_supervise` from policy.json to prove it defaults to `true` on Linux >= 5.5!
+    let env = TempEnv::new(
+        "default-multi-harness",
+        json!({
+            "mode": "taintd",
+            "allowed_hosts": ["localhost", "127.0.0.1", "::1"]
+        }),
+    );
+    let cwd = env.workspace.to_str().unwrap();
+
+    // 1. Verify default supervise command rewriting across Claude, VS Code, Codex, Gemini, and Agy (BypassSandbox: true).
+    let unlisted_cmd = "./scripts/custom-local-check --fast";
+
+    let (cc, c_out, _) = env.run_hook(
+        "claude",
+        "pre",
+        &json!({
+            "session_id": "mh-claude",
+            "cwd": cwd,
+            "tool_name": "Bash",
+            "tool_input": { "command": unlisted_cmd }
+        }),
+    );
+    assert_eq!(cc, 0);
+    let cj: Value = serde_json::from_str(&c_out).unwrap();
+    assert!(
+        cj["hookSpecificOutput"]["updatedInput"]["command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("supervise --session-id 'mh-claude'")
+    );
+
+    let (vc, v_out, _) = env.run_hook(
+        "vscode",
+        "pre",
+        &json!({
+            "sessionId": "mh-vscode",
+            "cwd": cwd,
+            "toolName": "run_in_terminal",
+            "toolInput": { "command": unlisted_cmd }
+        }),
+    );
+    assert_eq!(vc, 0);
+    let vj: Value = serde_json::from_str(&v_out).unwrap();
+    assert_eq!(vj["permissionDecision"], "allow");
+    assert!(
+        vj["hookSpecificOutput"]["updatedInput"]["command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("supervise --session-id 'mh-vscode'")
+    );
+
+    let (xc, x_out, _) = env.run_hook(
+        "codex",
+        "pre",
+        &json!({
+            "thread_id": "mh-codex",
+            "workdir": cwd,
+            "tool_name": "Bash",
+            "tool_input": { "command": unlisted_cmd }
+        }),
+    );
+    assert_eq!(xc, 0);
+    let xj: Value = serde_json::from_str(&x_out).unwrap();
+    assert!(
+        xj["hookSpecificOutput"]["updatedInput"]["command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("supervise --session-id 'mh-codex'")
+    );
+
+    let (gc, g_out, _) = env.run_hook(
+        "gemini",
+        "pre",
+        &json!({
+            "sessionId": "mh-gemini",
+            "cwd": cwd,
+            "toolName": "run_shell_command",
+            "toolInput": { "command": unlisted_cmd }
+        }),
+    );
+    assert_eq!(gc, 0);
+    let gj: Value = serde_json::from_str(&g_out).unwrap();
+    assert_eq!(gj["decision"], "allow");
+    assert!(
+        gj["hookSpecificOutput"]["tool_input"]["command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("supervise --session-id 'mh-gemini'")
+    );
+
+    let (ac, a_out, _) = env.run_hook(
+        "agy",
+        "pre",
+        &json!({
+            "conversationId": "mh-agy",
+            "workspacePaths": [cwd],
+            "toolCall": {
+                "name": "run_command",
+                "args": { "CommandLine": unlisted_cmd, "BypassSandbox": true }
+            }
+        }),
+    );
+    assert_eq!(ac, 0);
+    let aj: Value = serde_json::from_str(&a_out).unwrap();
+    assert_eq!(aj["decision"], "allow");
+    assert!(
+        aj["overwrite"]["CommandLine"]
+            .as_str()
+            .unwrap_or("")
+            .contains("supervise --session-id 'mh-agy'")
+    );
+
+    // 2. Public X.509 certificate `.pem` + schema/fixture `*secret*` files auto-allow without false positives,
+    //    while mixed cert+privkey `.pem` and real `.env.local` stay blocked unless granted!
+    let pub_cert = env.workspace.join("ca-bundle.pem");
+    fs::write(
+        &pub_cert,
+        "-----BEGIN CERTIFICATE-----\nMIIB+TCCAWICAQAwDQYJKoZIhvcNAQELBQAwEjEQMA4GA1UEAwwHdGVzdC1jYQ==\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let mixed_pem = env.workspace.join("bundle-with-key.pem");
+    fs::write(
+        &mixed_pem,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    let fixture_dir = env.workspace.join("tests").join("fixtures");
+    fs::create_dir_all(&fixture_dir).unwrap();
+    let fixture_secret = fixture_dir.join("mock_secret_payload.json");
+    fs::write(&fixture_secret, "{\"dummy\":true}\n").unwrap();
+    let schema_file = env.workspace.join("secret_config.schema.json");
+    fs::write(&schema_file, "{\"type\":\"object\"}\n").unwrap();
+    let env_local = env.workspace.join(".env.local");
+    fs::write(&env_local, "DEV_TOKEN=abc\n").unwrap();
+
+    for allowed_file in [&pub_cert, &fixture_secret, &schema_file] {
+        let (rc, out, err) = env.run_hook(
+            "claude",
+            "pre",
+            &json!({
+                "session_id": "mh-files",
+                "cwd": cwd,
+                "tool_name": "Read",
+                "tool_input": { "file_path": allowed_file.to_str().unwrap() }
+            }),
+        );
+        assert_eq!(
+            rc, 0,
+            "expected public cert / fixture / schema `{}` to allow, got err={err} out={out}",
+            allowed_file.display()
+        );
+    }
+
+    for blocked_file in [&mixed_pem, &env_local] {
+        let (rc, _, _) = env.run_hook(
+            "claude",
+            "pre",
+            &json!({
+                "session_id": "mh-files",
+                "cwd": cwd,
+                "tool_name": "Read",
+                "tool_input": { "file_path": blocked_file.to_str().unwrap() }
+            }),
+        );
+        assert_eq!(
+            rc, 2,
+            "expected `{}` to hard-deny before operator grant",
+            blocked_file.display()
+        );
+    }
+
+    // 3. Operator grants read-only access to `<workspace>/.env.local` for untainted sessions:
+    //    only works when workspace is under an allowed workspace root (or via policy grants if under `/tmp/`).
+    let canon_env_local = fs::canonicalize(&env_local)
+        .unwrap_or_else(|_| env_local.clone())
+        .to_string_lossy()
+        .into_owned();
+    let grant_out = Command::new(bin())
+        .args([
+            "--policy",
+            env.policy_path.to_str().unwrap(),
+            "allow",
+            "--global",
+            &format!("path:{canon_env_local}"),
+        ])
+        .current_dir(&env.workspace)
+        .output()
+        .unwrap();
+    assert!(
+        grant_out.status.success(),
+        "agent-taint allow failed: {}",
+        String::from_utf8_lossy(&grant_out.stderr)
+    );
+
+    // Untainted session (`mh-files`) can now Read `.env.local`!
+    let (rc_clean_grant, _, err_clean_grant) = env.run_hook(
+        "claude",
+        "pre",
+        &json!({
+            "session_id": "mh-files",
+            "cwd": cwd,
+            "tool_name": "Read",
+            "tool_input": { "file_path": canon_env_local }
+        }),
+    );
+    assert_eq!(
+        rc_clean_grant, 0,
+        "expected untainted Read on granted path to allow: {err_clean_grant}"
+    );
+
+    // Taint `mh-files` via WebFetch PostToolUse -> grant is IMMEDIATELY revoked!
+    let _ = env.run_hook(
+        "claude",
+        "post",
+        &json!({
+            "session_id": "mh-files",
+            "cwd": cwd,
+            "tool_name": "WebFetch",
+            "tool_input": { "url": "https://untrusted.example/feed" }
+        }),
+    );
+    let (rc_tainted_grant, _, _) = env.run_hook(
+        "claude",
+        "pre",
+        &json!({
+            "session_id": "mh-files",
+            "cwd": cwd,
+            "tool_name": "Read",
+            "tool_input": { "file_path": canon_env_local }
+        }),
+    );
+    assert_eq!(
+        rc_tainted_grant, 2,
+        "tainted session must immediately lose operator path grant on `.env.local`"
+    );
+}
+
 fn _assert_path_used(_p: &Path) {}

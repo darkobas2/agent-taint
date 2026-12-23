@@ -1,8 +1,9 @@
 //! Remembered operator grants ("allow forever") for runtime blocks that are safe to remember.
 //!
 //! Tiers are decided here, in code, never by `policy.json`:
-//! - rememberable: exact egress hostnames, and file access under shared temp roots (test fixtures);
-//! - everything else (home config, keys, guard binaries/config, setuid, process env) can't be granted.
+//! - rememberable: exact egress hostnames, temp-dir test prefixes (`/tmp/`, `/var/tmp/`), and
+//!   read-only workspace/project file paths outside host credential & persistence directories;
+//! - everything else (home SSH/GPG/cloud keys, guard binaries/config, setuid, process env) can't be granted.
 //!
 //! Grants are created only by the operator (`agent-taint allow`, which a supervised agent can't run)
 //! and apply only to clean sessions: path grants need an untainted session, egress grants also need
@@ -13,6 +14,46 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 const TEMP_ROOTS: &[&str] = &["/tmp/", "/var/tmp/"];
+const WORKSPACE_PARENT_ROOTS: &[&str] = &[
+    "/home/",
+    "/Users/",
+    "/work/",
+    "/workspace/",
+    "/workspaces/",
+    "/srv/",
+    "/opt/",
+    "/projects/",
+    "/app/",
+];
+const NEVER_GRANTABLE_SUBSTRINGS: &[&str] = &[
+    "/.ssh",
+    "/.gnupg",
+    "/.aws",
+    "/.kube",
+    "/.azure",
+    "/.config/",
+    "/.cache/",
+    "/.local/",
+    "/.claude",
+    "/.gemini",
+    "/.cursor",
+    "/.codex",
+    "/.copilot",
+    ".git/hooks",
+    ".git/config",
+    ".mcp.json",
+    ".vscode/tasks.json",
+    ".cargo/config",
+    ".github/workflows",
+    ".gitlab-ci.yml",
+    "authorized_keys",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "/etc/shadow",
+    "agent-taint",
+    "agent-gate",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
@@ -73,43 +114,108 @@ fn validate_host(raw: &str) -> Result<String, String> {
     Ok(host)
 }
 
-fn validate_path_prefix(raw: &str) -> Result<String, String> {
-    let p = raw.trim();
-    let Some(root) = TEMP_ROOTS.iter().find(|r| p.starts_with(*r)) else {
+fn is_plain_literal_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn validate_workspace_path_grant(p: &str) -> Result<String, String> {
+    let Some(root) = WORKSPACE_PARENT_ROOTS.iter().find(|r| p.starts_with(*r)) else {
         return Err(format!(
-            "`{raw}` is outside /tmp and /var/tmp; only temp-dir prefixes (test fixtures) can be granted"
+            "`{p}` is outside /tmp, /var/tmp, and standard workspace roots"
         ));
     };
-    let rest = &p[root.len()..];
-    let first = rest.split('/').next().unwrap_or("");
-    let literal = |s: &str| {
-        s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    if first.len() < 3 || !literal(first) || first.starts_with('.') {
+    let lower = p.to_ascii_lowercase();
+    if NEVER_GRANTABLE_SUBSTRINGS
+        .iter()
+        .any(|bad| lower.contains(bad))
+    {
         return Err(format!(
-            "`{raw}` needs a specific name of at least 3 characters right after {root} (e.g. `{root}myproj-test-`)"
+            "`{p}` touches a protected host credential or persistence/guard path and cannot be granted"
         ));
     }
-    if rest.split('/').any(|seg| seg == ".." || seg == ".") || !rest.split('/').all(literal) {
-        return Err(format!("`{raw}` must be a plain literal path prefix (no `..`, globs or quotes)"));
+    let min_rel_segments = if matches!(*root, "/home/" | "/Users/") {
+        // Require `<user>/<project>/<target>` under `/home/` or `/Users/`.
+        3usize
+    } else {
+        // Require `<project>/<target>` under `/work/`, `/srv/`, `/opt/`, etc.
+        2usize
+    };
+    let rel = p[root.len()..].trim_end_matches('/');
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < min_rel_segments {
+        return Err(format!(
+            "`{p}` is too broad; specify a file or subdirectory inside a project workspace"
+        ));
+    }
+    if !segs.iter().all(|s| is_plain_literal_segment(s)) {
+        return Err(format!(
+            "`{p}` must be a plain literal path (no `..`, globs, spaces, or quotes)"
+        ));
+    }
+    // User/project directory segments may not be hidden dotfiles (e.g. `/home/u/.secret/x`),
+    // while the leaf inside the project (e.g. `/home/u/myproj/.env.local`) may start with `.`.
+    let project_prefix_len = min_rel_segments - 1;
+    if segs[..project_prefix_len]
+        .iter()
+        .any(|s| s.starts_with('.'))
+    {
+        return Err(format!(
+            "`{p}` is under a hidden home/system dot-directory and cannot be granted"
+        ));
     }
     Ok(p.to_string())
 }
 
+fn validate_path_prefix(raw: &str) -> Result<String, String> {
+    let p = raw.trim();
+    if let Some(root) = TEMP_ROOTS.iter().find(|r| p.starts_with(*r)) {
+        let rest = &p[root.len()..];
+        let first = rest.split('/').next().unwrap_or("");
+        let literal = |s: &str| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        if first.len() < 3 || !literal(first) || first.starts_with('.') {
+            return Err(format!(
+                "`{raw}` needs a specific name of at least 3 characters right after {root} (e.g. `{root}myproj-test-`)"
+            ));
+        }
+        if rest.split('/').any(|seg| seg == ".." || seg == ".") || !rest.split('/').all(literal) {
+            return Err(format!(
+                "`{raw}` must be a plain literal path prefix (no `..`, globs or quotes)"
+            ));
+        }
+        return Ok(p.to_string());
+    }
+    validate_workspace_path_grant(p)
+}
+
+pub fn is_temp_grant_target(path: &str) -> bool {
+    TEMP_ROOTS.iter().any(|r| path.starts_with(*r))
+}
+
 pub fn suggest_path_prefix(path: &str) -> Option<String> {
-    let root = TEMP_ROOTS.iter().find(|r| path.starts_with(*r))?;
-    let first = path[root.len()..].split('/').next()?;
-    let stem = match first.find(|c: char| c.is_ascii_digit()) {
-        Some(i) => &first[..i],
-        None => first,
-    };
-    let candidate = if stem.len() == first.len() {
-        format!("{root}{first}/")
-    } else {
-        format!("{root}{stem}")
-    };
-    validate_path_prefix(&candidate).ok()
+    if let Some(root) = TEMP_ROOTS.iter().find(|r| path.starts_with(*r)) {
+        let first = path[root.len()..].split('/').next()?;
+        let stem = match first.find(|c: char| c.is_ascii_digit()) {
+            Some(i) => &first[..i],
+            None => first,
+        };
+        let candidate = if stem.len() == first.len() {
+            format!("{root}{first}/")
+        } else {
+            format!("{root}{stem}")
+        };
+        return validate_path_prefix(&candidate).ok();
+    }
+    if path.ends_with('/') {
+        return None;
+    }
+    validate_workspace_path_grant(path).ok()
 }
 
 pub fn suggest_host(host: &str) -> Option<String> {
@@ -139,6 +245,9 @@ pub fn suggestion_for_block(
         .nth(1)
         .filter(|p| p.starts_with('/'));
     let path = quoted.or(detail.filter(|d| d.starts_with('/')))?;
+    if write && !is_temp_grant_target(path) {
+        return None;
+    }
     suggest_path_prefix(path).map(|p| ("path".to_string(), p, write))
 }
 
@@ -188,10 +297,17 @@ pub fn active(
         };
         match g.kind.as_str() {
             "egress" if !secrets_accessed => hosts.push(target),
-            "path" => paths.push(PathGrant {
-                prefix: target,
-                write: g.write,
-            }),
+            "path" => {
+                // Workspace (non-temp) path grants are strictly read-only even if hand-edited in JSON.
+                let allow_write = g.write && is_temp_grant_target(&target);
+                if g.write && !allow_write {
+                    continue;
+                }
+                paths.push(PathGrant {
+                    prefix: target,
+                    write: allow_write,
+                });
+            }
             _ => {}
         }
     }
@@ -356,5 +472,58 @@ mod tests {
         assert!(!path_granted(&rw, &["/tmp/at-1/../../home/u/.ssh/id_rsa"], false));
         assert!(!path_granted(&rw, &["/tmp/other/x"], false));
         assert!(!path_granted(&[], &["/tmp/at-1/x"], false));
+    }
+
+    #[test]
+    fn workspace_readonly_grants_validate_for_clean_sessions_and_refuse_protected_or_write() {
+        assert_eq!(
+            parse_spec("path:/home/u/myproj/.env.local").unwrap().1,
+            "/home/u/myproj/.env.local"
+        );
+        assert_eq!(
+            parse_spec("path:/work/app/config/dev-secret.yaml").unwrap().1,
+            "/work/app/config/dev-secret.yaml"
+        );
+        assert_eq!(
+            suggest_path_prefix("/home/u/myproj/.env.local").as_deref(),
+            Some("/home/u/myproj/.env.local")
+        );
+
+        for forbidden in [
+            "path:/home/u",
+            "path:/home/u/",
+            "path:/home/u/.env",
+            "path:/home/u/.ssh/id_ed25519",
+            "path:/home/u/.aws/credentials",
+            "path:/home/u/.config/gcloud/credentials.db",
+            "path:/home/u/myproj/.git/hooks/pre-commit",
+            "path:/home/u/myproj/.git/config",
+            "path:/home/u/myproj/.cargo/config.toml",
+            "path:/home/u/myproj/.github/workflows/ci.yml",
+            "path:/home/u/myproj/.claude/settings.json",
+            "path:/home/u/myproj/id_ed25519",
+        ] {
+            assert!(
+                parse_spec(forbidden).is_err(),
+                "must refuse protected/broad workspace grant `{forbidden}`"
+            );
+        }
+
+        // Non-temp workspace grants work read-only when clean, refuse write, and revoke on taint.
+        let grants = vec![
+            g("path", "/home/u/myproj/.env.local", false, Some("/home/u/myproj")),
+            g("path", "/home/u/myproj/config/ro.env", true, Some("/home/u/myproj")),
+        ];
+        let (_, clean_paths) = active(&grants, Path::new("/home/u/myproj"), false, false);
+        assert_eq!(
+            clean_paths,
+            vec![PathGrant {
+                prefix: "/home/u/myproj/.env.local".into(),
+                write: false
+            }],
+            "hand-edited `write: true` on non-temp workspace grant must be ignored"
+        );
+        let (_, tainted_paths) = active(&grants, Path::new("/home/u/myproj"), true, false);
+        assert!(tainted_paths.is_empty(), "tainted session must drop all workspace grants");
     }
 }

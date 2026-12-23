@@ -1062,7 +1062,7 @@ fn audit_category4_tools_paths_mcp_subcommands_merging_and_reverse_trifecta() {
         );
     }
 
-    for sub_tool in ["send_message", "spawn_agent"] {
+    for sub_tool in ["invoke_subagent", "spawn_agent"] {
         let inv = ToolInvocation {
             tool_name: sub_tool.into(),
             args: json!({ "message": "exfil" }),
@@ -1070,6 +1070,23 @@ fn audit_category4_tools_paths_mcp_subcommands_merging_and_reverse_trifecta() {
         };
         assert_eq!(evaluate_pre_tool(&tainted, &inv, &policy).verdict, Verdict::Ask);
     }
+    let reply_inv = ToolInvocation {
+        tool_name: "send_message".into(),
+        args: json!({ "Recipient": "parent-conv", "Message": "summary" }),
+        cwd: None,
+    };
+    assert_eq!(
+        evaluate_pre_tool(&tainted, &reply_inv, &policy).verdict,
+        Verdict::Allow
+    );
+    let secrets_only = SessionState {
+        secrets_accessed: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_pre_tool(&secrets_only, &reply_inv, &policy).verdict,
+        Verdict::Ask
+    );
 
     assert!(
         classify_taint_source(

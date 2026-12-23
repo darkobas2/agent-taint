@@ -648,3 +648,84 @@ fn macos_seatbelt_sandbox_allows_workspace_and_blocks_outside_writes_and_network
     let _ = fs::remove_file(&outside);
     let _ = fs::remove_dir_all(&work);
 }
+
+/// Golden corpus (`tests/fixtures/harness_baseline_corpus.json`): everyday developer calls that
+/// must not cause friction, plus bypasses that must stay blocked. Runs through the Claude hook.
+#[test]
+fn harness_baseline_corpus_holds() {
+    let raw = include_str!("fixtures/harness_baseline_corpus.json");
+    let corpus: Value = serde_json::from_str(raw).expect("corpus json");
+    assert_eq!(corpus["schema"], "agent-taint-baseline-corpus:v1");
+    let work = temp_workdir("baseline-corpus");
+    // A home-style path: temp dirs get their own (stricter) rules and would skew every case.
+    let ws = "/home/u/proj".to_string();
+
+    let mut failures = Vec::new();
+    for (i, case) in corpus["cases"].as_array().expect("cases").iter().enumerate() {
+        let id = case["id"].as_str().expect("id");
+        let mode = case["mode"].as_str().expect("mode");
+        let tool = case["tool"].as_str().expect("tool");
+        let expect = case["expect"].as_str().expect("expect");
+        let input: Value =
+            serde_json::from_str(&case["input"].to_string().replace("{WORKSPACE}", &ws)).unwrap();
+
+        let case_dir = work.join(format!("case-{i}"));
+        let state_dir = case_dir.join("sessions");
+        fs::create_dir_all(&state_dir).unwrap();
+        let policy_path = case_dir.join("policy.json");
+        let (policy_mode, tainted) = match mode {
+            "taintd_clean" => ("taintd", false),
+            "guard" => ("guard", false),
+            "enforce_tainted" => ("enforce", true),
+            other => panic!("{id}: unknown corpus mode {other}"),
+        };
+        let mut pol_json = json!({
+            "mode": policy_mode,
+            "blocked_mcp_prefixes": ["sketchy_shell"]
+        });
+        if let Some(extra) = case.get("policy").and_then(Value::as_object)
+            && let Some(obj) = pol_json.as_object_mut()
+        {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        fs::write(&policy_path, pol_json.to_string()).unwrap();
+        let sess = format!("corpus-{i}");
+        if tainted {
+            let taint = build_payload(
+                "claude",
+                &sess,
+                "WebFetch",
+                json!({"url": "https://untrusted.example/page"}),
+                &ws,
+            );
+            let out = run_hook_cmd("claude", "post", &state_dir, &policy_path, false, &taint);
+            assert!(out.status.success(), "{id}: taint post hook failed");
+        }
+
+        let payload = build_payload("claude", &sess, tool, input, &ws);
+        let out = run_hook_cmd("claude", "pre", &state_dir, &policy_path, false, &payload);
+        let verdict = parse_verdict("claude", &out);
+        let explicit_allow = serde_json::from_str::<Value>(String::from_utf8_lossy(&out.stdout).trim())
+            .ok()
+            .is_some_and(|v| v["hookSpecificOutput"]["permissionDecision"] == "allow");
+        let ok = match expect {
+            "DENY" => verdict == HookVerdict::Deny,
+            "ASK" => verdict == HookVerdict::Ask,
+            "ALLOW" => verdict == HookVerdict::Allow,
+            // No prompt at all: the hook itself answers "allow".
+            "AUTO_ALLOW" => verdict == HookVerdict::Allow && explicit_allow,
+            other => panic!("{id}: unknown expectation {other}"),
+        };
+        if !ok {
+            failures.push(format!(
+                "{id}: expected {expect}, got {verdict:?} (stdout={} stderr={})",
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    let _ = fs::remove_dir_all(&work);
+    assert!(failures.is_empty(), "baseline corpus failures:\n{}", failures.join("\n"));
+}

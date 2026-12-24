@@ -10,10 +10,10 @@
   <link rel="alternate" type="text/plain" title="LLMs.txt" href="https://taintd.dev/llms.txt">
   <meta name="theme-color" content="#080a0e">
   <meta name="robots" content="index, follow">
-  <meta name="description" content="Complete technical documentation for agent-taint 0.6.1, agent-gate 0.3.2, and taintd cloud 0.3.1: 7 harness hooks, mode: taintd Permission Authority, Linux seccomp_unotify runtime supervisor, policy schema, gate_mode governance, Ed25519 fleet enrollment, and CLI reference.">
+  <meta name="description" content="Complete technical documentation for agent-taint 0.6.3, agent-gate 0.3.3, and taintd cloud 0.3.2: 7 harness hooks, mode: taintd Permission Authority, Linux seccomp_unotify runtime supervisor, policy schema, gate_mode governance, Ed25519 fleet enrollment, and CLI reference.">
   <meta property="og:site_name" content="taintd.dev">
   <meta property="og:title" content="Documentation — taintd.dev">
-  <meta property="og:description" content="Complete technical reference for agent-taint 0.6.1, agent-gate 0.3.2, and taintd cloud 0.3.1.">
+  <meta property="og:description" content="Complete technical reference for agent-taint 0.6.3, agent-gate 0.3.3, and taintd cloud 0.3.2.">
   <meta property="og:url" content="https://taintd.dev/docs.html">
   <meta property="og:type" content="article">
   <meta property="og:image" content="https://taintd.dev/og-image.png">
@@ -343,7 +343,7 @@
     <article>
       <h1>taintd Documentation</h1>
       <p class="lead">
-        Complete technical guide to <code class="in">agent-taint 0.6.1</code> (deterministic runtime information-flow guard, Permission Authority &amp; Linux <code class="in">seccomp_unotify</code> supervisor), <code class="in">agent-gate 0.3.2</code> (cryptographically signed BLAKE3 repo &amp; global config gate), and <code class="in">taintd cloud 0.3.1</code> (self-hosted Ed25519 fleet control plane).
+        Complete technical guide to <code class="in">agent-taint 0.6.3</code> (deterministic runtime information-flow guard, Permission Authority &amp; Linux <code class="in">seccomp_unotify</code> supervisor), <code class="in">agent-gate 0.3.3</code> (cryptographically signed BLAKE3 repo &amp; global config gate), and <code class="in">taintd cloud 0.3.2</code> (self-hosted Ed25519 fleet control plane).
       </p>
 
       <!-- 1. INSTALL & HARNESS MATRIX -->
@@ -739,7 +739,7 @@ agent-taint sandbox --print -- python3 script.py</pre>
 
       <!-- 8. AGENT-GATE -->
       <section id="agent-gate">
-        <h2>8. Signed Repo Config Gate (<code class="in">agent-gate 0.3.2</code>) &amp; <code class="in">gate_mode</code></h2>
+        <h2>8. Signed Repo Config Gate (<code class="in">agent-gate 0.3.3</code>) &amp; <code class="in">gate_mode</code></h2>
         <p>
           Prevents repository-level supply-chain attacks where a cloned repo hides malicious shell commands or exfiltration MCPs inside <code class="in">CLAUDE.md</code>, <code class="in">AGENTS.md</code>, <code class="in">.claude/settings.json</code>, <code class="in">.mcp.json</code>, or <code class="in">SKILL.md</code>. Both repository configs and global pins (<code class="in">global::~/...</code>) use <strong>unified BLAKE3</strong> hashing everywhere.
         </p>
@@ -747,6 +747,7 @@ agent-taint sandbox --print -- python3 script.py</pre>
           Whenever <code class="in">agent-taint</code> is on <code class="in">PATH</code>, <code class="in">agent-gate approve</code> <strong>automatically pins</strong> the <code class="in">agent-taint</code> binary BLAKE3 hash, hooks (including each hook's <code class="in">matcher</code> + command digest so matcher tampering is caught immediately), and plugin files against tampering by default.
         </p>
 <pre>agent-gate scan .             # inspect agent configs + static skill capability risk (INFO/MED/HIGH)
+agent-gate suggest-permissions --apply # synthesize &amp; merge narrow permissions: manifests into SKILL.md / CLAUDE.md
 agent-gate approve .          # unified BLAKE3 hash + GPG/SSH sign + auto-pin agent-taint guards
 agent-gate approve -r ~/work  # recursively approve nested .git repos &amp; config-bearing subdirs in one signature
 agent-gate approve '~/work/**' --push  # glob approval + push BLAKE3 pins to taintd cloud (/api/v1/gate-pins)
@@ -953,7 +954,7 @@ WantedBy=timers.target</pre>
       <!-- 13. FULL CLI REFERENCE -->
       <section id="cli">
         <h2>13. Full CLI Reference</h2>
-        <h3><code class="in">agent-taint</code> (v0.6.1)</h3>
+        <h3><code class="in">agent-taint</code> (v0.6.3)</h3>
 <pre># Install, uninstall &amp; onboarding (zero-arg auto-detects installed harnesses)
 agent-taint install [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--strict] [--auto-sandbox] [--system] [--no-setup]
 agent-taint uninstall [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--system]
@@ -968,7 +969,8 @@ agent-taint mode &lt;taintd|enforce|confirm|guard|audit&gt;
 agent-taint status [session-id]
 agent-taint taint &lt;session-id&gt; [--reason "..."]
 agent-taint clear [session-id | --here | --older-than &lt;dur&gt; | --all]
-agent-taint review [-i] [--clear] [--json] [--nudge]
+agent-taint review [-i] [--to-skill] [--skill &lt;name&gt;] [--project &lt;dir&gt;] [--clear] [--json] [--nudge]
+agent-taint allow &lt;grant|list|remove|clear&gt;
 
 # Local policy allowlists &amp; repo profiles
 agent-taint allow-host &lt;add|remove|list&gt; &lt;host|*.domain|host/path/&gt; [--global]
@@ -993,8 +995,9 @@ agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit &lt;age1...&g
 agent-taint cloud-mcp --store-token [--cred-file &lt;path.cred&gt;]
 agent-taint cloud-mcp [--server &lt;URL&gt;] [--cred-file &lt;path.cred&gt;] [--read-only] [--print-config]</pre>
 
-        <h3><code class="in">agent-gate</code> (v0.3.2)</h3>
+        <h3><code class="in">agent-gate</code> (v0.3.3)</h3>
 <pre>agent-gate scan [path] [--ci] [-v]
+agent-gate suggest-permissions [path] [--audit-log &lt;path&gt;] [--skill &lt;name&gt;] [--apply] [--json]
 agent-gate approve [paths...] [-r] [--sign gpg|ssh|unsigned] [--push] [--force]
 agent-gate prune [--dry-run] [--sign gpg|ssh|unsigned]
 agent-gate push [path] [--server &lt;URL&gt;]
@@ -1019,7 +1022,7 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
       <!-- 15. ROADMAP -->
       <section id="roadmap">
         <h2>15. Defense Beyond Hooks</h2>
-        <h3>Shipped — OSS (<code class="in">agent-taint 0.6.1</code> &amp; <code class="in">agent-gate 0.3.2</code>)</h3>
+        <h3>Shipped — OSS (<code class="in">agent-taint 0.6.3</code> &amp; <code class="in">agent-gate 0.3.3</code>)</h3>
         <ul>
           <li><strong>Unprivileged Linux <code class="in">seccomp_unotify</code> Runtime Supervisor (<code class="in">agent-taint supervise</code> / <code class="in">runtime_supervise: true</code>)</strong>: transparent syscall supervision with zero root/sudo required — enforces <code class="in">ADDFD</code> egress host allowlists, local DNS proxy QNAME filtering (UDP + TCP <code class="in">:53</code> / <code class="in">127.0.0.53</code> hardening), <code class="in">execve</code> interception, <code class="in">AF_UNIX</code> container/agent socket blocking (Docker/Podman/SSH/GPG/systemd), <code class="in">io_uring</code> &amp; <code class="in">ptrace</code> denial, and verified inode persistence/credential write protection.</li>
           <li><strong>Permission Authority (<code class="in">mode: taintd</code>)</strong>: replaces harness Ask / Auto / Allow All permission prompts with one unified deterministic policy engine — auto-approving safe workspace reads/edits/dev commands while gating risky writes, credentials, and tainted egress.</li>
@@ -1037,7 +1040,7 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
           <li><strong>Workload Authorization Grants (WAG, <code class="in">oauth-wag+jwt</code> / RFC 7523)</strong>: short-lived EdDSA workload JWT minting (<code class="in">agent-taint wag mint</code>), offline/JWKS verification (<code class="in">wag verify</code>), and inbound/outbound WAG authentication in <code class="in">mcp-proxy</code> with <code class="in">jti</code> replay defense and per-<code class="in">(iss, sub)</code> taint session isolation.</li>
           <li><strong>Taint-Guarded Cloud Management MCP (<code class="in">agent-taint cloud-mcp</code>)</strong>: local stdio-to-HTTPS JSON-RPC 2.0 bridge to <code class="in">taintd cloud</code> (<code class="in">POST /mcp</code>) with <code class="in">0600</code> temp-file header isolation, <code class="in">--read-only</code> mode, and hard <code class="in">PreToolUse</code> taint self-protection blocking mutating control-plane calls in tainted or secret-tainted sessions.</li>
         </ul>
-        <h3>Shipped — Commercial Fleet Cloud (<code class="in">taintd cloud 0.3.1</code> Enterprise)</h3>
+        <h3>Shipped — Commercial Fleet Cloud (<code class="in">taintd cloud 0.3.2</code> Enterprise)</h3>
         <ul>
           <li><strong>Distinct <code class="in">gate_mode</code> Governance &amp; Policy Badges (<code class="in">policy:v2</code>)</strong>: separate, non-overlapping controls for runtime enforcement (<code class="in">TAINT:*</code>), <code class="in">agent-gate</code> config governance (<code class="in">GATE:LOCAL+CLOUD</code> / <code class="in">GATE:GPG-FORCE</code> / <code class="in">GATE:CLOUD-PINS</code> / <code class="in">GATE:AUDIT</code>), and local override lockdown (<code class="in">NO-LOCAL-POLICY</code>).</li>
           <li><strong>One-Click Audit Feed Tuning &amp; Safe Learn Mode</strong>: <code class="in">+ Allow Host</code> and <code class="in">+ Trust MCP</code> buttons directly in every Audit Feed table, plus Safe Learn preview &amp; promotion before switching off <code class="in">audit_only</code>.</li>

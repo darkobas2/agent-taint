@@ -2,14 +2,14 @@
 
 URL: https://taintd.dev/
 Docs: https://taintd.dev/docs.html
-Releases: agent-taint 0.6.1 | agent-gate 0.3.2 | agent-taint-cloud 0.3.1
+Releases: agent-taint 0.6.3 | agent-gate 0.3.3 | agent-taint-cloud 0.3.2
 Source: https://github.com/darkobas2/agent-taint | https://github.com/darkobas2/agent-gate
 License: MIT OR Apache-2.0 (local OSS binaries); self-hosted commercial control plane (`taintd cloud`).
 Contact: hello@taintd.dev
 
 ## 1. Overview & Threat Model
 
-`agent-taint 0.6.1` breaks the "lethal trifecta" (untrusted input + access to secrets + outbound network egress) and the "reverse trifecta" (secret read followed by untrusted egress) deterministically in <5ms per tool call with zero daemons, zero proxies, and zero LLM-as-a-judge calls.
+`agent-taint 0.6.3` breaks the "lethal trifecta" (untrusted input + access to secrets + outbound network egress) and the "reverse trifecta" (secret read followed by untrusted egress) deterministically in <5ms per tool call with zero daemons, zero proxies, and zero LLM-as-a-judge calls.
 
 Three progressive defense layers:
 1. Layer 1 — Default Hook (`strict_shell: false`): Fast, low-friction protection against credential reads (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.env*`, `/proc/*/environ`, `agent-taint/device.key`), vault CLIs (`bws`, `bw`, `op`, `vault`, `sops`, `kubectl get secret -o`), persistence edits (`~/.bashrc`, `~/.zshrc`, `authorized_keys`, `crontab`, harness settings), obfuscated exec (`base64 -d | sh`, `eval`), and known egress tools (`curl`, `wget`, `ssh`, `scp`, `rsync`, `nc`, inline Python/Node/Ruby HTTP). Name-bound for shell tools.
@@ -39,7 +39,7 @@ Both `agent-taint` and `agent-gate` support all 7 harnesses, with zero-arg `inst
 - Codex CLI: `agent-taint install codex` -> `~/.codex/hooks.json` (`PreToolUse`, `PostToolUse`) + enables `codex_hooks = true` in `~/.codex/config.toml`.
 - Gemini CLI: `agent-taint install gemini` -> `~/.gemini/settings.json` (`BeforeTool`, `AfterTool`).
 
-## 3. Repo Approval (`agent-gate 0.3.2`), Guard Pinning & Cloud `gate_mode`
+## 3. Repo Approval (`agent-gate 0.3.3`), Guard Pinning & Cloud `gate_mode`
 
 - `agent-gate approve [paths...] [-r] [--push]` uses unified **BLAKE3** hashing everywhere — across local repository configs (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, `SKILL.md`) AND global pins (`global::~/...`). Supports recursive (`-r`) and glob (`'~/work/**'`) approvals in one GPG/SSH signature plus `agent-gate prune [--dry-run]` to clean stale repo/worktree entries.
 - Guard pinning automatically pins the `agent-taint` binary BLAKE3 digest AND hook entries including each hook's `matcher` + command digest so matcher tampering is caught immediately. Run `agent-gate refresh-guards` after upgrading `agent-taint`.
@@ -57,7 +57,7 @@ Both `agent-taint` and `agent-gate` support all 7 harnesses, with zero-arg `inst
 Top-level fields:
 - `mode` (`"taintd" | "enforce" | "confirm" | "guard" | "audit"`, default `"enforce"`): runtime enforcement mode; fleet floor hierarchy is `taintd > enforce > guard > confirm > audit`.
 - `gate_mode` (`"hybrid" | "allow_gpg_force" | "org_locked" | "audit"`, default `"hybrid"`): fleet-only `policy:v2` governance for `agent-gate`.
-- `runtime_supervise` (bool, default false): Linux unprivileged `seccomp_unotify` syscall & DNS supervision for shell commands (`agent-taint supervise`).
+- `runtime_supervise` (bool, default true on Linux >= 5.5, graceful fallback on macOS): Linux unprivileged `seccomp_unotify` syscall & DNS supervision for shell commands (`agent-taint supervise`).
 - `non_interactive` (bool, default false): fail-closed headless mode (escalates `Ask` to `Deny`; used for standalone bots & CI).
 - `audit_only` (bool, default false): legacy shorthand for `"mode": "audit"` (kept in sync by `agent-taint mode`).
 - `audit_omit_detail` (bool, default false): omit command snippets from local `audit.jsonl`.
@@ -73,7 +73,7 @@ Top-level fields:
 - `deny_commands`, `ask_commands`, `allow_commands`, `extra_taint_tools`, `extra_credential_paths`, `extra_untrusted_paths`.
 - Fleet-only scoping & lockdown: `managed_paths` (path/glob patterns like `~/work/**`), `managed_remotes` (git remote globs like `github.com/acme/*`), and `lock_local_policy` (bool; ignores local `policy.json` inside managed zones, badge `NO-LOCAL-POLICY`). Unmanaged personal folders use local `policy.json` only and never upload audit events; cross-zone tool calls targeting a managed path auto-escalate the session.
 
-## 5. Fleet Control Plane (`taintd cloud 0.3.1`)
+## 5. Fleet Control Plane (`taintd cloud 0.3.2`)
 
 - Zero-token enrollment: single-use join token (`atj_...`) exchanges for a per-machine Ed25519 key stored in macOS Keychain (`security -i` stdin), Linux `systemd-creds` (`LoadCredentialEncrypted=`), Linux `secret-tool`, or container `--allow-file-key`.
 - `device:v2` Ed25519 request signing over method + path + query + body SHA-256 + timestamp + nonce.
@@ -97,7 +97,7 @@ Top-level fields:
 # Install prebuilt SHA256-verified binaries (Linux & macOS)
 curl -fsSL https://taintd.dev/install.sh | sh -s -- --with-gate   # or omit --with-gate, or use --gate-only
 
-# agent-taint 0.6.1
+# agent-taint 0.6.3
 agent-taint install [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--strict] [--auto-sandbox] [--system] [--no-setup]
 agent-taint uninstall [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--system]
 agent-taint config [-i | --json | set <key> <value>]
@@ -105,7 +105,8 @@ agent-taint doctor [--json]
 agent-taint mode <taintd|enforce|confirm|guard|audit>
 agent-taint status [session-id] | taint <session-id> | clear [session-id | --here | --older-than <dur> | --all]
 agent-taint discover [--apply-local-mcp] [--apply-ssh] [--json]
-agent-taint review [-i] [--clear] [--json] [--nudge]
+agent-taint review [-i] [--to-skill] [--skill <name>] [--project <dir>] [--clear] [--json] [--nudge]
+agent-taint allow <grant|list|remove|clear>
 agent-taint allow-host <add|remove|list> <host|*.domain|host/path/> [--global]
 agent-taint trusted-mcp <add|remove|list> <prefix> [--global]
 agent-taint repo-profile <set|remove|list> <path-or-glob> [--strict-shell true|false] [--deny-network] [--allow-host ...]
@@ -120,8 +121,9 @@ agent-taint enroll --server <URL> --join-token <atj_...> [--kind developer|agent
 agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit <age1...>] [--apply-grants] [--sync-mcp-pins] [--dry-run]
 agent-taint cloud-mcp --store-token | cloud-mcp [--server <URL>] [--cred-file <path.cred>] [--read-only] [--print-config]
 
-# agent-gate 0.3.2
+# agent-gate 0.3.3
 agent-gate scan [path] [--ci] [-v]
+agent-gate suggest-permissions [path] [--audit-log <path>] [--skill <name>] [--apply] [--json]
 agent-gate approve [paths...] [-r] [--sign gpg|ssh|unsigned] [--push] [--force]
 agent-gate prune [--dry-run] [--sign gpg|ssh|unsigned]
 agent-gate push [path] [--server <URL>]

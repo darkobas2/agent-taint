@@ -2873,11 +2873,18 @@ fn is_harness_task_output_path(normalized: &str) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
         let segs: Vec<&str> = normalized.split('/').collect();
-        let ["", "tmp", dir, project, session, "tasks", file] = segs.as_slice() else {
-            return false;
+        let (tmp_root, dir, project, session, file) = match segs.as_slice() {
+            ["", "tmp", dir, project, session, "tasks", file] => {
+                ("/tmp", *dir, *project, *session, *file)
+            }
+            #[cfg(target_os = "macos")]
+            ["", "private", "tmp", dir, project, session, "tasks", file] => {
+                ("/private/tmp", *dir, *project, *session, *file)
+            }
+            _ => return false,
         };
         let uid = unsafe { libc::getuid() };
-        if *dir != format!("claude-{uid}")
+        if dir != format!("claude-{uid}")
             || [project, session, file]
                 .iter()
                 .any(|seg| seg.is_empty() || seg.starts_with('.'))
@@ -2885,7 +2892,7 @@ fn is_harness_task_output_path(normalized: &str) -> bool {
         {
             return false;
         }
-        std::fs::symlink_metadata(Path::new("/tmp").join(dir)).is_ok_and(|m| {
+        std::fs::symlink_metadata(Path::new(tmp_root).join(dir)).is_ok_and(|m| {
             m.file_type().is_dir() && m.uid() == uid && m.mode() & 0o077 == 0
         })
     }

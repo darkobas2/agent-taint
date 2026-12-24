@@ -325,6 +325,8 @@ fn is_ignored_config_cache_dir_name(name: &str) -> bool {
         name,
         "node_modules"
             | ".git"
+            | ".trash"
+            | ".in_use"
             | "target"
             | ".venv"
             | "venv"
@@ -340,12 +342,59 @@ fn is_ignored_config_cache_dir_name(name: &str) -> bool {
     )
 }
 
+fn is_ignored_transient_config_file_name(name: &str) -> bool {
+    if matches!(name, ".DS_Store" | ".gitkeep" | ".last-complete-round") || name.ends_with('~') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".swp")
+        || lower.ends_with(".swo")
+        || lower.ends_with(".orig")
+        || lower.ends_with(".bak")
+    {
+        return true;
+    }
+    for sep in [".bak.", ".bak-"] {
+        if let Some((_, after)) = lower.rsplit_once(sep)
+            && !after.is_empty()
+            && after
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ignored_home_synced_rel_path(rel_path: &str) -> bool {
+    let segs: Vec<&str> = rel_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    matches!(
+        segs.as_slice(),
+        [".claude", "skills", "synced", ..]
+            | [".claude", "plugins", "marketplaces" | "cache", ..]
+    )
+}
+
 pub fn is_ignored_config_cache_rel_path(rel_path: &str) -> bool {
-    let segs: Vec<&str> = rel_path.split(['/', '\\']).collect();
-    segs.len() > 1
+    let segs: Vec<&str> = rel_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        return false;
+    }
+    let file_ignored = segs
+        .last()
+        .is_some_and(|last| is_ignored_transient_config_file_name(last));
+    let dir_ignored = segs.len() > 1
         && segs[..segs.len() - 1]
             .iter()
-            .any(|seg| is_ignored_config_cache_dir_name(seg))
+            .any(|seg| is_ignored_config_cache_dir_name(seg));
+    file_ignored || dir_ignored
 }
 
 pub fn is_harness_runtime_state_rel_path(rel_path: &str) -> bool {
@@ -420,6 +469,7 @@ fn collect_global_dir_files(
     if !is_valid_dir {
         return;
     }
+    let dir_has_skill_md = only_markdown_or_rules && dir.join("SKILL.md").is_file();
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -438,8 +488,20 @@ fn collect_global_dir_files(
         };
 
         if is_dir {
+            if dir_has_skill_md {
+                // Once a skill bundle directory has a `SKILL.md` entrypoint, its sub-directories
+                // (`texts/`, `references/`, `examples/`) are supporting assets, not standalone skills.
+                continue;
+            }
             let dir_name = entry.file_name();
             if is_ignored_config_cache_dir_name(&dir_name.to_string_lossy()) {
+                continue;
+            }
+            if path
+                .strip_prefix(home)
+                .ok()
+                .is_some_and(|rel| is_ignored_home_synced_rel_path(&rel.to_string_lossy()))
+            {
                 continue;
             }
             collect_global_dir_files(
@@ -457,7 +519,10 @@ fn collect_global_dir_files(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
-            if fname.starts_with('.') {
+            if fname.starts_with('.') || is_ignored_transient_config_file_name(fname) {
+                continue;
+            }
+            if dir_has_skill_md && fname != "SKILL.md" {
                 continue;
             }
             if only_markdown_or_rules
@@ -605,7 +670,7 @@ fn collect_repo_dir_files(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
-            if matches!(fname, ".DS_Store" | ".gitkeep") {
+            if is_ignored_transient_config_file_name(fname) {
                 continue;
             }
             let Ok(rel) = path.strip_prefix(repo_root) else {
@@ -776,6 +841,11 @@ pub fn discover_skills_from_roots_with_cwd(
                 continue;
             }
             let canon_key = fs::canonicalize(&root_pb).unwrap_or_else(|_| root_pb.clone());
+            // `$HOME` itself is already discovered under `scope == "global"` above; never re-scan
+            // it a second time as a pseudo-repository scope.
+            if canon_key == canon_home {
+                continue;
+            }
             let entry = repo_targets
                 .entry(canon_key)
                 .or_insert_with(|| (root_pb, Vec::new()));
@@ -792,9 +862,11 @@ pub fn discover_skills_from_roots_with_cwd(
         && git_root.is_dir()
     {
         let canon_key = fs::canonicalize(&git_root).unwrap_or_else(|_| git_root.clone());
-        repo_targets
-            .entry(canon_key)
-            .or_insert_with(|| (git_root, Vec::new()));
+        if canon_key != canon_home {
+            repo_targets
+                .entry(canon_key)
+                .or_insert_with(|| (git_root, Vec::new()));
+        }
     }
 
     for (_, (repo_root, approved_rel_paths)) in repo_targets {
@@ -1496,6 +1568,83 @@ mod tests {
         assert_eq!(find_path(".cursor/rules/style.mdc").unwrap().kind, "rule");
         assert!(find_path(".codex/target/debug/artifact.txt").is_none());
         assert!(is_ignored_config_cache_rel_path(".codex/target/debug/artifact.txt"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_skips_home_synced_trash_backups_bundle_subdocs_and_duplicate_home_repo_scope() {
+        let base = std::env::temp_dir().join(format!(
+            "agent-taint-discover-home-clean-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        fs::create_dir_all(fake_home.join(".claude/skills/synced/org_u/widget/texts")).unwrap();
+        fs::create_dir_all(fake_home.join(".claude/skills/.trash/123/old")).unwrap();
+        fs::create_dir_all(fake_home.join(".claude/skills/real-skill/texts")).unwrap();
+
+        fs::write(
+            fake_home.join(".claude/skills/synced/org_u/widget/SKILL.md"),
+            b"# Synced\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".claude/skills/synced/org_u/widget/texts/privacy.md"),
+            b"# Privacy\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".claude/skills/.trash/123/old/SKILL.md"),
+            b"# Trashed\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".claude/skills/real-skill/SKILL.md"),
+            b"# Real skill\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".claude/skills/real-skill/SKILL.md.bak.1797885098"),
+            b"# Backup\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".claude/skills/real-skill/REFERENCE.md"),
+            b"# Helper reference\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".claude/skills/real-skill/texts/connector.md"),
+            b"# Helper subdoc\n",
+        )
+        .unwrap();
+
+        // Simulate `agent-gate approve` having recorded `fake_home` in `approved.json`
+        let approved_path = base.join("approved.json");
+        let approved_doc = serde_json::json!({
+            "version": 1,
+            "repos": {
+                fake_home.to_string_lossy().to_string(): {
+                    "approved_at_unix": 1700000000,
+                    "sign_mode": "gpg",
+                    "files": {
+                        ".claude/skills/real-skill/SKILL.md": "11".repeat(32)
+                    }
+                }
+            }
+        });
+        fs::write(&approved_path, approved_doc.to_string()).unwrap();
+
+        let skills = discover_skills_from_roots_with_cwd(&fake_home, &approved_path, None);
+        assert_eq!(
+            skills.len(),
+            1,
+            "expected only global real-skill/SKILL.md, got: {skills:?}"
+        );
+        assert_eq!(skills[0].scope, "global");
+        assert_eq!(skills[0].path, "~/.claude/skills/real-skill/SKILL.md");
+        assert_eq!(skills[0].name, "real-skill");
 
         let _ = fs::remove_dir_all(&base);
     }

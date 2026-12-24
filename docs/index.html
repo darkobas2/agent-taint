@@ -2,8 +2,8 @@
 <!--
 taintd.dev — AI Agent Install Instructions
 ==========================================
-agent-taint 0.6.3 (runtime taint, Permission Authority & seccomp_unotify supervisor)
-agent-gate  0.3.3 (signed repo & global config gate, BLAKE3 + GPG/SSH)
+agent-taint 0.6.4 (runtime taint, Permission Authority & seccomp_unotify supervisor)
+agent-gate  0.3.4 (signed repo & global config gate, BLAKE3 + GPG/SSH)
 taintd-cloud 0.3.2 (self-hosted Ed25519 fleet control plane)
 
 QUICK INSTALL (Linux & macOS):
@@ -61,7 +61,7 @@ Contact: hello@taintd.dev
     "operatingSystem": "Linux, macOS",
     "license": "https://opensource.org/licenses/MIT",
     "description": "Deterministic runtime information-flow taint tracking, unified Permission Authority (mode: taintd), unprivileged Linux seccomp_unotify syscall supervision, OS kernel sandboxing, and signed BLAKE3 repo config gates for AI coding agents.",
-    "softwareVersion": "0.6.3",
+    "softwareVersion": "0.6.4",
     "codeRepository": "https://github.com/darkobas2/agent-taint",
     "offers": {
       "@type": "Offer",
@@ -1590,7 +1590,7 @@ Contact: hello@taintd.dev
         <div>
           <div class="eyebrow">
             <span class="pulse-dot"></span>
-            <span>agent-taint 0.6.3 · agent-gate 0.3.3 · rust</span>
+            <span>agent-taint 0.6.4 · agent-gate 0.3.4 · rust</span>
           </div>
           <h1>Least privilege for <span class="g">AI coding agents</span>.</h1>
           <p class="hero-lead">
@@ -1712,7 +1712,7 @@ Contact: hello@taintd.dev
           <div class="tool-box">
             <div class="tool-top">
               <span class="tool-name" style="white-space: nowrap;"><span class="tool-dot"></span>agent-taint</span>
-              <span class="tool-role" style="white-space: nowrap;">OSS · v0.6.3</span>
+              <span class="tool-role" style="white-space: nowrap;">OSS · v0.6.4</span>
             </div>
             <p>
               Tracks session taint &amp; secret access deterministically across 5 modes including <code class="in">mode: taintd</code> (Permission Authority). Adds unprivileged Linux <code class="in">seccomp_unotify</code> syscall supervision (<code class="in">supervise</code> / <code class="in">runtime_supervise</code>), wildcard <code class="in">repo_profiles</code>, <code class="in">mcp-proxy</code> schema pinning, and <code class="in">bwrap</code> / Seatbelt sandboxing.
@@ -1723,7 +1723,7 @@ Contact: hello@taintd.dev
           <div class="tool-box gate">
             <div class="tool-top">
               <span class="tool-name" style="white-space: nowrap;"><span class="tool-dot"></span>agent-gate</span>
-              <span class="tool-role" style="white-space: nowrap;">OSS · v0.3.3</span>
+              <span class="tool-role" style="white-space: nowrap;">OSS · v0.3.4</span>
             </div>
             <p>
               Unifies <strong>BLAKE3</strong> hashing across repo configs and global pins (<code class="in">global::~/...</code>) for all 7 harnesses. Supports recursive/glob <code class="in">approve -r</code> &amp; <code class="in">prune</code>, GPG/SSH (YubiKey/FIDO2) &amp; org <code class="in">gate-pins:v1</code> verification, static skill profiling, and guard pinning over hook <code class="in">matcher</code> + command digest.
@@ -2082,7 +2082,7 @@ Contact: hello@taintd.dev
           <div class="tier-card">
             <div class="tier-head">
               <h3>Open Source CLIs</h3>
-              <span class="tier-tag oss">agent-taint 0.6.3 · agent-gate 0.3.3</span>
+              <span class="tier-tag oss">agent-taint 0.6.4 · agent-gate 0.3.4</span>
             </div>
             <ul class="fleet-list">
               <li><span class="idx">✓</span><span><strong>5 modes + Permission Authority (<code class="in">mode: taintd</code>)</strong>: replace harness Ask / Auto / Allow All prompts with one deterministic policy engine in <code class="in">&lt;5ms</code> across all 7 harnesses</span></li>

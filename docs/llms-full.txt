@@ -2,14 +2,14 @@
 
 URL: https://taintd.dev/
 Docs: https://taintd.dev/docs.html
-Releases: agent-taint 0.6.3 | agent-gate 0.3.3 | agent-taint-cloud 0.3.2
+Releases: agent-taint 0.6.4 | agent-gate 0.3.4 | agent-taint-cloud 0.3.2
 Source: https://github.com/darkobas2/agent-taint | https://github.com/darkobas2/agent-gate
 License: MIT OR Apache-2.0 (local OSS binaries); self-hosted commercial control plane (`taintd cloud`).
 Contact: hello@taintd.dev
 
 ## 1. Overview & Threat Model
 
-`agent-taint 0.6.3` breaks the "lethal trifecta" (untrusted input + access to secrets + outbound network egress) and the "reverse trifecta" (secret read followed by untrusted egress) deterministically in <5ms per tool call with zero daemons, zero proxies, and zero LLM-as-a-judge calls.
+`agent-taint 0.6.4` breaks the "lethal trifecta" (untrusted input + access to secrets + outbound network egress) and the "reverse trifecta" (secret read followed by untrusted egress) deterministically in <5ms per tool call with zero daemons, zero proxies, and zero LLM-as-a-judge calls.
 
 Three progressive defense layers:
 1. Layer 1 — Default Hook (`strict_shell: false`): Fast, low-friction protection against credential reads (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.env*`, `/proc/*/environ`, `agent-taint/device.key`), vault CLIs (`bws`, `bw`, `op`, `vault`, `sops`, `kubectl get secret -o`), persistence edits (`~/.bashrc`, `~/.zshrc`, `authorized_keys`, `crontab`, harness settings), obfuscated exec (`base64 -d | sh`, `eval`), and known egress tools (`curl`, `wget`, `ssh`, `scp`, `rsync`, `nc`, inline Python/Node/Ruby HTTP). Name-bound for shell tools.
@@ -39,7 +39,7 @@ Both `agent-taint` and `agent-gate` support all 7 harnesses, with zero-arg `inst
 - Codex CLI: `agent-taint install codex` -> `~/.codex/hooks.json` (`PreToolUse`, `PostToolUse`) + enables `codex_hooks = true` in `~/.codex/config.toml`.
 - Gemini CLI: `agent-taint install gemini` -> `~/.gemini/settings.json` (`BeforeTool`, `AfterTool`).
 
-## 3. Repo Approval (`agent-gate 0.3.3`), Guard Pinning & Cloud `gate_mode`
+## 3. Repo Approval (`agent-gate 0.3.4`), Guard Pinning & Cloud `gate_mode`
 
 - `agent-gate approve [paths...] [-r] [--push]` uses unified **BLAKE3** hashing everywhere — across local repository configs (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, hooks, `SKILL.md`) AND global pins (`global::~/...`). Supports recursive (`-r`) and glob (`'~/work/**'`) approvals in one GPG/SSH signature plus `agent-gate prune [--dry-run]` to clean stale repo/worktree entries.
 - Guard pinning automatically pins the `agent-taint` binary BLAKE3 digest AND hook entries including each hook's `matcher` + command digest so matcher tampering is caught immediately. Run `agent-gate refresh-guards` after upgrading `agent-taint`.
@@ -97,7 +97,7 @@ Top-level fields:
 # Install prebuilt SHA256-verified binaries (Linux & macOS)
 curl -fsSL https://taintd.dev/install.sh | sh -s -- --with-gate   # or omit --with-gate, or use --gate-only
 
-# agent-taint 0.6.3
+# agent-taint 0.6.4
 agent-taint install [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--strict] [--auto-sandbox] [--system] [--no-setup]
 agent-taint uninstall [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--system]
 agent-taint config [-i | --json | set <key> <value>]
@@ -121,7 +121,7 @@ agent-taint enroll --server <URL> --join-token <atj_...> [--kind developer|agent
 agent-taint sync [--push-discover] [--push-audit] [--encrypt-audit <age1...>] [--apply-grants] [--sync-mcp-pins] [--dry-run]
 agent-taint cloud-mcp --store-token | cloud-mcp [--server <URL>] [--cred-file <path.cred>] [--read-only] [--print-config]
 
-# agent-gate 0.3.3
+# agent-gate 0.3.4
 agent-gate scan [path] [--ci] [-v]
 agent-gate suggest-permissions [path] [--audit-log <path>] [--skill <name>] [--apply] [--json]
 agent-gate approve [paths...] [-r] [--sign gpg|ssh|unsigned] [--push] [--force]

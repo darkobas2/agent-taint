@@ -259,6 +259,7 @@ pub fn is_granted(grants: &[Grant], kind: &str, target: &str, write: bool) -> bo
     })
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn hint_line(kind: &str, target: &str, write: bool) -> String {
     let w = if write { " --write" } else { "" };
     format!(

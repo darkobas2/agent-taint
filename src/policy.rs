@@ -14812,6 +14812,7 @@ pub fn evaluate_pre_tool_supervised(
     dec
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn evaluate_runtime_exec_argv(
     resolved_exe: &str,
     argv: &[String],

@@ -748,7 +748,10 @@ fn mock_gh_keyring_executes_end_to_end_after_hook_rewrite() {
     // `bwrap` itself may exit non-zero with namespace permission error; on normal Linux host it succeeds and
     // confirms `keyring_file` is hidden (`test ! -f` exits 0).
     let stderr3 = String::from_utf8_lossy(&out3.stderr);
-    if !stderr3.contains("bwrap:") && !stderr3.contains("Operation not permitted") {
+    if !stderr3.contains("bwrap:")
+        && !stderr3.contains("`bwrap` is not installed")
+        && !stderr3.contains("Operation not permitted")
+    {
         assert!(
             out3.status.success(),
             "OS sandbox failed to hide XDG_RUNTIME_DIR keyring from untrusted build command! stderr={stderr3}"

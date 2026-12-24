@@ -699,6 +699,7 @@ fn write_http_error(client: &mut TcpStream, status: &str, extra_headers: &str, b
 pub struct LocalEgressProxy {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     blocked_hosts: Arc<Mutex<Vec<String>>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -747,10 +748,12 @@ impl LocalEgressProxy {
         format!("http://{}", self.addr)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn drain_blocked_hosts(&self) -> Vec<String> {
         match self.blocked_hosts.lock() {
             Ok(mut g) => std::mem::take(&mut *g),

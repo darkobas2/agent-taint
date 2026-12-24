@@ -4155,8 +4155,6 @@ mod tests {
 
     #[test]
     fn docker_readonly_argv_and_inode_registry_defeat_renamed_focker_and_mutations() {
-        use std::path::{Path, PathBuf};
-
         use crate::supervise::docker_readonly_argv_allowed;
         #[cfg(all(
             target_os = "linux",
@@ -4220,6 +4218,7 @@ mod tests {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         {
+            use std::path::{Path, PathBuf};
             let reg = TrustedExeRegistry::from_parts(
                 std::collections::HashMap::new(),
                 std::collections::HashSet::from([("docker".to_string(), 1, 9999)]),

@@ -75,6 +75,10 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "MYSQL_PWD",
     "REDISCLI_AUTH",
     "SSH_AUTH_SOCK",
+    "GPG_AGENT_INFO",
+    "GNOME_KEYRING_CONTROL",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
 ];
 
 const DYNAMIC_SECRET_ENV_SUFFIXES: &[&str] = &[
@@ -249,6 +253,58 @@ fn resolved_macos_user_tmpdir(raw: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn resolved_xdg_runtime_dir_to_deny(raw: &Path, home: &Path, cwd: &Path) -> Option<PathBuf> {
+    if !raw.is_absolute() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+    let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let canon_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+
+    if cwd.starts_with(raw)
+        || canon_cwd.starts_with(&canon)
+        || raw == home
+        || canon == canon_home
+    {
+        return None;
+    }
+    if matches!(
+        canon.to_str(),
+        Some(
+            "/" | "/usr"
+                | "/bin"
+                | "/sbin"
+                | "/lib"
+                | "/lib64"
+                | "/etc"
+                | "/private"
+                | "/private/etc"
+                | "/opt"
+                | "/dev"
+                | "/proc"
+                | "/sys"
+                | "/var"
+                | "/private/var"
+                | "/tmp"
+                | "/private/tmp"
+                | "/System"
+                | "/Library"
+                | "/Users"
+                | "/home"
+                | "/run"
+        )
+    ) {
+        return None;
+    }
+    if let Some(tmpdir) =
+        std::env::var_os("TMPDIR").and_then(|v| resolved_macos_user_tmpdir(Path::new(&v)))
+        && canon == tmpdir
+    {
+        return None;
+    }
+    Some(raw.to_path_buf())
 }
 
 fn bwrap_mask_secret_file(args: &mut Vec<String>, cwd: &Path, secret_file: &Path) {
@@ -446,6 +502,16 @@ pub fn build_seatbelt_profile_with_proxy(
         if let Some(canon) = canonical_extra_path(&raw) {
             let cp = escape_sb(&canon.to_string_lossy());
             lines.push(format!("(deny file-read* file-write* (literal \"{cp}\"))"));
+        }
+    }
+    if let Some(xdg_raw) = std::env::var_os("XDG_RUNTIME_DIR")
+        .and_then(|v| resolved_xdg_runtime_dir_to_deny(Path::new(&v), home, cwd))
+    {
+        let p = escape_sb(&xdg_raw.to_string_lossy());
+        lines.push(format!("(deny file-read* file-write* (subpath \"{p}\"))"));
+        if let Some(canon) = canonical_extra_path(&xdg_raw) {
+            let cp = escape_sb(&canon.to_string_lossy());
+            lines.push(format!("(deny file-read* file-write* (subpath \"{cp}\"))"));
         }
     }
 
@@ -1693,5 +1759,30 @@ mod tests {
         for safe in ["PATH", "HOME", "TERM", "RUST_LOG", "CARGO_HOME"] {
             assert!(!is_secret_env_var_name(safe), "{safe} must not be scrubbed");
         }
+    }
+
+    #[test]
+    fn resolved_xdg_runtime_dir_isolates_keyring_without_blocking_workspace_or_system_roots() {
+        let base = std::env::temp_dir().join(format!("agent-taint-xdg-sb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let ws = base.join("ws");
+        let xdg = base.join("xdg-run");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+
+        assert_eq!(
+            resolved_xdg_runtime_dir_to_deny(&xdg, &home, &ws),
+            Some(xdg.clone())
+        );
+        assert!(resolved_xdg_runtime_dir_to_deny(Path::new("relative/dir"), &home, &ws).is_none());
+        assert!(resolved_xdg_runtime_dir_to_deny(Path::new("/"), &home, &ws).is_none());
+        assert!(resolved_xdg_runtime_dir_to_deny(Path::new("/tmp"), &home, &ws).is_none());
+        assert!(resolved_xdg_runtime_dir_to_deny(&home, &home, &ws).is_none());
+        assert!(resolved_xdg_runtime_dir_to_deny(&ws, &home, &ws).is_none());
+        assert!(resolved_xdg_runtime_dir_to_deny(&base, &home, &ws).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

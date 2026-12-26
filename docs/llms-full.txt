@@ -2,14 +2,14 @@
 
 URL: https://taintd.dev/
 Docs: https://taintd.dev/docs.html
-Releases: agent-taint 0.6.4 | agent-gate 0.3.4 | agent-taint-cloud 0.3.2
+Releases: agent-taint 0.6.5 | agent-gate 0.3.4 | agent-taint-cloud 0.3.3
 Source: https://github.com/darkobas2/agent-taint | https://github.com/darkobas2/agent-gate
 License: MIT OR Apache-2.0 (local OSS binaries); self-hosted commercial control plane (`taintd cloud`).
 Contact: hello@taintd.dev
 
 ## 1. Overview & Threat Model
 
-`agent-taint 0.6.4` breaks the "lethal trifecta" (untrusted input + access to secrets + outbound network egress) and the "reverse trifecta" (secret read followed by untrusted egress) deterministically in <5ms per tool call with zero daemons, zero proxies, and zero LLM-as-a-judge calls.
+`agent-taint 0.6.5` breaks the "lethal trifecta" (untrusted input + access to secrets + outbound network egress) and the "reverse trifecta" (secret read followed by untrusted egress) deterministically in <5ms per tool call with zero daemons, zero proxies, and zero LLM-as-a-judge calls.
 
 Three progressive defense layers:
 1. Layer 1 — Default Hook (`strict_shell: false`): Fast, low-friction protection against credential reads (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.env*`, `/proc/*/environ`, `agent-taint/device.key`), vault CLIs (`bws`, `bw`, `op`, `vault`, `sops`, `kubectl get secret -o`), persistence edits (`~/.bashrc`, `~/.zshrc`, `authorized_keys`, `crontab`, harness settings), obfuscated exec (`base64 -d | sh`, `eval`), and known egress tools (`curl`, `wget`, `ssh`, `scp`, `rsync`, `nc`, inline Python/Node/Ruby HTTP). Name-bound for shell tools.
@@ -78,7 +78,7 @@ Top-level fields:
 - `deny_commands`, `ask_commands`, `allow_commands`, `extra_taint_tools`, `extra_credential_paths`, `extra_untrusted_paths`.
 - Fleet-only scoping & lockdown: `managed_paths` (path/glob patterns like `~/work/**`), `managed_remotes` (git remote globs like `github.com/acme/*`), and `lock_local_policy` (bool; ignores local `policy.json` inside managed zones, badge `NO-LOCAL-POLICY`). Unmanaged personal folders use local `policy.json` only and never upload audit events; cross-zone tool calls targeting a managed path auto-escalate the session.
 
-## 5. Fleet Control Plane (`taintd cloud 0.3.2`)
+## 5. Fleet Control Plane (`taintd cloud 0.3.3`)
 
 - Zero-token enrollment: single-use join token (`atj_...`) exchanges for a per-machine Ed25519 key stored in macOS Keychain (`security -i` stdin), Linux `systemd-creds` (`LoadCredentialEncrypted=`), Linux `secret-tool`, or container `--allow-file-key`.
 - `device:v2` Ed25519 request signing over method + path + query + body SHA-256 + timestamp + nonce.
@@ -103,7 +103,7 @@ Top-level fields:
 # Install prebuilt SHA256-verified binaries (Linux & macOS)
 curl -fsSL https://taintd.dev/install.sh | sh -s -- --with-gate   # or omit --with-gate, or use --gate-only
 
-# agent-taint 0.6.4
+# agent-taint 0.6.5
 agent-taint install [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--strict] [--auto-sandbox] [--system] [--no-setup]
 agent-taint uninstall [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--system]
 agent-taint config [-i | --json | show | set <key> <value> | toggle <key>]

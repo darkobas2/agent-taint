@@ -10,10 +10,10 @@
   <link rel="alternate" type="text/plain" title="LLMs.txt" href="https://taintd.dev/llms.txt">
   <meta name="theme-color" content="#080a0e">
   <meta name="robots" content="index, follow">
-  <meta name="description" content="Complete technical documentation for agent-taint 0.6.4, agent-gate 0.3.4, and taintd cloud 0.3.2: 7 harness hooks, mode: taintd Permission Authority, Linux seccomp_unotify runtime supervisor, policy schema, gate_mode governance, Ed25519 fleet enrollment, and CLI reference.">
+  <meta name="description" content="Complete technical documentation for agent-taint 0.6.5, agent-gate 0.3.4, and taintd cloud 0.3.3: 7 harness hooks, mode: taintd Permission Authority, Linux seccomp_unotify runtime supervisor, policy schema, gate_mode governance, Ed25519 fleet enrollment, and CLI reference.">
   <meta property="og:site_name" content="taintd.dev">
   <meta property="og:title" content="Documentation — taintd.dev">
-  <meta property="og:description" content="Complete technical reference for agent-taint 0.6.4, agent-gate 0.3.4, and taintd cloud 0.3.2.">
+  <meta property="og:description" content="Complete technical reference for agent-taint 0.6.5, agent-gate 0.3.4, and taintd cloud 0.3.3.">
   <meta property="og:url" content="https://taintd.dev/docs.html">
   <meta property="og:type" content="article">
   <meta property="og:image" content="https://taintd.dev/og-image.png">
@@ -343,7 +343,7 @@
     <article>
       <h1>taintd Documentation</h1>
       <p class="lead">
-        Complete technical guide to <code class="in">agent-taint 0.6.4</code> (deterministic runtime information-flow guard, Permission Authority &amp; Linux <code class="in">seccomp_unotify</code> supervisor), <code class="in">agent-gate 0.3.4</code> (cryptographically signed BLAKE3 repo &amp; global config gate), and <code class="in">taintd cloud 0.3.2</code> (self-hosted Ed25519 fleet control plane).
+        Complete technical guide to <code class="in">agent-taint 0.6.5</code> (deterministic runtime information-flow guard, Permission Authority &amp; Linux <code class="in">seccomp_unotify</code> supervisor), <code class="in">agent-gate 0.3.4</code> (cryptographically signed BLAKE3 repo &amp; global config gate), and <code class="in">taintd cloud 0.3.3</code> (self-hosted Ed25519 fleet control plane).
       </p>
 
       <!-- 1. INSTALL & HARNESS MATRIX -->
@@ -964,7 +964,7 @@ WantedBy=timers.target</pre>
       <!-- 13. FULL CLI REFERENCE -->
       <section id="cli">
         <h2>13. Full CLI Reference</h2>
-        <h3><code class="in">agent-taint</code> (v0.6.4)</h3>
+        <h3><code class="in">agent-taint</code> (v0.6.5)</h3>
 <pre># Install, uninstall &amp; onboarding (zero-arg auto-detects installed harnesses)
 agent-taint install [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--strict] [--auto-sandbox] [--system] [--no-setup]
 agent-taint uninstall [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--system]
@@ -1035,7 +1035,7 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
       <!-- 15. ROADMAP -->
       <section id="roadmap">
         <h2>15. Defense Beyond Hooks</h2>
-        <h3>Shipped — OSS (<code class="in">agent-taint 0.6.4</code> &amp; <code class="in">agent-gate 0.3.4</code>)</h3>
+        <h3>Shipped — OSS (<code class="in">agent-taint 0.6.5</code> &amp; <code class="in">agent-gate 0.3.4</code>)</h3>
         <ul>
           <li><strong>Unprivileged Linux <code class="in">seccomp_unotify</code> Runtime Supervisor (<code class="in">agent-taint supervise</code> / <code class="in">runtime_supervise: true</code>, default on Linux ≥ 5.5)</strong>: transparent syscall supervision with zero root/sudo required — enforces <code class="in">ADDFD</code> egress host allowlists, local DNS proxy QNAME filtering (UDP + TCP <code class="in">:53</code> / <code class="in">127.0.0.53</code> hardening), <code class="in">execve</code> interception, <code class="in">AF_UNIX</code> container/agent socket blocking (Docker/Podman/SSH/GPG/systemd with inode-verified CLI rules), <code class="in">io_uring</code> &amp; <code class="in">ptrace</code> denial, and verified inode persistence/credential write protection.</li>
           <li><strong>Permission Authority (<code class="in">mode: taintd</code>)</strong>: replaces harness Ask / Auto / Allow All permission prompts with one unified deterministic policy engine — auto-approving safe workspace reads/edits/dev commands while gating risky writes, credentials, and tainted egress.</li>
@@ -1053,7 +1053,7 @@ agent-gate refresh-guards [--allow-hash &lt;blake3&gt;]</pre>
           <li><strong>Workload Authorization Grants (WAG, <code class="in">oauth-wag+jwt</code> / RFC 7523)</strong>: short-lived EdDSA workload JWT minting (<code class="in">agent-taint wag mint</code>), offline/JWKS verification (<code class="in">wag verify</code>), and inbound/outbound WAG authentication in <code class="in">mcp-proxy</code> with <code class="in">jti</code> replay defense and per-<code class="in">(iss, sub)</code> taint session isolation.</li>
           <li><strong>Taint-Guarded Cloud Management MCP (<code class="in">agent-taint cloud-mcp</code>)</strong>: local stdio-to-HTTPS JSON-RPC 2.0 bridge to <code class="in">taintd cloud</code> (<code class="in">POST /mcp</code>) with <code class="in">0600</code> temp-file header isolation, <code class="in">--read-only</code> mode, and hard <code class="in">PreToolUse</code> taint self-protection blocking mutating control-plane calls in tainted or secret-tainted sessions.</li>
         </ul>
-        <h3>Shipped — Commercial Fleet Cloud (<code class="in">taintd cloud 0.3.2</code> Enterprise)</h3>
+        <h3>Shipped — Commercial Fleet Cloud (<code class="in">taintd cloud 0.3.3</code> Enterprise)</h3>
         <ul>
           <li><strong>Built-in Security Autopilot (<code class="in">/api/v1/autopilot/*</code>) &amp; Inline Endpoint Auto-Escalation (<code class="in">auto_request_on_block</code>)</strong>: autonomous triage of break-glass <code class="in">allow_once</code> requests (<code class="in">off|propose|auto</code>) and corroborated additive <code class="in">allowed_hosts</code> / <code class="in">trusted_mcp_prefixes</code> policy synthesis &amp; <code class="in">auto_publish</code> (<code class="in">off|propose|auto_publish</code>, with zero <code class="in">mode</code> graduation), hardened by <code class="in">&lt;untrusted_telemetry&gt;</code> data-only isolation and a deterministic Rust capability ceiling (<code class="in">min_clean_peers</code> corroboration, public exfil-sink blocklist, and impact-preview verification).</li>
           <li><strong>Distinct <code class="in">gate_mode</code> Governance &amp; Policy Badges (<code class="in">policy:v2</code>)</strong>: separate, non-overlapping controls for runtime enforcement (<code class="in">TAINT:*</code>), <code class="in">agent-gate</code> config governance (<code class="in">GATE:LOCAL+CLOUD</code> / <code class="in">GATE:GPG-FORCE</code> / <code class="in">GATE:CLOUD-PINS</code> / <code class="in">GATE:AUDIT</code>), and local override lockdown (<code class="in">NO-LOCAL-POLICY</code>).</li>

@@ -934,13 +934,13 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": { "name": "taintd_get_overview", "arguments": {} }
+            "params": { "name": "taintd_get_autopilot", "arguments": {} }
         });
         let write_call = json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
-            "params": { "name": "taintd_decide_request", "arguments": { "request_id": 5, "approved": true } }
+            "params": { "name": "taintd_manage_autopilot", "arguments": { "action": "configure", "enabled": false } }
         });
 
         let pol = Policy {

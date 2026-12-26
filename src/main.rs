@@ -493,6 +493,33 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Submit a `device:v2`-signed break-glass approval request (`allow_once` or `clear_taint`) to `taintd cloud` and optionally wait for Autopilot / ChatOps approval
+    Request {
+        /// Local session ID requesting approval
+        #[arg(long)]
+        session_id: String,
+        /// Grant kind (`allow_once` or `clear_taint`)
+        #[arg(long, default_value = "allow_once")]
+        kind: String,
+        /// Tool name for `allow_once` grants (e.g. `Bash`, `WebFetch`, `mcp__github__create_issue`)
+        #[arg(long)]
+        tool: Option<String>,
+        /// Policy block reason or normalized rule substring for `allow_once` grants (>= 6 chars)
+        #[arg(long)]
+        rule: Option<String>,
+        /// Destination host or MCP server target (e.g. `api.stripe.com`)
+        #[arg(long)]
+        target: Option<String>,
+        /// Harness identifier recorded on the request
+        #[arg(long, default_value = "cli")]
+        harness: String,
+        /// Seconds to poll for Autopilot or ChatOps approval and apply the Ed25519-signed grant (`0` = submit only)
+        #[arg(long, default_value_t = 5)]
+        wait: u64,
+        /// Output structured JSON response
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a local stdio MCP server bridging to `agent-taint-cloud` (`/mcp`), using `systemd-creds` / OS keyring auth and tainted-session self-protection
     #[command(name = "cloud-mcp")]
     CloudMcp {
@@ -2061,6 +2088,32 @@ fn real_main() -> Result<ExitCode> {
                 apply_grants,
                 sync_mcp_pins,
                 dry_run,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Request {
+            session_id,
+            kind,
+            tool,
+            rule,
+            target,
+            harness,
+            wait,
+            json,
+        } => {
+            sync::run_request(
+                &policy_path,
+                &state_dir,
+                sync::CliApprovalRequest {
+                    session_id: &session_id,
+                    kind: &kind,
+                    tool: tool.as_deref(),
+                    rule: rule.as_deref(),
+                    target: target.as_deref(),
+                    harness: &harness,
+                    wait_secs: wait,
+                    json_output: json,
+                },
             )?;
             Ok(ExitCode::SUCCESS)
         }

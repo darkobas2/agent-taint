@@ -1652,17 +1652,68 @@ pub fn run_hook(
                 evaluate_pre_tool(&state, &inv, policy)
             };
 
+            let grant_target = decision
+                .target_host
+                .clone()
+                .or_else(|| mcp_server_name(&inv.tool_name));
+
             if decision.verdict != Verdict::Allow
                 && state.consume_matching_grant(
                     &inv.tool_name,
                     decision.reason.as_deref().unwrap_or(""),
-                    decision.target_host.as_deref(),
+                    grant_target.as_deref(),
                     now_unix(),
                 )
             {
                 let _ = save_session(state_dir, &state);
                 decision.verdict = Verdict::Allow;
                 decision.reason = None;
+            }
+
+            if decision.verdict != Verdict::Allow
+                && !is_audit_only
+                && !is_eff_audit
+                && !stateful_secrets
+                && (eff.auto_request_on_block || policy.auto_request_on_block)
+                && let Some(ref target_str) = grant_target
+                && !target_str.trim().is_empty()
+                && target_str.trim() != "-"
+                && let Some(rule_str) = crate::state::extract_grantable_rule(
+                    decision.reason.as_deref().unwrap_or(""),
+                )
+            {
+                let wait_secs = if eff.auto_request_on_block {
+                    eff.auto_request_wait_secs
+                } else {
+                    policy.auto_request_wait_secs
+                };
+                let req_input = crate::sync::AutoRequestInput {
+                    harness: harness.as_str(),
+                    tool: &inv.tool_name,
+                    rule: &rule_str,
+                    target: target_str.trim(),
+                    session_tainted: stateful_taint || in_untrusted_repo,
+                    secrets_accessed: stateful_secrets,
+                };
+                if crate::sync::auto_request_allow_once_in_locked_session(
+                    policy_path,
+                    state_dir,
+                    &mut state,
+                    &req_input,
+                    wait_secs,
+                )
+                .unwrap_or(false)
+                    && state.consume_matching_grant(
+                        &inv.tool_name,
+                        decision.reason.as_deref().unwrap_or(""),
+                        grant_target.as_deref(),
+                        now_unix(),
+                    )
+                {
+                    let _ = save_session(state_dir, &state);
+                    decision.verdict = Verdict::Allow;
+                    decision.reason = None;
+                }
             }
 
             let is_headless_agent = eff.non_interactive

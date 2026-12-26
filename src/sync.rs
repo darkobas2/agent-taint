@@ -1130,6 +1130,323 @@ pub fn apply_verified_grant(
     Ok(true)
 }
 
+/// Verify and record an `allow_once` grant directly into an already-locked `SessionState`
+/// (used by `PreToolUse` auto-escalation so we never re-acquire the per-session flock).
+pub fn apply_verified_grant_to_locked_session(
+    state_dir: &Path,
+    state: &mut crate::state::SessionState,
+    public_key_b64: &str,
+    machine: &str,
+    grant: &RemoteGrant,
+    now_secs: u64,
+) -> Result<bool> {
+    if grant.machine != machine
+        || grant.session_id != state.session_id
+        || grant.kind != "allow_once"
+        || !verify_signed_grant(public_key_b64, grant, now_secs)?
+    {
+        return Ok(false);
+    }
+    let nonce = grant.nonce.as_deref().map(str::trim).unwrap_or("");
+    if nonce.is_empty() {
+        return Ok(false);
+    }
+    let exp_unix = grant.exp_unix.unwrap_or(0) as u64;
+    if exp_unix <= now_secs {
+        return Ok(false);
+    }
+
+    let _ug_lock = lock_used_grants(state_dir)?;
+    let mut used = load_used_nonces(state_dir, now_secs)?;
+    if used.contains_key(nonce) {
+        return Ok(false);
+    }
+    used.insert(nonce.to_string(), exp_unix);
+    save_used_nonces(state_dir, &used)?;
+
+    state.approved_grants.push(ApprovedGrant {
+        tool: grant.tool.clone(),
+        rule: grant.rule.clone(),
+        target: grant.target.clone(),
+        exp_unix,
+        nonce: nonce.to_string(),
+    });
+    save_session(state_dir, state)?;
+    Ok(true)
+}
+
+pub struct AutoRequestInput<'a> {
+    pub harness: &'a str,
+    pub tool: &'a str,
+    pub rule: &'a str,
+    pub target: &'a str,
+    pub session_tainted: bool,
+    pub secrets_accessed: bool,
+}
+
+/// Submit a `device:v2`-signed `allow_once` approval request from the `PreToolUse` hook and
+/// optionally poll briefly (`1..=15`s) for Autopilot or ChatOps approval.
+/// Fails soft (`Ok(false)`) when the machine is unenrolled or the control plane is unreachable
+/// so local enforcement always remains fail-closed on the original block verdict.
+pub fn auto_request_allow_once_in_locked_session(
+    policy_path: &Path,
+    state_dir: &Path,
+    state: &mut crate::state::SessionState,
+    input: &AutoRequestInput<'_>,
+    wait_secs: u64,
+) -> Result<bool> {
+    if input.secrets_accessed || state.secrets_accessed {
+        return Ok(false);
+    }
+    let Some(enrollment) = load_enrollment(policy_path)? else {
+        return Ok(false);
+    };
+    validate_machine_id(&enrollment.machine)?;
+    let config_dir = config_dir_for_policy(policy_path);
+    let backend = KeyBackend::parse(&enrollment.key_backend)?;
+    let Ok(signing_key) = load_device_signing_key(backend, &config_dir, &enrollment.machine) else {
+        return Ok(false);
+    };
+    let dev_auth = DeviceAuth {
+        machine: &enrollment.machine,
+        signing_key: &signing_key,
+    };
+    let base = enrollment.server.trim_end_matches('/');
+    let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
+    let payload = json!({
+        "machine": enrollment.machine,
+        "user": user,
+        "harness": input.harness,
+        "session_id": state.session_id,
+        "kind": "allow_once",
+        "tool": input.tool,
+        "rule": input.rule,
+        "target": input.target,
+        "session_tainted": input.session_tainted || state.tainted,
+        "secrets_accessed": false,
+    });
+
+    let raw = curl_request(
+        "POST",
+        base,
+        &format!("{base}/api/v1/requests"),
+        None,
+        Some(&dev_auth),
+        Some(&payload.to_string()),
+    )?;
+    let mut grant: RemoteGrant =
+        serde_json::from_str(&raw).context("parsing /api/v1/requests response")?;
+    if grant.status == "approved" {
+        return apply_verified_grant_to_locked_session(
+            state_dir,
+            state,
+            &enrollment.server_pubkey_b64,
+            &enrollment.machine,
+            &grant,
+            now_unix(),
+        );
+    }
+    if grant.status != "pending" || wait_secs == 0 {
+        return Ok(false);
+    }
+
+    let clamped_wait = wait_secs.clamp(1, 15);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(clamped_wait);
+    let poll_url = format!("{base}/api/v1/requests/{}", grant.id);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let Ok(poll_raw) = curl_request("GET", base, &poll_url, None, Some(&dev_auth), None) else {
+            break;
+        };
+        let Ok(updated) = serde_json::from_str::<RemoteGrant>(&poll_raw) else {
+            break;
+        };
+        grant = updated;
+        if grant.status == "approved" {
+            return apply_verified_grant_to_locked_session(
+                state_dir,
+                state,
+                &enrollment.server_pubkey_b64,
+                &enrollment.machine,
+                &grant,
+                now_unix(),
+            );
+        }
+        if grant.status != "pending" {
+            break;
+        }
+    }
+    Ok(false)
+}
+
+pub struct CliApprovalRequest<'a> {
+    pub session_id: &'a str,
+    pub kind: &'a str,
+    pub tool: Option<&'a str>,
+    pub rule: Option<&'a str>,
+    pub target: Option<&'a str>,
+    pub harness: &'a str,
+    pub wait_secs: u64,
+    pub json_output: bool,
+}
+
+pub fn run_request(
+    policy_path: &Path,
+    state_dir: &Path,
+    opts: CliApprovalRequest<'_>,
+) -> Result<bool> {
+    let enrollment = load_enrollment(policy_path)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "machine is not enrolled in taintd cloud (run `agent-taint enroll --server <URL> --join-token <TOKEN>` first)"
+        )
+    })?;
+    validate_machine_id(&enrollment.machine)?;
+    let session_id = opts.session_id.trim();
+    if session_id.is_empty() {
+        bail!("--session-id must not be empty");
+    }
+    let kind = opts.kind.trim();
+    if !matches!(kind, "allow_once" | "clear_taint") {
+        bail!("invalid --kind `{kind}` (expected `allow_once` or `clear_taint`)");
+    }
+    let (tool_str, rule_str) = if kind == "allow_once" {
+        let t = opts
+            .tool
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--tool is required when --kind is `allow_once`"))?;
+        let raw_rule = opts
+            .rule
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--rule is required when --kind is `allow_once`"))?;
+        let normalized_rule = crate::state::extract_grantable_rule(raw_rule).ok_or_else(|| {
+            anyhow::anyhow!(
+                "--rule `{raw_rule}` is too generic, too short (< 6 chars), or belongs to a non-overridable security category"
+            )
+        })?;
+        (t.to_string(), normalized_rule)
+    } else {
+        (
+            opts.tool
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-")
+                .to_string(),
+            opts.rule
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("request clear_taint")
+                .to_string(),
+        )
+    };
+    let target_str = opts
+        .target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-")
+        .to_string();
+
+    // Always derive taint & secret posture truthfully from local session state on disk.
+    let local_state = load_session(state_dir, session_id);
+    if !session_file_path(state_dir, session_id).exists() {
+        let _ = save_session(state_dir, &local_state);
+    }
+
+    let config_dir = config_dir_for_policy(policy_path);
+    let backend = KeyBackend::parse(&enrollment.key_backend)?;
+    let signing_key = load_device_signing_key(backend, &config_dir, &enrollment.machine)?;
+    let dev_auth = DeviceAuth {
+        machine: &enrollment.machine,
+        signing_key: &signing_key,
+    };
+    let base = enrollment.server.trim_end_matches('/');
+    let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
+    let payload = json!({
+        "machine": enrollment.machine,
+        "user": user,
+        "harness": opts.harness.trim(),
+        "session_id": session_id,
+        "kind": kind,
+        "tool": tool_str,
+        "rule": rule_str,
+        "target": target_str,
+        "session_tainted": local_state.tainted,
+        "secrets_accessed": local_state.secrets_accessed,
+    });
+
+    let raw = curl_request(
+        "POST",
+        base,
+        &format!("{base}/api/v1/requests"),
+        None,
+        Some(&dev_auth),
+        Some(&payload.to_string()),
+    )?;
+    let mut grant: RemoteGrant =
+        serde_json::from_str(&raw).context("parsing /api/v1/requests response")?;
+
+    if grant.status == "pending" && opts.wait_secs > 0 {
+        let clamped_wait = opts.wait_secs.min(300);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(clamped_wait);
+        let poll_url = format!("{base}/api/v1/requests/{}", grant.id);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let poll_raw = curl_request("GET", base, &poll_url, None, Some(&dev_auth), None)?;
+            grant = serde_json::from_str(&poll_raw)
+                .context("parsing polled /api/v1/requests/{id} response")?;
+            if grant.status != "pending" {
+                break;
+            }
+        }
+    }
+
+    let applied = if grant.status == "approved" {
+        apply_verified_grant(
+            state_dir,
+            &enrollment.server_pubkey_b64,
+            &enrollment.machine,
+            &grant,
+            now_unix(),
+        )?
+    } else {
+        false
+    };
+
+    if opts.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "id": grant.id,
+                "machine": grant.machine,
+                "session_id": grant.session_id,
+                "kind": grant.kind,
+                "tool": grant.tool,
+                "rule": grant.rule,
+                "target": grant.target,
+                "status": grant.status,
+                "exp_unix": grant.exp_unix,
+                "applied": applied,
+            }))?
+        );
+    } else {
+        println!(
+            "Request #{} [{} {} -> {}]: status={}{}",
+            grant.id,
+            grant.kind,
+            grant.tool,
+            grant.target,
+            grant.status,
+            if applied {
+                " (Ed25519 signature verified & applied to local session)"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(applied)
+}
+
 pub fn encrypt_for_recipient(plaintext: &[u8], recipient: &str) -> Result<Vec<u8>> {
     let recipient = recipient.trim();
     if recipient.is_empty() {
@@ -2436,6 +2753,89 @@ mod tests {
         fs::write(&meta_file, b"{corrupt").unwrap();
         let resp_v4 = sign_v(4, &pins);
         assert!(apply_verified_org_gate_pins(&dir, &pk_b64, &resp_v4, false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_session_grant_verifies_ed25519_prevents_replay_and_avoids_flock_deadlock() {
+        let sk = SigningKey::from_bytes(&[31u8; 32]);
+        let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-locked-grant-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state_dir = dir.join("sessions");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let _held_session_lock = lock_session(&state_dir, "s-locked").expect("outer hook lock");
+        let mut state = crate::state::SessionState {
+            session_id: "s-locked".into(),
+            tainted: true,
+            ..Default::default()
+        };
+        save_session(&state_dir, &state).unwrap();
+
+        let exp = (now_unix() + 180) as i64;
+        let nonce = "nonce-autopilot-01".to_string();
+        let msg = format!(
+            "grant:v2:{}",
+            json!([
+                99i64,
+                "bot-01",
+                "s-locked",
+                "allow_once",
+                "Bash",
+                "network egress (`curl`)",
+                "packages.corp.internal",
+                exp,
+                &nonce
+            ])
+        );
+        let grant = RemoteGrant {
+            id: 99,
+            machine: "bot-01".into(),
+            session_id: "s-locked".into(),
+            kind: "allow_once".into(),
+            tool: "Bash".into(),
+            rule: "network egress (`curl`)".into(),
+            target: "packages.corp.internal".into(),
+            status: "approved".into(),
+            exp_unix: Some(exp),
+            nonce: Some(nonce),
+            signature_b64: Some(B64.encode(sk.sign(msg.as_bytes()).to_bytes())),
+        };
+
+        assert!(
+            apply_verified_grant_to_locked_session(
+                &state_dir,
+                &mut state,
+                &pk_b64,
+                "bot-01",
+                &grant,
+                now_unix()
+            )
+            .unwrap()
+        );
+        // Replay with identical nonce must be rejected!
+        assert!(
+            !apply_verified_grant_to_locked_session(
+                &state_dir,
+                &mut state,
+                &pk_b64,
+                "bot-01",
+                &grant,
+                now_unix()
+            )
+            .unwrap()
+        );
+        assert!(state.consume_matching_grant(
+            "Bash",
+            "agent-taint: BLOCKED (network egress (`curl`) to untrusted host `packages.corp.internal` blocked in tainted session)",
+            Some("packages.corp.internal"),
+            now_unix()
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

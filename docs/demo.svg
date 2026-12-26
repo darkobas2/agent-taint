@@ -35,7 +35,7 @@
   <circle cx="22" cy="19" r="5" fill="#f87171" opacity="0.8"/>
   <circle cx="38" cy="19" r="5" fill="#fbbf24" opacity="0.8"/>
   <circle cx="54" cy="19" r="5" fill="#34d399" opacity="0.8"/>
-  <text x="430" y="23" text-anchor="middle" class="title">bash examples/demo.sh — agent-taint v0.3.4</text>
+  <text x="430" y="23" text-anchor="middle" class="title">bash examples/demo.sh — agent-taint v0.6.4</text>
 
   <g class="s0">
     <text x="22" y="64" class="mono"><tspan class="prompt">$</tspan> bash examples/demo.sh</text>
@@ -81,6 +81,6 @@
     <text x="22" y="398" class="mono"><tspan class="muted">7.</tspan> agent-taint review</text>
     <text x="640" y="398" class="mono ok">[AUDIT · 0 leaked]</text>
     <text x="40" y="416" class="detail">Audit log: 5 events · Blocked host: evil.example (1x) · 2 denies · 1 ask</text>
-    <text x="40" y="436" class="detail">Works with Claude Code · Cursor · VS Code Copilot · Antigravity · OpenCode</text>
+    <text x="40" y="436" class="detail">Works with Claude Code · Cursor · VS Code Copilot · Antigravity · OpenCode · Codex · Gemini</text>
   </g>
 </svg>

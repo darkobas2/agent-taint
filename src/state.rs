@@ -223,6 +223,50 @@ fn is_non_overridable_deny_reason(core_reason: &str) -> bool {
         || core_reason.contains("applying discovered allowlists")
 }
 
+/// Extract a normalized, replay-safe `allow_once` rule substring (`6..=200` chars) from a block
+/// reason if and only if the block is eligible for remote `allow_once` escalation.
+/// Hard-forbidden categories (credentials, secrets, persistence, self-tampering, obfuscated shell,
+/// heredocs, and mutating cloud control tools) return `None`.
+pub fn extract_grantable_rule(reason: &str) -> Option<String> {
+    let core = normalize_grant_reason(reason);
+    if core.len() < 6
+        || core.chars().any(char::is_control)
+        || is_generic_grant_rule(&core)
+        || is_non_overridable_deny_reason(&core)
+    {
+        return None;
+    }
+    for forbidden in [
+        "credential",
+        "secret",
+        "reverse trifecta",
+        "obfuscat",
+        "heredoc",
+        "base64",
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".env",
+        "device.key",
+        "token.cred",
+        "mutating fleet control plane",
+        "taintd_",
+    ] {
+        if core.contains(forbidden) {
+            return None;
+        }
+    }
+    let truncated = match core.char_indices().nth(200) {
+        Some((idx, _)) => core[..idx].trim(),
+        None => core.as_str(),
+    };
+    if truncated.len() < 6 || is_generic_grant_rule(truncated) {
+        return None;
+    }
+    Some(truncated.to_string())
+}
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -877,5 +921,44 @@ mod tests {
             Some("evil.example"),
             1000
         ));
+    }
+
+    #[test]
+    fn extract_grantable_rule_matches_consume_grant_and_rejects_sensitive_denies() {
+        let egress_reason = "agent-taint: BLOCKED (network egress (`curl`) to untrusted host `packages.corp.internal` blocked in tainted session) (session `s1` tainted via `WebFetch` [1 event(s)])";
+        let extracted = extract_grantable_rule(egress_reason).expect("egress reason should be grantable");
+        assert!(extracted.contains("network egress"));
+
+        let mut s = SessionState {
+            session_id: "s1".into(),
+            tainted: true,
+            ..Default::default()
+        };
+        s.approved_grants.push(ApprovedGrant {
+            tool: "Bash".into(),
+            rule: extracted,
+            target: "packages.corp.internal".into(),
+            exp_unix: 9999,
+            nonce: "n-auto-1".into(),
+        });
+        assert!(
+            s.consume_matching_grant("Bash", egress_reason, Some("packages.corp.internal"), 1000),
+            "extracted rule must round-trip cleanly through consume_matching_grant"
+        );
+
+        for forbidden in [
+            "agent-taint: BLOCKED (credential file `/home/u/.ssh/id_rsa` blocked)",
+            "agent-taint: BLOCKED (reverse trifecta: network egress after secret access)",
+            "agent-taint: BLOCKED (obfuscated base64 shell pipeline blocked in tainted session)",
+            "agent-taint: BLOCKED (heredoc shell execution blocked in tainted session)",
+            "agent-taint: BLOCKED write to persistence/agent config `/home/u/.bashrc`",
+            "agent-taint: mutating fleet control plane via `taintd_manage_autopilot` requires confirmation",
+            "agent-taint: changing agent-taint mode requires confirmation",
+        ] {
+            assert!(
+                extract_grantable_rule(forbidden).is_none(),
+                "must refuse grant escalation for sensitive reason: {forbidden}"
+            );
+        }
     }
 }

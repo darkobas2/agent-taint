@@ -162,6 +162,9 @@ agent-taint wag verify <jwt> --issuer https://taint.example.com --audience https
 # Pull & verify an Ed25519-signed fleet policy + org MCP & agent-gate (`gate-pins:v1`) pin catalogs (and ship discover/skill/audit snapshots)
 agent-taint sync --server https://taint.example.com --pubkey <base64-ed25519-pubkey> --push-discover --push-audit --sync-mcp-pins
 
+# Submit a `device:v2`-signed break-glass approval request (`allow_once` or `clear_taint`) and wait for Autopilot / ChatOps grant
+agent-taint request --session-id <session-id> --tool Bash --rule "network egress" --target api.internal.example --wait 5
+
 # Manage your `agent-taint-cloud` control plane via MCP (`systemd-creds` encrypted token; mutating tools hard-blocked when tainted)
 agent-taint cloud-mcp --store-token
 agent-taint cloud-mcp --server https://taint.example.com --print-config
@@ -170,7 +173,7 @@ agent-taint trusted-mcp add -g taintd
 # Explicitly lift taint after manual review
 agent-taint clear <session-id>
 agent-taint clear --here
-agent-taint clear --older-than 24h
+agent-taint clear --older-than 24
 agent-taint clear --all
 
 # Customize policy (~/.config/agent-taint/policy.json)
@@ -190,7 +193,8 @@ The single-developer CLI is open source (MIT / Apache-2.0). If your engineering 
 - **Fleet-wide signed policies** with Policy Impact Preview, tag-staged canary rollouts, and monotonic rollback
 - **Skills & `agent-gate` config drift tracking** with Ed25519-signed `gate-pins:v1` catalogs and active-skill audit attribution
 - **Workload Authorization Grants (`oauth-wag+jwt` / RFC 7523)** issuer (`/.well-known/jwks.json`) & OIDC relying-party enrollment
-- **Taint-guarded Cloud Management MCP** (`POST /mcp` + `agent-taint cloud-mcp`) with 24 operator/admin tools and 3-tier RBAC
+- **Built-in Security Autopilot** (`/api/v1/autopilot/*` + endpoint `auto_request_on_block`) for live `allow_once` request triage and corroborated additive `auto_publish` policy learning (prompt-injection hardened, zero mode graduation)
+- **Taint-guarded Cloud Management MCP** (`POST /mcp` + `agent-taint cloud-mcp`) with 26 operator/admin tools and 3-tier RBAC
 - **Automated SOC 2 & ISO 27001 compliance & posture reporting** (`compliance-evidence:v1` Ed25519-signed evidence bundles, standalone PDF/CSV/JSON/HTML exports, and daily/weekly scheduled Shadow MCP & posture digests)
 - **Interactive ChatOps break-glass approvals** in Slack, Mattermost, and Microsoft Teams
 - **Shadow MCP discovery & signed org MCP pin catalog** across developer machines

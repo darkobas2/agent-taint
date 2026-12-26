@@ -172,6 +172,21 @@ pub struct Policy {
     pub lock_local_policy: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub non_interactive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_request_on_block: bool,
+    #[serde(
+        default = "default_auto_request_wait_secs",
+        skip_serializing_if = "is_default_auto_request_wait_secs"
+    )]
+    pub auto_request_wait_secs: u64,
+}
+
+fn default_auto_request_wait_secs() -> u64 {
+    4
+}
+
+fn is_default_auto_request_wait_secs(v: &u64) -> bool {
+    *v == 4
 }
 
 fn default_true() -> bool {
@@ -384,6 +399,8 @@ impl Default for Policy {
             managed_remotes: Vec::new(),
             lock_local_policy: false,
             non_interactive: false,
+            auto_request_on_block: false,
+            auto_request_wait_secs: default_auto_request_wait_secs(),
         }
     }
 }
@@ -1000,6 +1017,10 @@ fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
     merged.taint_all_mcp = merged.taint_all_mcp || fleet.taint_all_mcp;
     merged.audit_omit_detail = merged.audit_omit_detail || fleet.audit_omit_detail;
     merged.non_interactive |= fleet.non_interactive;
+    merged.auto_request_on_block |= fleet.auto_request_on_block;
+    if fleet.auto_request_on_block {
+        merged.auto_request_wait_secs = fleet.auto_request_wait_secs.clamp(1, 15);
+    }
     // `false` here means "deny instead of ask", the stricter of the two.
     merged.ask_on_git_push = merged.ask_on_git_push && fleet.ask_on_git_push;
 
@@ -14378,6 +14399,7 @@ pub const READONLY_TAINTD_MCP_TOOLS: &[&str] = &[
     "taintd_list_wag_issuers",
     "taintd_get_compliance_report",
     "taintd_list_join_tokens",
+    "taintd_get_autopilot",
 ];
 
 fn extract_taintd_mcp_tool_name(name_lower: &str) -> Option<&str> {
@@ -14614,6 +14636,14 @@ fn segment_weakens_agent_taint(seg: &[String]) -> Option<&'static str> {
         }
         ("cloud-mcp", _) => {
             Some("launching agent-taint cloud-mcp bridge from the shell requires confirmation")
+        }
+        ("request", _)
+            if sub_rest.iter().any(|a| {
+                a.eq_ignore_ascii_case("clear_taint")
+                    || a.to_ascii_lowercase().ends_with("=clear_taint")
+            }) =>
+        {
+            Some("requesting remote taint clearance from the shell requires confirmation")
         }
         ("sandbox" | "wrap" | "supervise", _) => {
             let mut si = 0;

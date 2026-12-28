@@ -2720,6 +2720,20 @@ fn is_relative_credential_dir(lower: &str) -> bool {
         .any(|d| lower == *d || lower.strip_prefix(d).is_some_and(|rest| rest.starts_with('/')))
 }
 
+const SAFE_HOME_DOT_GLOB_PREFIXES: &[&str] = &[
+    ".local/bin/",
+    ".cargo/bin/",
+    ".cache/",
+    ".claude/projects/",
+    ".claude/agents/",
+    ".claude/skills/",
+    ".claude/commands/",
+    ".claude/todos/",
+    ".claude/plans/",
+    ".gemini/tmp/",
+    ".gemini/antigravity-cli/brain/",
+];
+
 fn is_home_dotpath_glob(lower: &str) -> bool {
     let has_glob = |s: &str| s.contains(['*', '?', '[', '{']);
     if !has_glob(lower) {
@@ -2768,10 +2782,15 @@ fn is_home_dotpath_glob(lower: &str) -> bool {
     if rel.is_empty() || !has_glob(rel) {
         return false;
     }
-    if (after_home.contains("/../") || after_home.ends_with("/..")) && after_home.contains("/.") {
-        return true;
+    if after_home.contains("/../") || after_home.ends_with("/..") {
+        return after_home.contains("/.");
     }
-    rel.starts_with('.')
+    if !rel.starts_with('.') {
+        return false;
+    }
+    !SAFE_HOME_DOT_GLOB_PREFIXES
+        .iter()
+        .any(|pfx| rel.starts_with(pfx))
 }
 
 fn is_home_or_above_with_cwd(path: &str, cwd: Option<&str>) -> bool {
@@ -6560,8 +6579,15 @@ fn extract_command_substitutions(cmd: &str) -> Vec<String> {
 }
 
 fn heredoc_body_ranges(cmd: &str) -> Vec<(usize, usize)> {
+    heredoc_body_ranges_with_interp(cmd)
+        .into_iter()
+        .map(|(s, e, _)| (s, e))
+        .collect()
+}
+
+fn heredoc_body_ranges_with_interp(cmd: &str) -> Vec<(usize, usize, bool)> {
     let mut ranges = Vec::new();
-    let mut pending: Vec<(String, bool)> = Vec::new();
+    let mut pending: Vec<(String, bool, bool)> = Vec::new();
     let mut offset = 0usize;
 
     for raw_line in cmd.split_inclusive('\n') {
@@ -6571,8 +6597,8 @@ fn heredoc_body_ranges(cmd: &str) -> Vec<(usize, usize)> {
 
         let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
         let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
-        if let Some((delim, strip_tabs)) = pending.first() {
-            ranges.push((line_start, line_end));
+        if let Some((delim, strip_tabs, is_script_interp)) = pending.first() {
+            ranges.push((line_start, line_end, *is_script_interp));
             let candidate = if *strip_tabs {
                 trimmed_cr.trim_start_matches('\t')
             } else {
@@ -6584,8 +6610,26 @@ fn heredoc_body_ranges(cmd: &str) -> Vec<(usize, usize)> {
             continue;
         }
 
-        for (delim, strip_tabs, _) in scan_line_heredocs(trimmed_cr) {
-            pending.push((delim, strip_tabs));
+        let hdrs = scan_line_heredocs(trimmed_cr);
+        if !hdrs.is_empty() {
+            let line_segs = split_shell_segments_from_stripped(trimmed_cr);
+            let is_script_interp = line_segs.iter().any(|s| {
+                strip_segment_prefix(&s.tokens)
+                    .first()
+                    .map(|first| {
+                        let base = Path::new(first)
+                            .file_name()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or(first)
+                            .to_ascii_lowercase();
+                        is_inline_interpreter(&base)
+                            || matches!(base.as_str(), "awk" | "gawk" | "mawk" | "nawk")
+                    })
+                    .unwrap_or(false)
+            });
+            for (delim, strip_tabs, _) in hdrs {
+                pending.push((delim, strip_tabs, is_script_interp));
+            }
         }
     }
     ranges
@@ -10153,39 +10197,132 @@ fn analyze_ssh_client_segment(
     (safe_indices, remote_cmd, remote_indices)
 }
 
-fn inline_script_inspects_env(script_no_comments: &str) -> bool {
+struct SecretAccessHit {
+    reason: &'static str,
+    target: Option<String>,
+}
+
+fn shorten_home_for_display(raw: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && let Some(rest) = raw.strip_prefix(&home)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return format!("~{rest}");
+    }
+    raw.to_string()
+}
+
+fn inline_script_env_target(script_no_comments: &str) -> Option<&'static str> {
     if script_no_comments.is_empty() {
-        return false;
+        return None;
     }
     let lower = script_no_comments.to_ascii_lowercase();
-    lower.contains("os.environ")
-        || lower.contains("os.getenv")
-        || ((lower.contains("from os import") || lower.contains("from posix import"))
-            && (lower.contains("environ") || lower.contains("getenv")))
-        || lower.contains("process.env")
+    if lower.contains("os.environ") {
+        Some("os.environ")
+    } else if lower.contains("os.getenv") {
+        Some("os.getenv")
+    } else if (lower.contains("from os import") || lower.contains("from posix import"))
+        && lower.contains("environ")
+    {
+        Some("os.environ")
+    } else if (lower.contains("from os import") || lower.contains("from posix import"))
+        && lower.contains("getenv")
+    {
+        Some("os.getenv")
+    } else if lower.contains("process.env")
         || lower.contains("process['env']")
         || lower.contains("process[\"env\"]")
         || lower.contains("process[`env`]")
         || js_destructures_process_env(&lower)
-        || script_no_comments.contains("ENV[")
+    {
+        Some("process.env")
+    } else if lower.contains("deno.env") {
+        Some("Deno.env")
+    } else if lower.contains("bun.env") {
+        Some("Bun.env")
+    } else if script_no_comments.contains("ENVIRON") {
+        Some("ENVIRON")
+    } else if script_no_comments.contains("ENV[")
         || script_no_comments.contains("ENV.")
         || script_no_comments.contains("%ENV")
         || script_no_comments.contains("$ENV{")
-        || script_no_comments.contains("ENVIRON")
-        || lower.contains("getenv(")
-        || lower.contains("$_env")
-        || lower.contains("deno.env")
-        || lower.contains("bun.env")
-        || lower.contains("os.getenv(")
+    {
+        Some("ENV")
+    } else if lower.contains("$_env") {
+        Some("$_ENV")
+    } else if lower.contains("getenv(") {
+        Some("getenv()")
+    } else {
+        None
+    }
 }
 
-fn check_token_for_credential_path(
+fn substr_appears_inside_quotes(src: &str, needle: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut active_quote: Option<u8> = None;
+    let mut span_start = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if let Some(q) = active_quote {
+            if b == q {
+                if src[span_start..i].contains(needle) {
+                    return true;
+                }
+                active_quote = None;
+            }
+        } else if matches!(b, b'\'' | b'"' | b'`') {
+            active_quote = Some(b);
+            span_start = i + 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_inline_code_key_member_access(
+    cleaned: &str,
+    raw_script_ctx: Option<&str>,
+    cwd: Option<&str>,
+) -> bool {
+    if cleaned.contains(['/', '\\', '~', '$', '*', '?', '[']) {
+        return false;
+    }
+    if !cleaned.to_ascii_lowercase().ends_with(".key") {
+        return false;
+    }
+    if resolve_existing_file_for_inspection(cleaned, cwd).is_some() {
+        return false;
+    }
+    if cleaned.eq_ignore_ascii_case(".key") {
+        return raw_script_ctx.is_none_or(|src| !substr_appears_inside_quotes(src, cleaned));
+    }
+    let stem = &cleaned[..cleaned.len() - 4];
+    if stem.is_empty() || !stem.split('.').all(is_valid_shell_var_name) {
+        return false;
+    }
+    // `MonsterFields.KEY` / `CampaignLanguage.KEY` — uppercase `.KEY` enum/constant access in code.
+    if cleaned.ends_with(".KEY") {
+        return true;
+    }
+    // Unquoted `row.key` / `item.key` inside a non-shell script (`python -c`, `python <<'EOF'`, `node -e`, etc.).
+    raw_script_ctx.is_some_and(|src| !substr_appears_inside_quotes(src, cleaned))
+}
+
+fn check_token_for_credential_path_with_ctx(
     tok: &str,
     split_code_delims: bool,
+    raw_script_ctx: Option<&str>,
     check_dynamic_reader_vars: bool,
     cwd: Option<&str>,
     policy: &Policy,
-) -> Option<&'static str> {
+) -> Option<SecretAccessHit> {
     let stripped =
         tok.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '<' | '>' | '&' | '@'));
     let pieces: Vec<&str> = if split_code_delims {
@@ -10214,24 +10351,55 @@ fn check_token_for_credential_path(
         if cleaned.is_empty() {
             continue;
         }
+        if split_code_delims && is_inline_code_key_member_access(cleaned, raw_script_ctx, cwd) {
+            continue;
+        }
         let cleaned_l = cleaned.to_ascii_lowercase();
         if matches_credential_path_impl(cleaned, cwd, policy, true).is_some()
             || is_relative_credential_dir(&cleaned_l)
         {
-            return Some("shell command references sensitive credential path");
+            return Some(SecretAccessHit {
+                reason: "shell command references sensitive credential path",
+                target: Some(shorten_home_for_display(cleaned)),
+            });
         }
         if is_home_dotpath_glob(&cleaned_l) {
-            return Some("shell wildcard over hidden files in a home directory");
+            return Some(SecretAccessHit {
+                reason: "shell wildcard over hidden files in a home directory",
+                target: Some(shorten_home_for_display(cleaned)),
+            });
         }
         if check_dynamic_reader_vars
             && (token_has_unresolved_param_transform(cleaned)
                 || token_is_home_unresolved_var(&cleaned_l)
                 || token_has_multi_unresolved_vars(cleaned))
         {
-            return Some("shell file command uses dynamic parameter expansion in path argument");
+            return Some(SecretAccessHit {
+                reason: "shell file command uses dynamic parameter expansion in path argument",
+                target: Some(shorten_home_for_display(cleaned)),
+            });
         }
     }
     None
+}
+
+fn check_token_for_credential_path(
+    tok: &str,
+    split_code_delims: bool,
+    check_dynamic_reader_vars: bool,
+    cwd: Option<&str>,
+    policy: &Policy,
+) -> Option<&'static str> {
+    let raw_ctx = split_code_delims.then_some(tok);
+    check_token_for_credential_path_with_ctx(
+        tok,
+        split_code_delims,
+        raw_ctx,
+        check_dynamic_reader_vars,
+        cwd,
+        policy,
+    )
+    .map(|h| h.reason)
 }
 
 fn shell_reads_credentials(
@@ -10242,45 +10410,60 @@ fn shell_reads_credentials(
     shell_reads_credentials_with_depth(raw_cmd, cwd, policy, 0, false)
 }
 
-fn segment_matches_secret_cli(
+fn segment_matches_secret_cli_hit(
     seg_or_args: &[String],
     check_dynamic_subcommand: bool,
-) -> Option<&'static str> {
+) -> Option<SecretAccessHit> {
     let args = strip_segment_prefix(seg_or_args);
     let first = args.first()?;
     for pat in SECRET_READ_COMMANDS {
         if segment_matches_command_pattern(args, pat) {
-            return Some("shell command reads secrets/credentials from CLI store");
+            return Some(SecretAccessHit {
+                reason: "shell command reads secrets/credentials from CLI store",
+                target: Some((*pat).to_string()),
+            });
         }
-    }
-    if check_dynamic_subcommand
-        && segment_has_unresolved_dynamic_subcommand(args, SECRET_READ_COMMANDS).is_some()
-    {
-        return Some("shell command uses dynamic subcommand on secret CLI store");
     }
     let bin = Path::new(first)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(first);
     let bin_l = bin.to_ascii_lowercase();
+    if check_dynamic_subcommand
+        && segment_has_unresolved_dynamic_subcommand(args, SECRET_READ_COMMANDS).is_some()
+    {
+        return Some(SecretAccessHit {
+            reason: "shell command uses dynamic subcommand on secret CLI store",
+            target: Some(bin_l),
+        });
+    }
     if bin_l == "sops" && args.iter().any(|a| a == "-d" || a == "--decrypt") {
-        return Some("shell command decrypts secret material");
+        return Some(SecretAccessHit {
+            reason: "shell command decrypts secret material",
+            target: Some("sops -d".to_string()),
+        });
     }
     if bin_l == "gpg"
-        && args.iter().any(|a| {
+        && let Some(flag) = args.iter().find(|a| {
             matches!(
                 a.as_str(),
                 "-d" | "--decrypt" | "--export-secret-keys" | "--export-secret-subkeys"
             )
         })
     {
-        return Some("shell command decrypts or exports GPG secret material");
+        return Some(SecretAccessHit {
+            reason: "shell command decrypts or exports GPG secret material",
+            target: Some(format!("gpg {flag}")),
+        });
     }
     if bin_l == "gh"
         && segment_matches_command_pattern(args, "gh auth status")
         && args.iter().any(|a| a == "--show-token" || a == "-t")
     {
-        return Some("gh auth status --show-token exposes GitHub credentials");
+        return Some(SecretAccessHit {
+            reason: "gh auth status --show-token exposes GitHub credentials",
+            target: Some("gh auth status --show-token".to_string()),
+        });
     }
     if bin_l == "docker" && segment_matches_command_pattern(args, "docker inspect") {
         // Bare `docker inspect <container>` dumps `.Config.Env` (container secrets/env vars).
@@ -10319,7 +10502,10 @@ fn segment_matches_secret_cli(
                     && !compact.contains("{{.}}")
             });
         if !safe_narrow_format {
-            return Some("docker inspect exposes container environment variables/secrets");
+            return Some(SecretAccessHit {
+                reason: "docker inspect exposes container environment variables/secrets",
+                target: Some("docker inspect".to_string()),
+            });
         }
     }
     if bin_l == "kubectl"
@@ -10341,12 +10527,30 @@ fn segment_matches_secret_cli(
                         .any(|kind| kind.to_ascii_lowercase().starts_with("secret")))
         })
     {
-        return Some("kubectl secret export exposes credential values");
+        return Some(SecretAccessHit {
+            reason: "kubectl secret export exposes credential values",
+            target: Some("kubectl get secret".to_string()),
+        });
     }
     if bin_l == "printenv" {
-        return Some("shell command dumps environment variables");
+        let target = match args.get(1).filter(|a| !a.starts_with('-') && is_valid_shell_var_name(a))
+        {
+            Some(var) => format!("printenv {var}"),
+            None => "printenv".to_string(),
+        };
+        return Some(SecretAccessHit {
+            reason: "shell command dumps environment variables",
+            target: Some(target),
+        });
     }
     None
+}
+
+fn segment_matches_secret_cli(
+    seg_or_args: &[String],
+    check_dynamic_subcommand: bool,
+) -> Option<&'static str> {
+    segment_matches_secret_cli_hit(seg_or_args, check_dynamic_subcommand).map(|h| h.reason)
 }
 
 fn shell_reads_credentials_with_depth(
@@ -10356,8 +10560,21 @@ fn shell_reads_credentials_with_depth(
     depth: usize,
     skip_local_file_paths: bool,
 ) -> Option<&'static str> {
+    shell_reads_credentials_hit(raw_cmd, cwd, policy, depth, skip_local_file_paths).map(|h| h.reason)
+}
+
+fn shell_reads_credentials_hit(
+    raw_cmd: &str,
+    cwd: Option<&str>,
+    policy: &Policy,
+    depth: usize,
+    skip_local_file_paths: bool,
+) -> Option<SecretAccessHit> {
     if depth > 4 {
-        return Some("deeply nested remote shell command blocked");
+        return Some(SecretAccessHit {
+            reason: "deeply nested remote shell command blocked",
+            target: None,
+        });
     }
     let check_file_paths = !(skip_local_file_paths && depth == 0);
     let stripped_docs = strip_quoted_non_interpreter_heredocs(raw_cmd);
@@ -10375,21 +10592,24 @@ fn shell_reads_credentials_with_depth(
                         .is_some_and(|b| b.eq_ignore_ascii_case("env"))
                 }) && !exp_seg.iter().any(|t| t.contains('='))
                 {
-                    return Some("shell command dumps environment variables");
+                    return Some(SecretAccessHit {
+                        reason: "shell command dumps environment variables",
+                        target: Some("env".to_string()),
+                    });
                 }
                 if check_file_paths {
                     for tok in &exp_seg {
-                        if let Some(why) =
-                            check_token_for_credential_path(tok, false, false, cwd, policy)
-                        {
-                            return Some(why);
+                        if let Some(hit) = check_token_for_credential_path_with_ctx(
+                            tok, false, None, false, cwd, policy,
+                        ) {
+                            return Some(hit);
                         }
                     }
                 }
                 continue;
             }
-            if let Some(why) = segment_matches_secret_cli(args, true) {
-                return Some(why);
+            if let Some(hit) = segment_matches_secret_cli_hit(args, true) {
+                return Some(hit);
             }
             let bin = Path::new(&args[0])
                 .file_name()
@@ -10404,20 +10624,28 @@ fn shell_reads_credentials_with_depth(
                             && !args.iter().any(|a| a.contains('=')))))
                 || (bin_l == "compgen" && args.iter().any(|a| a == "-e" || a == "-v"))
             {
-                return Some("shell builtin dumps environment variables");
+                let target = if args.len() > 1 && args[1].starts_with('-') {
+                    format!("{bin_l} {}", args[1])
+                } else {
+                    bin_l
+                };
+                return Some(SecretAccessHit {
+                    reason: "shell builtin dumps environment variables",
+                    target: Some(target),
+                });
             }
 
             let (roles, ssh_remote_cmd) = classify_segment_arg_roles(args, &bin_l, cwd);
             if let Some(remote) = ssh_remote_cmd.as_deref() {
                 let remote_expanded = with_nested_commands(remote);
-                if let Some(why) = shell_reads_credentials_with_depth(
+                if let Some(hit) = shell_reads_credentials_hit(
                     &remote_expanded,
                     None,
                     policy,
                     depth + 1,
                     false,
                 ) {
-                    return Some(why);
+                    return Some(hit);
                 }
             }
 
@@ -10430,10 +10658,15 @@ fn shell_reads_credentials_with_depth(
 
             for (tok_idx, tok) in exp_seg.iter().enumerate() {
                 if tok_idx < prefix_len {
-                    if let Some(why) =
-                        check_token_for_credential_path(tok, false, is_file_reader, cwd, policy)
-                    {
-                        return Some(why);
+                    if let Some(hit) = check_token_for_credential_path_with_ctx(
+                        tok,
+                        false,
+                        None,
+                        is_file_reader,
+                        cwd,
+                        policy,
+                    ) {
+                        return Some(hit);
                     }
                     continue;
                 }
@@ -10446,24 +10679,34 @@ fn shell_reads_credentials_with_depth(
                     | SegmentArgRole::ClientOwnConfig
                     | SegmentArgRole::DelegatedRemoteShell => continue,
                     SegmentArgRole::CommandWord => {
-                        if let Some(why) =
-                            check_token_for_credential_path(tok, false, false, cwd, policy)
-                        {
-                            return Some(why);
+                        if let Some(hit) = check_token_for_credential_path_with_ctx(
+                            tok, false, None, false, cwd, policy,
+                        ) {
+                            return Some(hit);
                         }
                     }
                     SegmentArgRole::InlineCode => {
-                        if let Some(why) =
-                            check_token_for_credential_path(tok, true, false, cwd, policy)
-                        {
-                            return Some(why);
+                        if let Some(hit) = check_token_for_credential_path_with_ctx(
+                            tok,
+                            true,
+                            Some(tok.as_str()),
+                            false,
+                            cwd,
+                            policy,
+                        ) {
+                            return Some(hit);
                         }
                     }
                     SegmentArgRole::PathOrUnknown => {
-                        if let Some(why) =
-                            check_token_for_credential_path(tok, false, is_file_reader, cwd, policy)
-                        {
-                            return Some(why);
+                        if let Some(hit) = check_token_for_credential_path_with_ctx(
+                            tok,
+                            false,
+                            None,
+                            is_file_reader,
+                            cwd,
+                            policy,
+                        ) {
+                            return Some(hit);
                         }
                     }
                 }
@@ -10472,32 +10715,40 @@ fn shell_reads_credentials_with_depth(
     }
 
     let inline_scripts = strip_inline_script_comments(&collect_inline_script_bodies_opts(cmd, true));
-    if inline_script_inspects_env(&inline_scripts) {
-        return Some("inline script inspects process environment variables");
+    if let Some(target) = inline_script_env_target(&inline_scripts) {
+        return Some(SecretAccessHit {
+            reason: "inline script inspects process environment variables",
+            target: Some(target.to_string()),
+        });
     }
 
     if check_file_paths {
         let norm_cmd = pre_normalize_shell(cmd);
-        for (s, e) in heredoc_body_ranges(&norm_cmd) {
-            for tok in tokenize_shell_preserve_case(&norm_cmd[s..e]) {
+        for (s, e, is_script_interp) in heredoc_body_ranges_with_interp(&norm_cmd) {
+            let raw_line = &norm_cmd[s..e];
+            let raw_ctx = is_script_interp.then_some(raw_line);
+            for tok in tokenize_shell_preserve_case(raw_line) {
                 for exp in var_env.expand_token_at(&tok, usize::MAX, 32) {
-                    if let Some(why) =
-                        check_token_for_credential_path(&exp, true, false, cwd, policy)
-                    {
-                        return Some(why);
+                    if let Some(hit) = check_token_for_credential_path_with_ctx(
+                        &exp, true, raw_ctx, false, cwd, policy,
+                    ) {
+                        return Some(hit);
                     }
                 }
             }
         }
     }
 
-    if contains_secret_env_var(cmd) {
-        return Some("shell command references secret environment variable");
+    if let Some(var_name) = first_secret_env_var(cmd) {
+        return Some(SecretAccessHit {
+            reason: "shell command references secret environment variable",
+            target: Some(format!("${var_name}")),
+        });
     }
     None
 }
 
-fn contains_secret_env_var(cmd: &str) -> bool {
+fn first_secret_env_var(cmd: &str) -> Option<String> {
     let bytes = cmd.as_bytes();
     let mut i = 0;
     let mut at_boundary = true;
@@ -10549,7 +10800,8 @@ fn contains_secret_env_var(cmd: &str) -> bool {
                 j += 1;
             }
             if j > start {
-                let name = cmd[start..j].to_ascii_uppercase();
+                let raw_name = &cmd[start..j];
+                let name = raw_name.to_ascii_uppercase();
                 if matches!(
                     name.as_str(),
                     "BW_SESSION" | "DATABASE_URL" | "SSH_AUTH_SOCK" | "KUBECONFIG"
@@ -10568,7 +10820,7 @@ fn contains_secret_env_var(cmd: &str) -> bool {
                 .iter()
                 .any(|s| name.contains(s))
                 {
-                    return true;
+                    return Some(raw_name.to_string());
                 }
             }
             i = j.max(i + 1);
@@ -10582,7 +10834,7 @@ fn contains_secret_env_var(cmd: &str) -> bool {
             i += ch.len_utf8();
         }
     }
-    false
+    None
 }
 
 fn is_shell_interpreter(base: &str) -> bool {
@@ -14795,10 +15047,20 @@ pub fn secret_access_detail(inv: &ToolInvocation, policy: &Policy) -> Option<Str
     let cmd = unwrap_supervised_command(&raw).unwrap_or(raw);
     let cwd = inv.cwd.as_deref();
     let eff = policy.effective_for_cwd(cwd);
-    let hit = cmd
-        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | '(' | ')' | ';' | '|' | '&' | '<' | '>' | '`'))
-        .filter(|t| !t.is_empty() && t.len() <= 256)
-        .find(|t| matches_credential_path_impl(t, cwd, eff.as_ref(), true).is_some());
+    let hit = shell_reads_credentials_hit(&with_nested_commands(&cmd), cwd, eff.as_ref(), 0, false)
+        .and_then(|h| h.target)
+        .or_else(|| {
+            cmd.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | '=' | '(' | ')' | ';' | '|' | '&' | '<' | '>' | '`'
+                    )
+            })
+            .filter(|t| !t.is_empty() && t.len() <= 256)
+            .find(|t| matches_credential_path_impl(t, cwd, eff.as_ref(), true).is_some())
+            .map(shorten_home_for_display)
+        });
     let excerpt: String = cmd
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -14806,7 +15068,10 @@ pub fn secret_access_detail(inv: &ToolInvocation, policy: &Policy) -> Option<Str
         .collect();
     let ellipsis = if cmd.chars().count() > 100 { "…" } else { "" };
     Some(match hit {
-        Some(t) => format!("`{t}` in `{excerpt}{ellipsis}`"),
+        Some(t) => {
+            let clean_t: String = t.chars().filter(|c| !c.is_control() && *c != '`').collect();
+            format!("`{clean_t}` in `{excerpt}{ellipsis}`")
+        }
         None => format!("in `{excerpt}{ellipsis}`"),
     })
 }
@@ -18786,16 +19051,44 @@ done"####;
         };
         for cmd in [
             "python3 -I - <<'EOF'\nif state.enterprise.sso_proxy_secret.trim().is_empty() {\nEOF",
+            "python3 -I - <<'EOF'\np='tests/ui/spells_suite.gd'\ns=open(p,encoding='utf-8').read()\na='''\n\tenc.update_creature(c.id, {MonsterFields.KEY: null})\n\tif row.key != \"enabled\":\n\t\tvar k := String(row.key)\n\t## [param msg].key\n'''\nEOF",
+            "python3 - <<'EOF'\ns = s.replace(\"CampaignLanguage.KEY\", \"TemplateInstaller.KEY\")\nEOF",
+            "python3 -c 'for row in rows: print(row.key)'",
+            "ls -la ~/.local/bin/agent-*",
+            "grep -oh 'addon' ~/.claude/projects/-home-u/*.jsonl",
+            "ls ~/.cache/agent-taint/sessions/*.json",
             "grep -n 'cfg.client_secret.unwrap_or_default()' src/main.rs",
             "rg app.config.api.secret_key src/",
         ] {
             assert_eq!(classify_secret_access(&bash(cmd), &pol), None, "{cmd}");
         }
-        for cmd in ["cat client_secret.json", "cat .secrets", "cat ~/.config/app/credentials"] {
+        for cmd in [
+            "cat client_secret.json",
+            "cat .secrets",
+            "cat ~/.config/app/credentials",
+            "python3 -c \"print(open('server.key').read())\"",
+            "python3 -I - <<'EOF'\nprint(open('tls.key').read())\nEOF",
+            "sh <<'EOF'\ncat server.key\nEOF",
+            "cat ~/.s*h/id_*",
+            "cat ~/.claude/*",
+            "cat ~/.claude/projects/../../.ssh/*",
+        ] {
             assert!(classify_secret_access(&bash(cmd), &pol).is_some(), "{cmd}");
         }
         let d = secret_access_detail(&bash("echo SSO_PROXY_SECRET; cat client_secret.json"), &pol).unwrap();
         assert!(d.starts_with("`client_secret.json`"), "{d}");
+        let d = secret_access_detail(
+            &bash("test -n \"${GEMINI_API_KEY:-}\" && echo ok"),
+            &pol,
+        )
+        .unwrap();
+        assert!(d.starts_with("`$GEMINI_API_KEY` in "), "{d}");
+        let d = secret_access_detail(&bash("bws secret list"), &pol).unwrap();
+        assert!(d.starts_with("`bws secret list` in "), "{d}");
+        let d = secret_access_detail(&bash("python3 -c 'import os; print(os.environ)'"), &pol).unwrap();
+        assert!(d.starts_with("`os.environ` in "), "{d}");
+        let d = secret_access_detail(&bash("env | grep PATH"), &pol).unwrap();
+        assert!(d.starts_with("`env` in "), "{d}");
     }
 
     #[test]

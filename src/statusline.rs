@@ -63,7 +63,11 @@ pub fn snapshot(state_dir: &Path, policy_path: &Path, session_id: &str, cwd: Opt
         tainted: state.tainted,
         taint_tool: state.taint_events.first().map(|e| e.tool.clone()),
         secrets: state.secrets_accessed,
-        secret_detail: state.secret_events.last().and_then(|e| secret_label(&e.reason)),
+        secret_detail: state
+            .secret_events
+            .iter()
+            .rev()
+            .find_map(|e| secret_label(&e.reason)),
         denies: recent.hook,
         last_deny: recent.last_hook,
         sandboxed: recent.sandbox,
@@ -116,18 +120,115 @@ fn session_denies(path: &Path, session_id: &str, since_unix: u64) -> RecentDenie
     out
 }
 
+fn rescue_env_var_from_excerpt(excerpt: &str) -> Option<String> {
+    let bytes = excerpt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'{' {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > start {
+                let raw = &excerpt[start..j];
+                let up = raw.to_ascii_uppercase();
+                if matches!(
+                    up.as_str(),
+                    "BW_SESSION" | "DATABASE_URL" | "SSH_AUTH_SOCK" | "KUBECONFIG"
+                ) || [
+                    "TOKEN",
+                    "SECRET",
+                    "API_KEY",
+                    "APIKEY",
+                    "PASSWORD",
+                    "PASSWD",
+                    "PRIVATE_KEY",
+                    "ACCESS_KEY",
+                    "CREDENTIAL",
+                ]
+                .iter()
+                .any(|k| up.contains(k))
+                {
+                    return Some(format!("${raw}"));
+                }
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn legacy_excerpt_category_label(prefix: &str, after_bt: &str) -> Option<String> {
+    if prefix.contains("secret environment variable") {
+        let excerpt = after_bt.split('`').next().unwrap_or("");
+        return rescue_env_var_from_excerpt(excerpt).or_else(|| Some("secret env var".to_string()));
+    }
+    if prefix.contains("dumps environment variables") {
+        return Some("env dump".to_string());
+    }
+    if prefix.contains("inspects process environment variables") {
+        return Some("process env".to_string());
+    }
+    if prefix.contains("kubectl secret") {
+        return Some("kubectl get secret".to_string());
+    }
+    if prefix.contains("gh auth status") {
+        return Some("gh auth status --show-token".to_string());
+    }
+    if prefix.contains("docker inspect") {
+        return Some("docker inspect".to_string());
+    }
+    if prefix.contains("CLI store") {
+        return Some("secret CLI".to_string());
+    }
+    if prefix.contains("GPG secret") {
+        return Some("gpg --decrypt".to_string());
+    }
+    if prefix.contains("decrypts secret") {
+        return Some("sops -d".to_string());
+    }
+    None
+}
+
 fn secret_label(reason: &str) -> Option<String> {
-    let path = reason.split('`').nth(1).filter(|p| !p.is_empty())?;
+    let (before_bt, after_bt) = reason.split_once('`')?;
+    // Legacy/fallback detail format `<why> — in \`<raw command excerpt>\`` has no target token
+    // before `in \``: never tail-slice the raw command snippet into status bar gibberish.
+    if before_bt.ends_with(" — in ") || before_bt == "in " {
+        return legacy_excerpt_category_label(before_bt, after_bt);
+    }
+    let target = after_bt.split('`').next().filter(|p| !p.is_empty())?;
     let home = std::env::var("HOME").unwrap_or_default();
-    let p = if !home.is_empty() && path.starts_with(&home) {
-        format!("~{}", &path[home.len()..])
+    let p = if !home.is_empty()
+        && let Some(rest) = target.strip_prefix(&home)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        format!("~{rest}")
     } else {
-        path.to_string()
+        target.to_string()
     };
     let clean: String = p.chars().filter(|c| !c.is_control()).collect();
     Some(if clean.chars().count() > 36 {
-        let tail: String = clean.chars().rev().take(35).collect::<Vec<_>>().into_iter().rev().collect();
-        format!("…{tail}")
+        if clean.starts_with('/') || clean.starts_with("~/") {
+            let tail: String = clean
+                .chars()
+                .rev()
+                .take(35)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("…{tail}")
+        } else {
+            let head: String = clean.chars().take(35).collect();
+            format!("{head}…")
+        }
     } else {
         clean
     })
@@ -216,6 +317,30 @@ mod tests {
         assert_eq!(
             secret_label("sensitive credential path — `/etc/app/token` in `cat /etc/app/token`").as_deref(),
             Some("/etc/app/token")
+        );
+        assert_eq!(
+            secret_label(
+                "shell command references sensitive credential path — in `python3 -I - <<'EOF' p='tests/ui/spells_suite.gd' s=open(p,encoding='utf-8').read() a=''' S.spells.e…`"
+            ),
+            None
+        );
+        assert_eq!(
+            secret_label(
+                "shell command references secret environment variable — `$GEMINI_API_KEY` in `test -n \"${GEMINI_API_KEY:-}\"`"
+            )
+            .as_deref(),
+            Some("$GEMINI_API_KEY")
+        );
+        assert_eq!(
+            secret_label(
+                "shell command references secret environment variable — in `cd /work; bash -ic '[ -n \"${GEMINI_API_KEY:-}\" …`"
+            )
+            .as_deref(),
+            Some("$GEMINI_API_KEY")
+        );
+        assert_eq!(
+            secret_label("shell command dumps environment variables — in `env | grep FOO`").as_deref(),
+            Some("env dump")
         );
         s.mode = "guard".into();
         assert!(!render(&s, false).contains("tainted"));

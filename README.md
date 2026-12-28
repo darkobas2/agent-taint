@@ -176,22 +176,24 @@ agent-taint clear --here
 agent-taint clear --older-than 24
 agent-taint clear --all
 
-# Customize policy (~/.config/agent-taint/policy.json)
+# Customize or inspect effective policy & per-entry provenance (~/.config/agent-taint/policy.json)
 agent-taint init-policy
+agent-taint policy --explain
+agent-taint policy --explain -C ~/work/infra --skill deploy
 ```
 
 Pairs cleanly with [`agent-gate`](https://github.com/darkobas2/agent-gate) (which verifies repo agent configs before and during sessions):
 
 ### Signed skill & instruction permission manifests (`agent-gate` → `agent-taint`)
 
-Skills (`SKILL.md`), subagents (`.claude/agents/*.md`), and repo instructions (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) can declare narrow `permissions:` (`tools`, `destinations`, `mcps`, `gh_api`, optional `scope: repo | skill`) in YAML frontmatter, ```` ```permissions ```` blocks, or `## Agent Permissions` sections. Once validated and signed with `agent-gate approve --sign gpg|ssh` (or distributed via `taintd cloud` `org-pins.json` `gate-pins:v1`), `agent-taint` verifies both the offline cryptographic signature (`gpgv` / `ssh-keygen -Y verify` / Ed25519) and live BLAKE3 file hashes on disk before automatically folding those grants into the repo's effective runtime policy — without weakening credential-read, obfuscated-exec, `deny_network`, `untrusted_repos`, or `taintd` control-plane blocks.
+Skills (`SKILL.md`), subagents (`.claude/agents/*.md`), and repo instructions (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) can declare narrow `permissions:` (`tools`, `destinations`, `mcps`, `gh_api`, optional `scope: repo | skill`) in YAML frontmatter, ```` ```permissions ```` blocks, or `## Agent Permissions` sections. Once validated and signed with `agent-gate approve --sign gpg|ssh` (or distributed via `taintd cloud` `org-pins.json` `gate-pins:v1`), `agent-taint` verifies both the offline cryptographic signature (`gpgv` / `ssh-keygen -Y verify` / Ed25519) and live BLAKE3 file hashes on disk before automatically folding those grants into the repo's effective runtime policy — isolating `scope: skill` grants per spawned subagent while propagating parent↔child taint, and never weakening credential-read, obfuscated-exec, `deny_network`, `untrusted_repos`, or `taintd` control-plane blocks.
 
 ## Teams & Enterprise
 
 The single-developer CLI is open source (MIT / Apache-2.0). If your engineering or security team is rolling out Claude Code, Cursor, VS Code / Copilot, Antigravity, OpenCode, Codex CLI, or Gemini CLI and needs:
 
 - **Fleet-wide signed policies** with Policy Impact Preview, tag-staged canary rollouts, and monotonic rollback
-- **Skills & `agent-gate` config drift tracking** with Ed25519-signed `gate-pins:v1` catalogs and active-skill audit attribution
+- **Skills, runtime `permissions:` review & `agent-gate` config drift tracking** with privilege-widening diffs, Ed25519-signed `gate-pins:v1` catalogs, and active-skill audit attribution
 - **Workload Authorization Grants (`oauth-wag+jwt` / RFC 7523)** issuer (`/.well-known/jwks.json`) & OIDC relying-party enrollment
 - **Built-in Security Autopilot** (`/api/v1/autopilot/*` + endpoint `auto_request_on_block`) for live `allow_once` request triage and corroborated additive `auto_publish` policy learning (prompt-injection hardened, zero mode graduation)
 - **Taint-guarded Cloud Management MCP** (`POST /mcp` + `agent-taint cloud-mcp`) with 26 operator/admin tools and 3-tier RBAC

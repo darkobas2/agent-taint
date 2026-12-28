@@ -902,6 +902,7 @@ fn emit_pre_deny(harness: HookHarness, reason: &str) -> ExitCode {
 }
 
 const SUBAGENT_HANDOFF_TTL_SECS: u64 = 30;
+const MAX_SUBAGENT_HANDOFF_ENTRIES: usize = 16;
 const MAX_SUBAGENT_OUTPUT_SCAN_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -912,6 +913,26 @@ struct SubagentHandoffMarker {
     secrets_accessed: bool,
     created_unix: u64,
     reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagent_skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum SubagentHandoffFile {
+    Queue { entries: Vec<SubagentHandoffMarker> },
+    Single(SubagentHandoffMarker),
+}
+
+impl SubagentHandoffFile {
+    fn into_entries(self) -> Vec<SubagentHandoffMarker> {
+        match self {
+            Self::Queue { entries } => entries,
+            Self::Single(m) => vec![m],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -919,6 +940,25 @@ struct SubagentCallMarker {
     parent_session_id: String,
     cwd: String,
     started_unix: u64,
+}
+
+fn extract_payload_subagent_context(
+    payload: &Value,
+    base_session_id: &str,
+) -> Option<(String, Option<String>)> {
+    let sub_id = ["agent_id", "subagent_id", "agentId", "subagentId"]
+        .into_iter()
+        .find_map(|k| payload.get(k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != base_session_id)?
+        .to_string();
+    let sub_type = ["agent_type", "subagent_type", "agentType", "subagentType"]
+        .into_iter()
+        .find_map(|k| payload.get(k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Some((sub_id, sub_type))
 }
 
 fn normalize_handoff_cwd(cwd: &str) -> String {
@@ -967,13 +1007,25 @@ fn write_marker_0600(state_dir: &Path, path: &Path, bytes: &[u8]) {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_subagent_handoff(
     state_dir: &Path,
     parent_session_id: &str,
     cwd: &str,
     parent_state: &SessionState,
 ) {
-    if !parent_state.tainted && !parent_state.secrets_accessed {
+    record_subagent_handoff_with_skill(state_dir, parent_session_id, cwd, parent_state, None);
+}
+
+pub(crate) fn record_subagent_handoff_with_skill(
+    state_dir: &Path,
+    parent_session_id: &str,
+    cwd: &str,
+    parent_state: &SessionState,
+    subagent_skill: Option<&str>,
+) {
+    let clean_skill = subagent_skill.map(str::trim).filter(|s| !s.is_empty());
+    if !parent_state.tainted && !parent_state.secrets_accessed && clean_skill.is_none() {
         return;
     }
     let norm_cwd = normalize_handoff_cwd(cwd);
@@ -984,19 +1036,36 @@ pub(crate) fn record_subagent_handoff(
         format!("parent session `{parent_session_id}` was tainted and accessed secrets")
     } else if parent_state.tainted {
         format!("parent session `{parent_session_id}` was tainted")
-    } else {
+    } else if parent_state.secrets_accessed {
         format!("parent session `{parent_session_id}` accessed secrets")
+    } else {
+        format!("spawned from clean parent session `{parent_session_id}`")
     };
-    let marker = SubagentHandoffMarker {
+    let now = now_unix();
+    let path = subagent_handoff_marker_path(state_dir, &norm_cwd);
+    let mut entries: Vec<SubagentHandoffMarker> = fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<SubagentHandoffFile>(&b).ok())
+        .map(SubagentHandoffFile::into_entries)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| now.saturating_sub(e.created_unix) <= SUBAGENT_HANDOFF_TTL_SECS)
+        .collect();
+    entries.push(SubagentHandoffMarker {
         parent_session_id: parent_session_id.to_string(),
-        cwd: norm_cwd.clone(),
+        cwd: norm_cwd,
         tainted: parent_state.tainted,
         secrets_accessed: parent_state.secrets_accessed,
-        created_unix: now_unix(),
+        created_unix: now,
         reason,
-    };
-    if let Ok(bytes) = serde_json::to_vec(&marker) {
-        let path = subagent_handoff_marker_path(state_dir, &norm_cwd);
+        subagent_skill: clean_skill.map(String::from),
+        claimed_by: None,
+    });
+    if entries.len() > MAX_SUBAGENT_HANDOFF_ENTRIES {
+        let drop_n = entries.len() - MAX_SUBAGENT_HANDOFF_ENTRIES;
+        entries.drain(..drop_n);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&SubagentHandoffFile::Queue { entries }) {
         write_marker_0600(state_dir, &path, &bytes);
     }
 }
@@ -1043,24 +1112,83 @@ pub(crate) fn maybe_inherit_subagent_handoff(
     let Ok(bytes) = fs::read(&path) else {
         return false;
     };
-    let Ok(marker) = serde_json::from_slice::<SubagentHandoffMarker>(&bytes) else {
+    let Ok(parsed) = serde_json::from_slice::<SubagentHandoffFile>(&bytes) else {
         let _ = fs::remove_file(&path);
         return false;
     };
     let now = now_unix();
-    if now.saturating_sub(marker.created_unix) > SUBAGENT_HANDOFF_TTL_SECS {
+    let mut entries: Vec<SubagentHandoffMarker> = parsed
+        .into_entries()
+        .into_iter()
+        .filter(|m| now.saturating_sub(m.created_unix) <= SUBAGENT_HANDOFF_TTL_SECS)
+        .collect();
+    if entries.is_empty() {
         let _ = fs::remove_file(&path);
         return false;
     }
-    if marker.parent_session_id == session_id || normalize_handoff_cwd(&marker.cwd) != norm_cwd {
+
+    let claim_idx = entries
+        .iter()
+        .position(|m| {
+            m.claimed_by.is_none()
+                && m.parent_session_id != session_id
+                && normalize_handoff_cwd(&m.cwd) == norm_cwd
+        })
+        .or_else(|| {
+            entries.iter().rposition(|m| {
+                m.parent_session_id != session_id && normalize_handoff_cwd(&m.cwd) == norm_cwd
+            })
+        });
+    let Some(idx) = claim_idx else {
         return false;
+    };
+
+    let claimed_unclaimed = entries[idx].claimed_by.is_none();
+    if claimed_unclaimed {
+        entries[idx].claimed_by = Some(session_id.to_string());
+        if let Ok(updated) = serde_json::to_vec(&SubagentHandoffFile::Queue {
+            entries: entries.clone(),
+        }) {
+            write_marker_0600(state_dir, &path, &updated);
+        }
     }
+
+    // Any unexpired tainted/secret-bearing parent handoff in this workspace taints the child,
+    // while `subagent_skill` comes strictly from the entry claimed by this child (never from the
+    // parent's earlier `active_skills` or a sibling subagent's claimed entry).
+    let marker = &entries[idx];
+    let any_tainted = entries
+        .iter()
+        .find(|m| {
+            m.tainted
+                && m.parent_session_id != session_id
+                && normalize_handoff_cwd(&m.cwd) == norm_cwd
+        });
+    let any_secrets = entries
+        .iter()
+        .find(|m| {
+            m.secrets_accessed
+                && m.parent_session_id != session_id
+                && normalize_handoff_cwd(&m.cwd) == norm_cwd
+        });
+
     let mut changed = false;
-    if marker.tainted && !state.tainted {
-        let reason = format!(
-            "inherited taint via subagent handoff ({})",
-            marker.reason
-        );
+    if state.parent_session_id.is_none() {
+        state.parent_session_id = Some(marker.parent_session_id.clone());
+        changed = true;
+    }
+    if claimed_unclaimed
+        && state.subagent_type.is_none()
+        && let Some(ref sk) = marker.subagent_skill
+    {
+        state.subagent_type = Some(sk.clone());
+        state.record_active_skill(sk);
+        changed = true;
+    }
+    if let Some(tm) = any_tainted
+        && !state.tainted
+    {
+        let reason = format!("inherited taint via subagent handoff ({})", tm.reason);
         state.tainted = true;
         state.taint_events.push(TaintEvent {
             timestamp_unix: now,
@@ -1082,10 +1210,12 @@ pub(crate) fn maybe_inherit_subagent_handoff(
         );
         changed = true;
     }
-    if marker.secrets_accessed && !state.secrets_accessed {
+    if let Some(sm) = any_secrets
+        && !state.secrets_accessed
+    {
         let reason = format!(
             "inherited secret-access state from parent session `{}` via subagent handoff",
-            marker.parent_session_id
+            sm.parent_session_id
         );
         state.secrets_accessed = true;
         state.secret_events.push(TaintEvent {
@@ -1096,6 +1226,156 @@ pub(crate) fn maybe_inherit_subagent_handoff(
         changed = true;
     }
     changed
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_child_from_parent_session(
+    state_dir: &Path,
+    child_session_id: &str,
+    parent_session_id: &str,
+    subagent_type: Option<&str>,
+    cwd: Option<&str>,
+    child_state: &mut SessionState,
+    policy: &Policy,
+    harness: HookHarness,
+    fleet_managed_tag: Option<bool>,
+) -> bool {
+    if parent_session_id.is_empty() || parent_session_id == child_session_id {
+        return false;
+    }
+    let mut changed = false;
+    if child_state.parent_session_id.as_deref() != Some(parent_session_id) {
+        child_state.parent_session_id = Some(parent_session_id.to_string());
+        changed = true;
+    }
+    if let Some(st) = subagent_type.map(str::trim).filter(|s| !s.is_empty())
+        && child_state.subagent_type.is_none()
+    {
+        child_state.subagent_type = Some(st.to_string());
+        child_state.record_active_skill(st);
+        changed = true;
+    }
+    let parent = load_session(state_dir, parent_session_id);
+    let now = now_unix();
+    if parent.tainted && !child_state.tainted {
+        let reason = format!(
+            "inherited taint from parent session `{parent_session_id}`"
+        );
+        child_state.tainted = true;
+        child_state.taint_events.push(TaintEvent {
+            timestamp_unix: now,
+            tool: "subagent_handoff".into(),
+            reason: reason.clone(),
+        });
+        record_taint(
+            state_dir,
+            child_session_id,
+            "subagent_handoff",
+            None,
+            &reason,
+            policy.effective_mode() == PolicyMode::Audit,
+            cwd.map(String::from),
+            None,
+            child_state.active_skill.clone(),
+            Some(harness.as_str().to_string()),
+            fleet_managed_tag,
+        );
+        changed = true;
+    }
+    if parent.secrets_accessed && !child_state.secrets_accessed {
+        let reason = format!(
+            "inherited secret-access state from parent session `{parent_session_id}`"
+        );
+        child_state.secrets_accessed = true;
+        child_state.secret_events.push(TaintEvent {
+            timestamp_unix: now,
+            tool: "subagent_handoff".into(),
+            reason,
+        });
+        changed = true;
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn propagate_child_taint_to_linked_parent(
+    state_dir: &Path,
+    child_state: &SessionState,
+    cwd: Option<&str>,
+    policy: &Policy,
+    harness: HookHarness,
+    fleet_managed_tag: Option<bool>,
+) {
+    let Some(ref parent_id) = child_state.parent_session_id else {
+        return;
+    };
+    if parent_id.is_empty()
+        || *parent_id == child_state.session_id
+        || (!child_state.tainted && !child_state.secrets_accessed)
+    {
+        return;
+    }
+    let child_has_own_taint = child_state
+        .taint_events
+        .iter()
+        .any(|e| e.tool != "subagent_handoff");
+    let child_has_own_secret = child_state
+        .secret_events
+        .iter()
+        .any(|e| e.tool != "subagent_handoff");
+    if !child_has_own_taint && !child_has_own_secret {
+        return;
+    }
+
+    let _parent_lock = lock_session(state_dir, parent_id);
+    let mut parent = load_session(state_dir, parent_id);
+    let now = now_unix();
+    let mut parent_dirty = false;
+    if child_has_own_taint && !parent.tainted {
+        let sub_label = child_state
+            .subagent_type
+            .as_deref()
+            .unwrap_or(&child_state.session_id);
+        let reason = format!("subagent `{sub_label}` became tainted");
+        record_taint(
+            state_dir,
+            parent_id,
+            "subagent",
+            None,
+            &reason,
+            policy.effective_mode() == PolicyMode::Audit,
+            cwd.map(String::from),
+            None,
+            parent.active_skill.clone(),
+            Some(harness.as_str().to_string()),
+            fleet_managed_tag,
+        );
+        parent.tainted = true;
+        parent.taint_events.push(TaintEvent {
+            timestamp_unix: now,
+            tool: "subagent".into(),
+            reason,
+        });
+        parent_dirty = true;
+    }
+    if child_has_own_secret && !parent.secrets_accessed {
+        let sub_label = child_state
+            .subagent_type
+            .as_deref()
+            .unwrap_or(&child_state.session_id);
+        let reason = format!("subagent `{sub_label}` accessed credentials");
+        parent.secrets_accessed = true;
+        parent.secret_events.push(TaintEvent {
+            timestamp_unix: now,
+            tool: "subagent".into(),
+            reason,
+        });
+        parent_dirty = true;
+    }
+    if parent_dirty {
+        parent.last_seen_unix = now;
+        let _ = save_session(state_dir, &parent);
+    }
 }
 
 fn collect_json_strings_capped(v: &Value, out: &mut String, cap: usize) {
@@ -1243,12 +1523,15 @@ pub(crate) fn propagate_subagent_post_taint(
             if child.session_id == session_id {
                 continue;
             }
-            let Some(ref child_cwd_raw) = child.last_cwd else {
-                continue;
-            };
-            let child_cwd = normalize_handoff_cwd(child_cwd_raw);
-            if child_cwd != *p_cwd && !cwd_matches_prefix(&child_cwd, p_cwd) {
-                continue;
+            let explicitly_linked = child.parent_session_id.as_deref() == Some(session_id);
+            if !explicitly_linked {
+                let Some(ref child_cwd_raw) = child.last_cwd else {
+                    continue;
+                };
+                let child_cwd = normalize_handoff_cwd(child_cwd_raw);
+                if child_cwd != *p_cwd && !cwd_matches_prefix(&child_cwd, p_cwd) {
+                    continue;
+                }
             }
 
             let child_new_taint = child.tainted
@@ -1372,7 +1655,12 @@ pub fn run_hook(
             return emit_post_ok(harness);
         }
     };
-    let (session_id, inv) = parse_invocation(harness, &payload);
+    let (raw_session_id, inv) = parse_invocation(harness, &payload);
+    let inline_subagent = extract_payload_subagent_context(&payload, &raw_session_id);
+    let session_id = match inline_subagent {
+        Some((ref sub_id, _)) => format!("{raw_session_id}--sub--{}", sanitize_session_id(sub_id)),
+        None => raw_session_id.clone(),
+    };
     let session_lock = lock_session(state_dir, &session_id);
     if session_lock.is_none() && phase == HookPhase::Pre {
         return emit_pre_deny(
@@ -1423,6 +1711,7 @@ pub fn run_hook(
     let eff_handoff_mode = policy
         .effective_for_cwd_and_skills(inv.cwd.as_deref(), &state.active_skill_list())
         .effective_mode();
+    let mut handoff_changed = false;
     if eff_handoff_mode != PolicyMode::Guard
         && let Some(ref cwd) = inv.cwd
         && maybe_inherit_subagent_handoff(
@@ -1435,9 +1724,30 @@ pub fn run_hook(
             fleet_managed_tag,
         )
     {
+        handoff_changed = true;
+    }
+    if let Some((_, ref sub_type)) = inline_subagent
+        && eff_handoff_mode != PolicyMode::Guard
+        && sync_child_from_parent_session(
+            state_dir,
+            &session_id,
+            &raw_session_id,
+            sub_type.as_deref(),
+            inv.cwd.as_deref(),
+            &mut state,
+            policy,
+            harness,
+            fleet_managed_tag,
+        )
+    {
+        handoff_changed = true;
+    }
+    if handoff_changed {
         state.last_seen_unix = now_unix();
         state.harness = Some(harness.as_str().to_string());
-        if !cwd.is_empty() {
+        if let Some(ref cwd) = inv.cwd
+            && !cwd.is_empty()
+        {
             state.last_cwd = Some(cwd.clone());
             if state.workspace_root.is_none() {
                 state.workspace_root = Some(cwd.clone());
@@ -1456,7 +1766,8 @@ pub fn run_hook(
                 dirty = true;
             }
 
-            if let Some(skill) = detect_skill_activation(&inv)
+            if !is_subagent_tool_name(&inv.tool_name)
+                && let Some(skill) = detect_skill_activation(&inv)
                 && state.record_active_skill(&skill)
             {
                 dirty = true;
@@ -1571,6 +1882,16 @@ pub fn run_hook(
                 }
                 let _ = save_session(state_dir, &state);
             }
+            if post_mode != PolicyMode::Guard && state.parent_session_id.is_some() {
+                propagate_child_taint_to_linked_parent(
+                    state_dir,
+                    &state,
+                    inv.cwd.as_deref(),
+                    policy,
+                    harness,
+                    fleet_managed_tag,
+                );
+            }
             if let Some(reason) = newly_tainted_reason
                 && matches!(
                     post_mode,
@@ -1587,7 +1908,8 @@ pub fn run_hook(
                 state.managed_zone = true;
                 dirty = true;
             }
-            if let Some(skill) = detect_skill_activation(&inv)
+            if !is_subagent_tool_name(&inv.tool_name)
+                && let Some(skill) = detect_skill_activation(&inv)
                 && state.record_active_skill(&skill)
             {
                 dirty = true;
@@ -1743,10 +2065,15 @@ pub fn run_hook(
                 && (decision.verdict != Verdict::Deny || is_audit_only)
                 && let Some(handoff_cwd) = inv.cwd.as_deref().or(state.last_cwd.as_deref())
             {
+                let spawned_skill = detect_skill_activation(&inv);
                 record_subagent_call_start(state_dir, &session_id, handoff_cwd);
-                if state.tainted || state.secrets_accessed {
-                    record_subagent_handoff(state_dir, &session_id, handoff_cwd, &state);
-                }
+                record_subagent_handoff_with_skill(
+                    state_dir,
+                    &session_id,
+                    handoff_cwd,
+                    &state,
+                    spawned_skill.as_deref(),
+                );
             }
 
             if decision.verdict != Verdict::Allow {
@@ -2782,6 +3109,127 @@ mod tests {
                 "tool_response": "Reviewed src/policy.rs; all 12 unit tests pass."
             }))
             .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_skill_grants_are_isolated_per_child_while_taint_propagates() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-subagent-skills-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol = Policy::default();
+        let ws = "/tmp/subagent-skill-isolation";
+
+        // Parent previously activated `k8s-prod` and is clean; now spawns two parallel subagents
+        // (`docs-reviewer` and `test-runner`).
+        let mut parent = SessionState {
+            session_id: "parent-s".into(),
+            last_cwd: Some(ws.into()),
+            last_seen_unix: now_unix(),
+            ..Default::default()
+        };
+        parent.record_active_skill("k8s-prod");
+        save_session(&dir, &parent).unwrap();
+
+        record_subagent_handoff_with_skill(&dir, "parent-s", ws, &parent, Some("docs-reviewer"));
+        record_subagent_handoff_with_skill(&dir, "parent-s", ws, &parent, Some("test-runner"));
+
+        // Child 1 claims `docs-reviewer` ONLY (never `k8s-prod` or `test-runner`).
+        let mut child_a = SessionState {
+            session_id: "child-a".into(),
+            ..Default::default()
+        };
+        assert!(maybe_inherit_subagent_handoff(
+            &dir,
+            "child-a",
+            ws,
+            &mut child_a,
+            &pol,
+            HookHarness::Claude,
+            None,
+        ));
+        assert_eq!(child_a.parent_session_id.as_deref(), Some("parent-s"));
+        assert_eq!(child_a.active_skill_list(), vec!["docs-reviewer".to_string()]);
+        assert!(!child_a.tainted);
+
+        // Child 2 claims `test-runner` ONLY (never `k8s-prod` or `docs-reviewer`).
+        let mut child_b = SessionState {
+            session_id: "child-b".into(),
+            ..Default::default()
+        };
+        assert!(maybe_inherit_subagent_handoff(
+            &dir,
+            "child-b",
+            ws,
+            &mut child_b,
+            &pol,
+            HookHarness::Claude,
+            None,
+        ));
+        assert_eq!(child_b.parent_session_id.as_deref(), Some("parent-s"));
+        assert_eq!(child_b.active_skill_list(), vec!["test-runner".to_string()]);
+        assert!(!child_b.tainted);
+
+        // Shared-session_id harness payload (`agent_id` + `agent_type`) derives isolated session
+        // and propagates child taint back to parent without copying child skills into parent.
+        let payload = json!({
+            "session_id": "parent-s",
+            "agent_id": "agent-99",
+            "agent_type": "security-auditor",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"}
+        });
+        let (sub_id, sub_type) =
+            extract_payload_subagent_context(&payload, "parent-s").expect("subagent ctx");
+        assert_eq!(sub_id, "agent-99");
+        assert_eq!(sub_type.as_deref(), Some("security-auditor"));
+
+        let mut inline_child = SessionState {
+            session_id: "parent-s--sub--agent-99".into(),
+            ..Default::default()
+        };
+        assert!(sync_child_from_parent_session(
+            &dir,
+            "parent-s--sub--agent-99",
+            "parent-s",
+            sub_type.as_deref(),
+            Some(ws),
+            &mut inline_child,
+            &pol,
+            HookHarness::Claude,
+            None,
+        ));
+        assert_eq!(
+            inline_child.active_skill_list(),
+            vec!["security-auditor".to_string()]
+        );
+
+        inline_child.tainted = true;
+        inline_child.taint_events.push(TaintEvent {
+            timestamp_unix: now_unix(),
+            tool: "WebFetch".into(),
+            reason: "web/browser tool `WebFetch`".into(),
+        });
+        propagate_child_taint_to_linked_parent(
+            &dir,
+            &inline_child,
+            Some(ws),
+            &pol,
+            HookHarness::Claude,
+            None,
+        );
+
+        let reloaded_parent = load_session(&dir, "parent-s");
+        assert!(reloaded_parent.tainted);
+        assert_eq!(
+            reloaded_parent.active_skill_list(),
+            vec!["k8s-prod".to_string()],
+            "parent must keep only its own skills, never child subagent skills"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -41,6 +41,10 @@ pub struct SessionState {
     pub active_skill: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_type: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed_zone: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

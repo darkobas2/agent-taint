@@ -2,9 +2,9 @@
 <!--
 taintd.dev — AI Agent Install Instructions
 ==========================================
-agent-taint 0.6.5 (runtime taint, Permission Authority & seccomp_unotify supervisor)
-agent-gate  0.3.4 (signed repo & global config gate, BLAKE3 + GPG/SSH)
-taintd-cloud 0.3.3 (self-hosted Ed25519 fleet control plane)
+agent-taint 0.6.6 (runtime taint, Permission Authority & seccomp_unotify supervisor)
+agent-gate  0.3.5 (signed repo & global config gate, BLAKE3 + GPG/SSH)
+taintd-cloud 0.3.4 (self-hosted Ed25519 fleet control plane)
 
 QUICK INSTALL (Linux & macOS):
   curl -fsSL https://taintd.dev/install.sh | sh -s -- --with-gate
@@ -61,7 +61,7 @@ Contact: hello@taintd.dev
     "operatingSystem": "Linux, macOS",
     "license": "https://opensource.org/licenses/MIT",
     "description": "Deterministic runtime information-flow taint tracking, unified Permission Authority (mode: taintd), unprivileged Linux seccomp_unotify syscall supervision, OS kernel sandboxing, and signed BLAKE3 repo config gates for AI coding agents.",
-    "softwareVersion": "0.6.5",
+    "softwareVersion": "0.6.6",
     "codeRepository": "https://github.com/darkobas2/agent-taint",
     "offers": {
       "@type": "Offer",
@@ -1590,7 +1590,7 @@ Contact: hello@taintd.dev
         <div>
           <div class="eyebrow">
             <span class="pulse-dot"></span>
-            <span>agent-taint 0.6.5 · agent-gate 0.3.4 · rust</span>
+            <span>agent-taint 0.6.6 · agent-gate 0.3.5 · rust</span>
           </div>
           <h1>Least privilege for <span class="g">AI coding agents</span>.</h1>
           <p class="hero-lead">
@@ -1712,10 +1712,10 @@ Contact: hello@taintd.dev
           <div class="tool-box">
             <div class="tool-top">
               <span class="tool-name" style="white-space: nowrap;"><span class="tool-dot"></span>agent-taint</span>
-              <span class="tool-role" style="white-space: nowrap;">OSS · v0.6.5</span>
+              <span class="tool-role" style="white-space: nowrap;">OSS · v0.6.6</span>
             </div>
             <p>
-              Tracks session taint &amp; secret access deterministically across 5 modes including <code class="in">mode: taintd</code> (Permission Authority). Enables unprivileged Linux <code class="in">seccomp_unotify</code> syscall supervision by default (<code class="in">supervise</code> / <code class="in">runtime_supervise</code>), <code class="in">review --to-skill</code> manifests, wildcard <code class="in">repo_profiles</code>, <code class="in">mcp-proxy</code> schema pinning, and <code class="in">bwrap</code> / Seatbelt sandboxing.
+              Tracks session taint &amp; secret access deterministically across 5 modes including <code class="in">mode: taintd</code> (Permission Authority). Enables unprivileged Linux <code class="in">seccomp_unotify</code> syscall supervision by default (<code class="in">supervise</code> / <code class="in">runtime_supervise</code>), per-subagent <code class="in">scope: skill</code> grant isolation, <code class="in">policy --explain</code> grant provenance, <code class="in">review --to-skill</code> manifests, <code class="in">mcp-proxy</code> schema pinning, and <code class="in">bwrap</code> / Seatbelt sandboxing.
             </p>
             <a class="tool-link" href="https://github.com/darkobas2/agent-taint">github.com/darkobas2/agent-taint →</a>
           </div>
@@ -1723,10 +1723,10 @@ Contact: hello@taintd.dev
           <div class="tool-box gate">
             <div class="tool-top">
               <span class="tool-name" style="white-space: nowrap;"><span class="tool-dot"></span>agent-gate</span>
-              <span class="tool-role" style="white-space: nowrap;">OSS · v0.3.4</span>
+              <span class="tool-role" style="white-space: nowrap;">OSS · v0.3.5</span>
             </div>
             <p>
-              Unifies <strong>BLAKE3</strong> hashing across repo configs, multi-file <code class="in">SKILL.md</code> bundles, and global pins (<code class="in">global::~/...</code>) for all 7 harnesses. Supports <code class="in">suggest-permissions --apply</code>, recursive/glob <code class="in">approve -r</code> &amp; <code class="in">prune</code>, GPG/SSH (YubiKey/FIDO2) &amp; org <code class="in">gate-pins:v1</code> verification, and guard pinning over hook <code class="in">matcher</code> + command digest.
+              Unifies <strong>BLAKE3</strong> hashing across repo configs, multi-file <code class="in">SKILL.md</code> bundles, and global pins (<code class="in">global::~/...</code>) for all 7 harnesses. Supports <code class="in">suggest-permissions --apply</code>, <code class="in">push</code> with declared <code class="in">permissions:</code> metadata, recursive/glob <code class="in">approve -r</code> &amp; <code class="in">prune</code>, GPG/SSH (YubiKey/FIDO2) &amp; org <code class="in">gate-pins:v1</code> verification, and guard pinning over hook <code class="in">matcher</code> + command digest.
             </p>
             <a class="tool-link" href="https://github.com/darkobas2/agent-gate">github.com/darkobas2/agent-gate →</a>
           </div>
@@ -1734,10 +1734,10 @@ Contact: hello@taintd.dev
           <div class="tool-box cloud">
             <div class="tool-top">
               <span class="tool-name" style="white-space: nowrap;"><span class="tool-dot"></span>taintd cloud</span>
-              <span class="tool-role" style="white-space: nowrap;">Fleet · v0.3.3</span>
+              <span class="tool-role" style="white-space: nowrap;">Fleet · v0.3.4</span>
             </div>
             <p>
-              Governs developer laptops and headless bots from one SSO console or native <code class="in">/mcp</code> server. Built-in Security Autopilot (live <code class="in">allow_once</code> triage &amp; corroborated <code class="in">auto_publish</code> policy synthesis), distinct <code class="in">TAINT:*</code>, <code class="in">GATE:*</code> (<code class="in">gate_mode</code>), and <code class="in">NO-LOCAL-POLICY</code> controls, 3-state MCP governance (<code class="in">approved</code>/<code class="in">unreviewed</code>/<code class="in">blocked</code>), bulk skill pins, one-click Audit Feed actions, and signed SOC2 / ISO 27001 evidence.
+              Governs developer laptops and headless bots from one SSO console or native <code class="in">/mcp</code> server. Built-in Security Autopilot (live <code class="in">allow_once</code> triage &amp; corroborated <code class="in">auto_publish</code> policy synthesis), distinct <code class="in">TAINT:*</code>, <code class="in">GATE:*</code> (<code class="in">gate_mode</code>), and <code class="in">NO-LOCAL-POLICY</code> controls, 3-state MCP governance (<code class="in">approved</code>/<code class="in">unreviewed</code>/<code class="in">blocked</code>), pre-pin skill <code class="in">permissions:</code> review &amp; <code class="in">GRANTS WIDENED</code> diffs, one-click Audit Feed actions, and signed SOC2 / ISO 27001 evidence.
             </p>
             <a class="tool-link" href="#teams">See fleet capabilities →</a>
           </div>
@@ -1844,7 +1844,7 @@ Contact: hello@taintd.dev
       <div class="container">
         <div class="cloud-intro">
           <div>
-            <span class="cloud-eyebrow"><i></i>TAINTD CLOUD v0.3.3 · SELF-HOSTED FLEET CONTROL PLANE</span>
+            <span class="cloud-eyebrow"><i></i>TAINTD CLOUD v0.3.4 · SELF-HOSTED FLEET CONTROL PLANE</span>
             <h2>One signed control plane for developers and autonomous bots.</h2>
             <p>
               Roll out distinct runtime (<code class="in">TAINT:*</code>), config gate (<code class="in">GATE:*</code>), and lockdown (<code class="in">NO-LOCAL-POLICY</code>) policies across laptops and headless bots without shipping a single static API token. Click through the live console preview below.
@@ -2082,13 +2082,13 @@ Contact: hello@taintd.dev
           <div class="tier-card">
             <div class="tier-head">
               <h3>Open Source CLIs</h3>
-              <span class="tier-tag oss">agent-taint 0.6.5 · agent-gate 0.3.4</span>
+              <span class="tier-tag oss">agent-taint 0.6.6 · agent-gate 0.3.5</span>
             </div>
             <ul class="fleet-list">
               <li><span class="idx">✓</span><span><strong>5 modes + Permission Authority (<code class="in">mode: taintd</code>)</strong>: replace harness Ask / Auto / Allow All prompts with one deterministic policy engine in <code class="in">&lt;5ms</code> across all 7 harnesses</span></li>
               <li><span class="idx">✓</span><span><strong>Unprivileged Linux <code class="in">seccomp_unotify</code> supervisor</strong>: <code class="in">agent-taint supervise</code> / <code class="in">runtime_supervise: true</code> enforces <code class="in">ADDFD</code> egress allowlists, UDP+TCP <code class="in">:53</code> DNS QNAME filtering, <code class="in">execve</code>, <code class="in">AF_UNIX</code> socket blocking, <code class="in">io_uring</code>/<code class="in">ptrace</code> denial, and verified inode persistence protection</span></li>
               <li><span class="idx">✓</span><span><strong>Stops secret theft &amp; self-tampering</strong>: blocks keyfiles, vault CLIs, <code class="in">/proc/*/environ</code>, and persistence writes; <code class="in">bwrap</code> / Landlock / macOS Seatbelt strip network &amp; secrets at the kernel</span></li>
-              <li><span class="idx">✓</span><span><strong>Unified BLAKE3 <code class="in">agent-gate</code> across all 7 harnesses</strong>: <code class="in">suggest-permissions --apply</code>, <code class="in">SKILL.md</code> bundle profiling, recursive/glob <code class="in">approve -r</code> &amp; <code class="in">prune</code>, global pins (<code class="in">global::~/...</code>), GPG/SSH &amp; <code class="in">gate-pins:v1</code> verification, and hook <code class="in">matcher</code> + command digest pinning</span></li>
+              <li><span class="idx">✓</span><span><strong>Unified BLAKE3 <code class="in">agent-gate</code> &amp; scoped subagent grants</strong>: <code class="in">suggest-permissions --apply</code>, <code class="in">policy --explain</code> grant provenance, per-subagent <code class="in">scope: skill</code> grant isolation, recursive/glob <code class="in">approve -r</code> &amp; <code class="in">prune</code>, GPG/SSH &amp; <code class="in">gate-pins:v1</code> verification, and hook <code class="in">matcher</code> + command digest pinning</span></li>
               <li><span class="idx">✓</span><span><strong>MCP Proxy, WAG &amp; Supply-Chain Hardening</strong>: stdio + remote Streamable HTTP/SSE <code class="in">mcp-proxy</code> with schema pinning, <code class="in">verified_tools</code> session attestation, <code class="in">oauth-wag+jwt</code> grants, <code class="in">cloud-mcp</code>, and Cosign/SLSA attestations</span></li>
             </ul>
           </div>
@@ -2096,13 +2096,13 @@ Contact: hello@taintd.dev
           <div class="tier-card pro">
             <div class="tier-head">
               <h3>taintd Cloud (Self-Hosted Fleet)</h3>
-              <span class="tier-tag">v0.3.3 · Teams &amp; Pilots</span>
+              <span class="tier-tag">v0.3.4 · Teams &amp; Pilots</span>
             </div>
             <ul class="fleet-list">
               <li><span class="idx">01</span><span><strong>Zero-token Ed25519 &amp; headless bot lockdown</strong>: one-time join tokens (Keychain / <code class="in">systemd-creds</code>) + RFC 7523 WAG; <code class="in">kind: "agent"</code> enforces fail-closed <code class="in">non_interactive</code>, <code class="in">strict_shell</code>, <code class="in">runtime_supervise</code>, and <code class="in">lock_local_policy</code></span></li>
               <li><span class="idx">02</span><span><strong>Distinct <code class="in">TAINT:*</code>, <code class="in">GATE:*</code> &amp; <code class="in">NO-LOCAL-POLICY</code> governance</strong>: independent signed <code class="in">policy:v2</code> controls for runtime mode, <code class="in">agent-gate</code> <code class="in">gate_mode</code> (<code class="in">hybrid</code>, <code class="in">allow_gpg_force</code>, <code class="in">org_locked</code>, <code class="in">audit</code>), and workspace-scoped local override lockdown</span></li>
               <li><span class="idx">03</span><span><strong>Built-in Autopilot, Audit Feed tuning &amp; Safe Learn</strong>: autonomous <code class="in">allow_once</code> triage + corroborated <code class="in">auto_publish</code> allowlist synthesis (hardened against log prompt injection, zero mode graduation), plus one-click <code class="in">+ Allow Host</code>, <code class="in">+ Trust MCP</code>, and <code class="in">Trust repo</code></span></li>
-              <li><span class="idx">04</span><span><strong>3-State MCP Governance, <code class="in">verified_tools</code> &amp; Bulk Skill Pins</strong>: classify fleet MCPs (<code class="in">approved</code>/<code class="in">unreviewed</code>/<code class="in">blocked</code>), pin <code class="in">mcp-pins:v1</code> schemas with <code class="in">mcp-proxy</code> session attestation, bulk pin/dismiss BLAKE3 skill scopes (<code class="in">gate-pins:v1</code>), and operate via 26-tool RBAC <code class="in">POST /mcp</code></span></li>
+              <li><span class="idx">04</span><span><strong>3-State MCP Governance, Skill <code class="in">permissions:</code> Review &amp; Bulk Pins</strong>: classify fleet MCPs (<code class="in">approved</code>/<code class="in">unreviewed</code>/<code class="in">blocked</code>), pin <code class="in">mcp-pins:v1</code> schemas, review requested skill <code class="in">permissions:</code> &amp; <code class="in">GRANTS WIDENED</code> diffs before bulk <code class="in">gate-pins:v1</code> pinning, and operate via 26-tool RBAC <code class="in">POST /mcp</code></span></li>
               <li><span class="idx">05</span><span><strong>ChatOps break-glass &amp; SOC2 / ISO 27001 compliance</strong>: one-click Slack, Mattermost &amp; Teams <code class="in">allow_once</code> / <code class="in">clear_taint</code> grants, Ed25519-signed <code class="in">compliance-evidence:v1</code> bundles (PDF/CSV/JSON/HTML), SIEM streaming, and E2EE <code class="in">age</code>/GPG audit logs</span></li>
             </ul>
             <div class="cta-row" style="margin-top: 16px;">

@@ -5,6 +5,7 @@ mod config_cmd;
 mod discover;
 mod doctor;
 mod ebpf;
+mod explain;
 mod gate_grants;
 mod grants;
 mod hooks;
@@ -380,6 +381,9 @@ enum Cmd {
         /// Launch interactive numbered toggle menu (`[1]`..`[9]`)
         #[arg(long, short = 'i')]
         interactive: bool,
+        /// Show per-entry provenance across fleet policy, local policy, repo profiles, grants, and signed skill manifests
+        #[arg(long)]
+        explain: bool,
         /// Output structured JSON summary of core switches and workspace overrides
         #[arg(long)]
         json: bool,
@@ -388,6 +392,27 @@ enum Cmd {
         project: Option<PathBuf>,
         #[command(subcommand)]
         action: Option<ConfigAction>,
+    },
+    /// Inspect effective policy & per-entry grant provenance (`fleet-policy.json`, `policy.json`, `repo_profiles`, `agent-gate` manifests)
+    Policy {
+        /// Show per-entry provenance across fleet policy, local policy, repo profiles, grants, and signed skill manifests
+        #[arg(long)]
+        explain: bool,
+        /// Target working directory to evaluate (default: current directory, or `--session`'s last_cwd)
+        #[arg(long, short = 'C')]
+        cwd: Option<PathBuf>,
+        /// Evaluate in the context of a specific session ID (active skills, taint/secret state, managed zone)
+        #[arg(long)]
+        session: Option<String>,
+        /// Simulate activating one or more `scope: skill` permission manifests (repeatable)
+        #[arg(long = "skill")]
+        skills: Vec<String>,
+        /// List all built-in default command entries individually in terminal output
+        #[arg(long, short = 'v')]
+        verbose: bool,
+        /// Output structured JSON provenance report
+        #[arg(long)]
+        json: bool,
     },
     /// Write a starter policy JSON file with the built-in defaults
     InitPolicy {
@@ -1850,12 +1875,48 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Policy {
+            explain: _,
+            cwd,
+            session,
+            skills,
+            verbose,
+            json,
+        } => {
+            explain::print_policy_explain(
+                &policy_path,
+                &state_dir,
+                &explain::PolicyExplainOptions {
+                    cwd,
+                    session_id: session,
+                    extra_skills: skills,
+                    verbose,
+                    json,
+                },
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Config {
             interactive,
+            explain,
             json,
             project,
             action,
         } => {
+            if explain && action.is_none() && !interactive {
+                explain::print_policy_explain(
+                    &policy_path,
+                    &state_dir,
+                    &explain::PolicyExplainOptions {
+                        cwd: project,
+                        session_id: None,
+                        extra_skills: Vec::new(),
+                        verbose: false,
+                        json,
+                    },
+                )?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let cwd = std::env::current_dir().ok();
             let resolve_scope = |proj_override: Option<&Path>| -> Result<Option<String>> {
                 let pol = load_policy(&policy_path)?;

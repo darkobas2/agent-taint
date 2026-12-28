@@ -415,7 +415,7 @@ fn trusted_home_string() -> Option<String> {
     std::env::var("HOME").ok().filter(|h| !h.is_empty())
 }
 
-fn expand_tilde_path(pat: &str) -> String {
+pub(crate) fn expand_tilde_path(pat: &str) -> String {
     let trimmed = pat.trim();
     let Some(home) = trusted_home_string() else {
         return trimmed.to_string();

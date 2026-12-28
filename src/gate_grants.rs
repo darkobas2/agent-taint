@@ -967,7 +967,7 @@ pub fn parse_declared_permissions(text: &str) -> PermissionParseOutcome {
     }
 }
 
-fn is_permission_manifest_candidate(rel: &str) -> bool {
+pub(crate) fn is_permission_manifest_candidate(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     if lower.ends_with(".json")
         || lower.ends_with(".jsonc")
@@ -1490,16 +1490,32 @@ fn try_resolve_from_org_pins(
     None
 }
 
-pub fn resolve_verified_grants(cwd: &str, active_skills: &[String]) -> ResolvedGateGrants {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct GateManifestProvenance {
+    pub verified_source: Option<String>,
+    pub repo_root: Option<String>,
+    pub files: Vec<GateFileManifestEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GateFileManifestEntry {
+    pub path: String,
+    pub scope: GrantScope,
+    pub skill_identifiers: Vec<String>,
+    pub active: bool,
+    pub permissions: DeclaredPermissions,
+}
+
+pub fn explain_verified_manifests(cwd: &str, active_skills: &[String]) -> GateManifestProvenance {
     let trimmed = cwd.trim();
     if trimmed.is_empty() {
-        return ResolvedGateGrants::default();
+        return GateManifestProvenance::default();
     }
     let Ok(canon_cwd) = fs::canonicalize(trimmed) else {
-        return ResolvedGateGrants::default();
+        return GateManifestProvenance::default();
     };
     let Some((gate_dir, cloud_json)) = resolve_gate_paths(&canon_cwd) else {
-        return ResolvedGateGrants::default();
+        return GateManifestProvenance::default();
     };
 
     let local_store = gate_dir.join("approved.json");
@@ -1507,23 +1523,23 @@ pub fn resolve_verified_grants(cwd: &str, active_skills: &[String]) -> ResolvedG
 
     let resolved = try_resolve_from_local_store(&canon_cwd, &local_store)
         .and_then(|(root, pinned)| {
-            verify_live_repo_files(&root, &pinned).map(|live| (root, live))
+            verify_live_repo_files(&root, &pinned)
+                .map(|live| ("approved.json".to_string(), root, live))
         })
         .or_else(|| {
             try_resolve_from_org_pins(&canon_cwd, &org_pins, &cloud_json).and_then(
-                |(root, pinned)| verify_live_repo_files(&root, &pinned).map(|live| (root, live)),
+                |(root, pinned)| {
+                    verify_live_repo_files(&root, &pinned)
+                        .map(|live| ("org-pins.json (gate-pins:v1)".to_string(), root, live))
+                },
             )
         });
 
-    let Some((_repo_root, live_files)) = resolved else {
-        return ResolvedGateGrants::default();
+    let Some((verified_source, repo_root, live_files)) = resolved else {
+        return GateManifestProvenance::default();
     };
 
-    let mut tools = BTreeSet::new();
-    let mut destinations = BTreeSet::new();
-    let mut mcps = BTreeSet::new();
-    let mut gh_api = BTreeSet::new();
-
+    let mut files = Vec::new();
     for (rel, bytes) in &live_files {
         if !is_permission_manifest_candidate(rel) {
             continue;
@@ -1535,21 +1551,50 @@ pub fn resolve_verified_grants(cwd: &str, active_skills: &[String]) -> ResolvedG
         if !parsed.errors.is_empty() || parsed.permissions.is_empty() {
             continue;
         }
-        if parsed.permissions.scope == GrantScope::Skill {
-            let ids = infer_skill_identifiers(rel, parsed.frontmatter_name.as_deref());
-            let is_active = ids.iter().any(|id| {
+        let skill_identifiers = if parsed.permissions.scope == GrantScope::Skill {
+            infer_skill_identifiers(rel, parsed.frontmatter_name.as_deref())
+        } else {
+            Vec::new()
+        };
+        let active = match parsed.permissions.scope {
+            GrantScope::Repo => true,
+            GrantScope::Skill => skill_identifiers.iter().any(|id| {
                 active_skills
                     .iter()
                     .any(|act| act.trim().eq_ignore_ascii_case(id))
-            });
-            if !is_active {
-                continue;
-            }
+            }),
+        };
+        files.push(GateFileManifestEntry {
+            path: rel.clone(),
+            scope: parsed.permissions.scope,
+            skill_identifiers,
+            active,
+            permissions: parsed.permissions,
+        });
+    }
+
+    GateManifestProvenance {
+        verified_source: Some(verified_source),
+        repo_root: Some(repo_root.to_string_lossy().into_owned()),
+        files,
+    }
+}
+
+pub fn resolve_verified_grants(cwd: &str, active_skills: &[String]) -> ResolvedGateGrants {
+    let prov = explain_verified_manifests(cwd, active_skills);
+    let mut tools = BTreeSet::new();
+    let mut destinations = BTreeSet::new();
+    let mut mcps = BTreeSet::new();
+    let mut gh_api = BTreeSet::new();
+
+    for entry in prov.files {
+        if !entry.active {
+            continue;
         }
-        tools.extend(parsed.permissions.tools);
-        destinations.extend(parsed.permissions.destinations);
-        mcps.extend(parsed.permissions.mcps);
-        gh_api.extend(parsed.permissions.gh_api);
+        tools.extend(entry.permissions.tools);
+        destinations.extend(entry.permissions.destinations);
+        mcps.extend(entry.permissions.mcps);
+        gh_api.extend(entry.permissions.gh_api);
     }
 
     ResolvedGateGrants {

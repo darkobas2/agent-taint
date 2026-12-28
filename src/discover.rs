@@ -19,6 +19,8 @@ pub struct DiscoveredSkill {
     pub path: String,
     pub hash_hex: String,
     pub source_harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<crate::gate_grants::DeclaredPermissions>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -84,6 +86,53 @@ fn blake3_regular_file_capped(path: &Path, allowed_root: &Path) -> Option<String
         hasher.update(&buf[..n]);
     }
     Some(hasher.finalize().to_hex().to_string())
+}
+
+fn extract_file_declared_permissions(
+    path: &Path,
+    allowed_root: &Path,
+    rel_or_tilde: &str,
+) -> Option<crate::gate_grants::DeclaredPermissions> {
+    const MAX_MANIFEST_PARSE_BYTES: u64 = 2 * 1024 * 1024;
+    let candidate_rel = rel_or_tilde.strip_prefix("~/").unwrap_or(rel_or_tilde);
+    if !crate::gate_grants::is_permission_manifest_candidate(candidate_rel) {
+        return None;
+    }
+    let sym_meta = fs::symlink_metadata(path).ok()?;
+    let target_path = if sym_meta.file_type().is_symlink() {
+        let canon = fs::canonicalize(path).ok()?;
+        if !canon.starts_with(allowed_root) {
+            return None;
+        }
+        let meta = fs::metadata(&canon).ok()?;
+        if !meta.file_type().is_file() || meta.len() > MAX_MANIFEST_PARSE_BYTES {
+            return None;
+        }
+        canon
+    } else if sym_meta.file_type().is_file() {
+        if sym_meta.len() > MAX_MANIFEST_PARSE_BYTES {
+            return None;
+        }
+        path.to_path_buf()
+    } else {
+        return None;
+    };
+
+    let file = fs::File::open(&target_path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_MANIFEST_PARSE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_MANIFEST_PARSE_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(buf).ok()?;
+    let parsed = crate::gate_grants::parse_declared_permissions(&text);
+    if parsed.permissions.is_empty() {
+        None
+    } else {
+        Some(parsed.permissions)
+    }
 }
 
 pub fn classify_skill_kind(path: &str) -> &'static str {
@@ -537,6 +586,8 @@ fn collect_global_dir_files(
             if let Some(hash_hex) = blake3_regular_file_capped(&path, canon_home) {
                 let kind = classify_skill_kind(&tilde_path).to_string();
                 let name = infer_skill_name(&tilde_path);
+                let permissions =
+                    extract_file_declared_permissions(&path, canon_home, &tilde_path);
                 out.insert(
                     ("global".to_string(), tilde_path.clone()),
                     DiscoveredSkill {
@@ -546,6 +597,7 @@ fn collect_global_dir_files(
                         path: tilde_path,
                         hash_hex,
                         source_harness: harness.to_string(),
+                        permissions,
                     },
                 );
             }
@@ -591,6 +643,7 @@ fn insert_repo_discovered_file(
     let kind = classify_skill_kind(&clean_path).to_string();
     let name = infer_skill_name(&clean_path);
     let source_harness = infer_repo_harness(&clean_path).to_string();
+    let permissions = extract_file_declared_permissions(&full, canon_repo, &clean_path);
     out.insert(
         (scope.to_string(), clean_path.clone()),
         DiscoveredSkill {
@@ -600,6 +653,7 @@ fn insert_repo_discovered_file(
             path: clean_path,
             hash_hex,
             source_harness,
+            permissions,
         },
     );
 }
@@ -769,6 +823,7 @@ pub fn discover_skills_from_roots_with_cwd(
             let tilde_path = format!("~/{rel}");
             let kind = classify_skill_kind(&tilde_path).to_string();
             let name = infer_skill_name(&tilde_path);
+            let permissions = extract_file_declared_permissions(&abs, &canon_home, &tilde_path);
             map.insert(
                 ("global".to_string(), tilde_path.clone()),
                 DiscoveredSkill {
@@ -778,6 +833,7 @@ pub fn discover_skills_from_roots_with_cwd(
                     path: tilde_path,
                     hash_hex,
                     source_harness: harness.to_string(),
+                    permissions,
                 },
             );
         }
@@ -1601,7 +1657,7 @@ mod tests {
         .unwrap();
         fs::write(
             fake_home.join(".claude/skills/real-skill/SKILL.md"),
-            b"# Real skill\n",
+            b"---\nname: real-skill\npermissions:\n  scope: skill\n  tools: [kubectl get]\n  destinations: [api.prod.internal]\n---\n# Real skill\n",
         )
         .unwrap();
         fs::write(
@@ -1645,6 +1701,13 @@ mod tests {
         assert_eq!(skills[0].scope, "global");
         assert_eq!(skills[0].path, "~/.claude/skills/real-skill/SKILL.md");
         assert_eq!(skills[0].name, "real-skill");
+        let perms = skills[0]
+            .permissions
+            .as_ref()
+            .expect("expected SKILL.md permissions to be extracted");
+        assert_eq!(perms.scope, crate::gate_grants::GrantScope::Skill);
+        assert_eq!(perms.tools, vec!["kubectl get"]);
+        assert_eq!(perms.destinations, vec!["api.prod.internal"]);
 
         let _ = fs::remove_dir_all(&base);
     }

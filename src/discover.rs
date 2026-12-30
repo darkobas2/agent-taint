@@ -843,7 +843,9 @@ pub fn discover_skills_from_roots_with_cwd(
         (".claude/skills", "claude", true, 3usize),
         (".claude/rules", "claude", false, 2usize),
         (".gemini/skills", "gemini", true, 3usize),
+        (".gemini/config/skills", "agy", true, 3usize),
         (".gemini/antigravity/skills", "agy", true, 3usize),
+        (".agents/skills", "agents", true, 3usize),
         (".config/opencode/skills", "opencode", true, 3usize),
         (".codex/skills", "codex", true, 3usize),
         (".codex/rules", "codex", false, 2usize),
@@ -965,32 +967,9 @@ fn scan_json_mcp_file(path: &Path, keys: &[&str], report: &mut DiscoveryReport) 
     }
 }
 
-fn scan_ssh_config(path: &Path, report: &mut DiscoveryReport) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let Some(key) = parts.next() else {
-            continue;
-        };
-        if key.eq_ignore_ascii_case("Host") {
-            for pat in parts {
-                if !pat.contains('*') && !pat.contains('?') && !pat.starts_with('!') {
-                    report.ssh_hosts.insert(pat.to_ascii_lowercase());
-                }
-            }
-        } else if key.eq_ignore_ascii_case("HostName")
-            && let Some(val) = parts.next()
-            && !val.contains('%')
-            && !val.contains('*')
-        {
-            report.ssh_hosts.insert(val.to_ascii_lowercase());
-        }
+fn scan_ssh_config(ssh_dir: &Path, report: &mut DiscoveryReport) {
+    for h in crate::policy::discover_trusted_ssh_config_hosts(ssh_dir) {
+        report.ssh_hosts.insert(h);
     }
 }
 
@@ -1040,7 +1019,7 @@ pub fn discover_local() -> Result<DiscoveryReport> {
         &["servers", "mcpServers"],
         &mut report,
     );
-    scan_ssh_config(&home.join(".ssh").join("config"), &mut report);
+    scan_ssh_config(&home.join(".ssh"), &mut report);
 
     let claude_hooked = file_contains(&home.join(".claude").join("settings.json"), "agent-taint hook ")
         || file_contains(Path::new("/etc/claude-code/managed-settings.json"), "agent-taint hook ")

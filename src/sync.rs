@@ -1121,6 +1121,7 @@ pub fn apply_verified_grant(
                 target: grant.target.clone(),
                 exp_unix,
                 nonce: nonce.to_string(),
+                consumed_unix: None,
             });
             save_session(state_dir, &state)?;
         }
@@ -1170,6 +1171,7 @@ pub fn apply_verified_grant_to_locked_session(
         target: grant.target.clone(),
         exp_unix,
         nonce: nonce.to_string(),
+        consumed_unix: None,
     });
     save_session(state_dir, state)?;
     Ok(true)
@@ -1773,6 +1775,81 @@ pub fn run_enroll(
     Ok(())
 }
 
+/// Spawn a detached, silent background `agent-taint sync --push-audit --apply-grants` when this
+/// machine is cloud-enrolled (`cloud.json` present) and the rate-limit stamp has aged past
+/// `min_interval_secs` (5s on block/ask events so the Cloud Audit Feed updates immediately; 45s on
+/// normal hook calls so published Cloud policy changes apply automatically without manual `sync`).
+pub fn maybe_spawn_background_cloud_sync(
+    policy_path: &Path,
+    state_dir: &Path,
+    urgent_audit_flush: bool,
+) {
+    if std::env::var_os("AGENT_TAINT_NO_BG_SYNC").is_some() {
+        return;
+    }
+    if !cloud_config_path(policy_path).exists() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if exe_name != "agent-taint" && exe_name != "agent-taint.exe" {
+        return;
+    }
+
+    let min_interval_secs: u64 = if urgent_audit_flush { 5 } else { 45 };
+    let stamp_path = state_dir.join(".auto-sync.stamp");
+    if let Ok(meta) = fs::metadata(&stamp_path)
+        && let Ok(modified) = meta.modified()
+        && let Ok(elapsed) = modified.elapsed()
+        && elapsed.as_secs() < min_interval_secs
+    {
+        return;
+    }
+
+    let _ = fs::create_dir_all(state_dir);
+    if fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&stamp_path)
+        .and_then(|mut f| f.write_all(b"1"))
+        .is_err()
+    {
+        return;
+    }
+
+    let sync_target = if policy_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == "fleet-policy.json")
+    {
+        policy_path.to_path_buf()
+    } else {
+        crate::policy::fleet_policy_path_for(policy_path)
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--policy")
+        .arg(&sync_target)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("sync")
+        .arg("--push-audit")
+        .arg("--apply-grants")
+        .env("AGENT_TAINT_NO_BG_SYNC", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let _ = cmd.spawn();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_sync(
     server: Option<&str>,
@@ -1827,11 +1904,14 @@ pub fn run_sync(
     let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
 
     let requested_profile = profile.map(str::trim).filter(|s| !s.is_empty());
-    let policy_url = if let Some(prof) = requested_profile {
+    let mut policy_url = if let Some(prof) = requested_profile {
         format!("{base}/api/v1/policy?profile={}", query_escape(prof))
     } else {
         format!("{base}/api/v1/policy?machine={}", query_escape(machine))
     };
+    if dry_run {
+        policy_url.push_str("&dry_run=1");
+    }
     let raw = curl_request(
         "GET",
         base,

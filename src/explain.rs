@@ -54,6 +54,7 @@ pub struct RememberedGrantExplain {
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionExplainContext {
     pub session_id: String,
+    pub trifecta_state: String,
     pub tainted: bool,
     pub secrets_accessed: bool,
     pub managed_zone: bool,
@@ -81,12 +82,18 @@ pub struct PolicyExplainReport {
     pub active_skills: Vec<String>,
     pub settings: Vec<ScalarProvenance>,
     pub allowed_hosts: Vec<EntryProvenance>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trusted_hosts: Vec<EntryProvenance>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trusted_github_orgs: Vec<EntryProvenance>,
     pub trusted_mcp_prefixes: Vec<EntryProvenance>,
     pub blocked_mcp_prefixes: Vec<EntryProvenance>,
     pub allowed_gh_api_prefixes: Vec<EntryProvenance>,
     pub allow_commands: Vec<EntryProvenance>,
     pub ask_commands: Vec<EntryProvenance>,
     pub deny_commands: Vec<EntryProvenance>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_credential_paths: Vec<EntryProvenance>,
     pub remembered_grants: Vec<RememberedGrantExplain>,
     pub agent_gate: GateManifestProvenance,
     pub notes: Vec<String>,
@@ -155,8 +162,10 @@ pub fn build_policy_explain(
                 active_skills.push(s.clone());
             }
         }
+        let trifecta_state = st.trifecta_state().as_str().to_string();
         session_ctx = Some(SessionExplainContext {
             session_id: st.session_id,
+            trifecta_state,
             tainted: st.tainted,
             secrets_accessed: st.secrets_accessed,
             managed_zone: st.managed_zone,
@@ -547,6 +556,24 @@ pub fn build_policy_explain(
         |rp| &rp.allowed_hosts,
         Some(|gf| &gf.permissions.destinations),
     );
+    let trusted_hosts = explain_list(
+        &eff.trusted_hosts,
+        &defaults.trusted_hosts,
+        "trusted_hosts",
+        |p| &p.trusted_hosts,
+        |p| &p.trusted_hosts,
+        |rp| &rp.trusted_hosts,
+        None,
+    );
+    let trusted_github_orgs = explain_list(
+        &eff.trusted_github_orgs,
+        &defaults.trusted_github_orgs,
+        "trusted_github_orgs",
+        |p| &p.trusted_github_orgs,
+        |p| &p.trusted_github_orgs,
+        |rp| &rp.trusted_github_orgs,
+        None,
+    );
     let trusted_mcp_prefixes = explain_list(
         &eff.trusted_mcp_prefixes,
         &defaults.trusted_mcp_prefixes,
@@ -599,6 +626,15 @@ pub fn build_policy_explain(
         |p| &p.deny_commands,
         |p| &p.deny_commands,
         |rp| &rp.deny_commands,
+        None,
+    );
+    let allowed_credential_paths = explain_list(
+        &eff.allowed_credential_paths,
+        &defaults.allowed_credential_paths,
+        "allowed_credential_paths",
+        |p| &p.allowed_credential_paths,
+        |p| &p.allowed_credential_paths,
+        |rp| &rp.allowed_credential_paths,
         None,
     );
 
@@ -656,12 +692,15 @@ pub fn build_policy_explain(
         active_skills,
         settings,
         allowed_hosts,
+        trusted_hosts,
+        trusted_github_orgs,
         trusted_mcp_prefixes,
         blocked_mcp_prefixes,
         allowed_gh_api_prefixes,
         allow_commands,
         ask_commands,
         deny_commands,
+        allowed_credential_paths,
         remembered_grants,
         agent_gate: gate_prov,
         notes,
@@ -786,6 +825,12 @@ pub fn print_policy_explain(
     };
 
     print_section("Allowed Hosts (`allowed_hosts`)", &report.allowed_hosts, false);
+    print_section("Trusted Hosts (`trusted_hosts`)", &report.trusted_hosts, false);
+    print_section(
+        "Trusted GitHub/GitLab Orgs (`trusted_github_orgs`)",
+        &report.trusted_github_orgs,
+        false,
+    );
     print_section(
         "Trusted MCP Prefixes (`trusted_mcp_prefixes`)",
         &report.trusted_mcp_prefixes,
@@ -804,6 +849,11 @@ pub fn print_policy_explain(
     print_section("Allow Commands (`allow_commands`)", &report.allow_commands, true);
     print_section("Ask Commands (`ask_commands`)", &report.ask_commands, true);
     print_section("Deny Commands (`deny_commands`)", &report.deny_commands, true);
+    print_section(
+        "Exempted Credential Paths (`allowed_credential_paths`)",
+        &report.allowed_credential_paths,
+        false,
+    );
 
     if !report.remembered_grants.is_empty() {
         println!(
@@ -898,19 +948,20 @@ mod tests {
         let canon_repo = fs::canonicalize(&repo_dir).unwrap();
         let repo_str = canon_repo.to_string_lossy().into_owned();
 
-        // Fleet policy sets `mode: enforce` floor and `fleet.internal` host
+        // Fleet policy with `lock_local_policy: true` sets `mode: enforce` floor and `fleet.internal` host
         let fleet_path = cfg_dir.join("fleet-policy.json");
         fs::write(
             &fleet_path,
             serde_json::to_vec_pretty(&json!({
                 "mode": "enforce",
+                "lock_local_policy": true,
                 "allowed_hosts": ["fleet.internal"]
             }))
             .unwrap(),
         )
         .unwrap();
 
-        // Local policy tries looser `mode: audit` (overridden by fleet floor!), adds `local.internal`
+        // Local policy tries looser `mode: audit` (overridden when `lock_local_policy: true`!), adds `local.internal`
         // and a repo_profile adding `profile.internal` + `strict_shell: true`.
         let policy_path = cfg_dir.join("policy.json");
         fs::write(
@@ -993,6 +1044,38 @@ mod tests {
                 .unwrap();
             assert_eq!(mode_row.value, "enforce");
             assert!(mode_row.source.contains("fleet-policy.json"), "{mode_row:?}");
+
+            // When `lock_local_policy` is `false` (workstation mode), local `policy.json` mode & repo_profile
+            // apply while additive `fleet.internal` + `local.internal` + `profile.internal` merge!
+            fs::write(
+                &fleet_path,
+                serde_json::to_vec_pretty(&json!({
+                    "mode": "enforce",
+                    "lock_local_policy": false,
+                    "allowed_hosts": ["fleet.internal"]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let rep_inactive = build_policy_explain(
+                &policy_path,
+                &state_dir,
+                &PolicyExplainOptions {
+                    cwd: Some(canon_repo.clone()),
+                    session_id: None,
+                    extra_skills: vec![],
+                    verbose: false,
+                    json: true,
+                },
+            )
+            .unwrap();
+            let unlocked_mode_row = rep_inactive
+                .settings
+                .iter()
+                .find(|s| s.setting == "mode")
+                .unwrap();
+            assert_eq!(unlocked_mode_row.value, "audit");
+            assert_eq!(unlocked_mode_row.source, "policy.json");
 
             let strict_row = rep_inactive
                 .settings

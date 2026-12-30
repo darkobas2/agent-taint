@@ -59,6 +59,8 @@ pub enum HookPhase {
     Pre,
     /// After tool execution (marks session tainted if untrusted content entered)
     Post,
+    /// On human prompt submission (records user-authorized targets & downgrades passive taint to watching)
+    Prompt,
 }
 
 const MAX_HOOK_STDIN_BYTES: usize = 16 * 1024 * 1024;
@@ -635,11 +637,14 @@ fn managed_agent_remediation(reason: &str) -> String {
     )
 }
 
-pub fn harness_supports_supervise_rewrite(harness: HookHarness, args: &Value) -> bool {
+pub fn harness_supports_supervise_rewrite(
+    harness: HookHarness,
+    tool_name: &str,
+    args: &Value,
+) -> bool {
     match harness {
-        HookHarness::Claude | HookHarness::Vscode | HookHarness::Codex | HookHarness::Gemini => {
-            true
-        }
+        HookHarness::Claude => tool_name.eq_ignore_ascii_case("bash"),
+        HookHarness::Vscode | HookHarness::Codex | HookHarness::Gemini => true,
         HookHarness::Agy => args.get("BypassSandbox").and_then(Value::as_bool) == Some(true),
         HookHarness::Cursor | HookHarness::Opencode => false,
     }
@@ -714,7 +719,7 @@ pub fn build_claude_supervise_rewrite(
     session_id: &str,
     trigger_reason: &str,
 ) -> Option<Value> {
-    if !is_shell_tool_name(&inv.tool_name) {
+    if !inv.tool_name.eq_ignore_ascii_case("bash") {
         return None;
     }
     let (key, cmd) = extract_shell_cmd_key_and_str(&inv.args)?;
@@ -727,6 +732,16 @@ pub fn build_claude_supervise_rewrite(
     let sys_msg = format!(
         "agent-taint: running Bash command under seccomp_unotify runtime supervisor ({trigger_reason})"
     );
+    if trigger_reason.ends_with(" mode") && trigger_reason != "guard mode" && trigger_reason != "lockdown mode" {
+        return Some(json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "permissionDecisionReason": sys_msg,
+                "updatedInput": Value::Object(updated)
+            }
+        }));
+    }
     let ctx_msg = format!(
         "agent-taint wrapped this Bash call in `agent-taint supervise` ({trigger_reason}): file opens and network egress are enforced at syscall time."
     );
@@ -1297,6 +1312,7 @@ pub(crate) fn sync_child_from_parent_session(
     changed
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn propagate_child_taint_to_linked_parent(
     state_dir: &Path,
@@ -1474,6 +1490,29 @@ pub(crate) fn subagent_output_indicates_untrusted_content(payload: &Value) -> Op
     None
 }
 
+fn is_subagent_return_output_read(inv: &ToolInvocation) -> bool {
+    let tl = inv.tool_name.to_ascii_lowercase();
+    if matches!(
+        tl.as_str(),
+        "taskoutput" | "task_output" | "get_task_output" | "manage_task" | "manage_subagents"
+    ) {
+        return true;
+    }
+    let mentions_task_output = |s: &str| -> bool {
+        let sl = s.to_ascii_lowercase();
+        (sl.contains("/tasks/") && (sl.contains(".output") || sl.contains("/output")))
+            || sl.contains("/subagents/")
+    };
+    for key in ["file_path", "filePath", "Path", "path", "command", "CommandLine", "cmd"] {
+        if let Some(s) = inv.args.get(key).and_then(Value::as_str)
+            && mentions_task_output(s)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn propagate_subagent_post_taint(
     state_dir: &Path,
@@ -1535,10 +1574,16 @@ pub(crate) fn propagate_subagent_post_taint(
             }
 
             let child_new_taint = child.tainted
-                && (child.taint_events.iter().any(|e| {
-                    e.timestamp_unix >= window_start && e.tool != "subagent_handoff"
-                }) || (child.taint_events.is_empty()
-                    && child.effective_last_seen(mtime) >= window_start));
+                && ((explicitly_linked
+                    && child
+                        .taint_events
+                        .iter()
+                        .any(|e| e.tool != "subagent_handoff"))
+                    || child.taint_events.iter().any(|e| {
+                        e.timestamp_unix >= window_start && e.tool != "subagent_handoff"
+                    })
+                    || (child.taint_events.is_empty()
+                        && child.effective_last_seen(mtime) >= window_start));
 
             if child_new_taint && !state.tainted {
                 let reason = format!(
@@ -1576,10 +1621,16 @@ pub(crate) fn propagate_subagent_post_taint(
             }
 
             let child_new_secret = child.secrets_accessed
-                && (child.secret_events.iter().any(|e| {
-                    e.timestamp_unix >= window_start && e.tool != "subagent_handoff"
-                }) || (child.secret_events.is_empty()
-                    && child.effective_last_seen(mtime) >= window_start));
+                && ((explicitly_linked
+                    && child
+                        .secret_events
+                        .iter()
+                        .any(|e| e.tool != "subagent_handoff"))
+                    || child.secret_events.iter().any(|e| {
+                        e.timestamp_unix >= window_start && e.tool != "subagent_handoff"
+                    })
+                    || (child.secret_events.is_empty()
+                        && child.effective_last_seen(mtime) >= window_start));
 
             if child_new_secret && !state.secrets_accessed {
                 let reason = format!(
@@ -1630,6 +1681,31 @@ pub(crate) fn propagate_subagent_post_taint(
     }
 
     (dirty, newly_tainted_reason)
+}
+
+fn pending_approval_call_key(inv: &ToolInvocation) -> String {
+    let tool_l = inv.tool_name.to_ascii_lowercase();
+    let body = if is_shell_tool_name(&inv.tool_name) {
+        inv.args
+            .get("command")
+            .or_else(|| inv.args.get("CommandLine"))
+            .or_else(|| inv.args.get("cmd"))
+            .and_then(Value::as_str)
+            .map(|c| crate::policy::unwrap_supervised_command(c).unwrap_or_else(|| c.to_string()))
+            .unwrap_or_default()
+    } else if let Some(u) = inv
+        .args
+        .get("url")
+        .or_else(|| inv.args.get("Url"))
+        .or_else(|| inv.args.get("uri"))
+        .and_then(Value::as_str)
+    {
+        u.to_string()
+    } else {
+        summarize_invocation_detail(&inv.args).unwrap_or_default()
+    };
+    let digest = blake3::hash(format!("{tool_l}\0{}", body.trim()).as_bytes());
+    digest.to_hex()[..24].to_string()
 }
 
 pub fn run_hook(
@@ -1712,7 +1788,7 @@ pub fn run_hook(
         .effective_for_cwd_and_skills(inv.cwd.as_deref(), &state.active_skill_list())
         .effective_mode();
     let mut handoff_changed = false;
-    if eff_handoff_mode != PolicyMode::Guard
+    if !eff_handoff_mode.is_stateless_lockdown()
         && let Some(ref cwd) = inv.cwd
         && maybe_inherit_subagent_handoff(
             state_dir,
@@ -1727,7 +1803,7 @@ pub fn run_hook(
         handoff_changed = true;
     }
     if let Some((_, ref sub_type)) = inline_subagent
-        && eff_handoff_mode != PolicyMode::Guard
+        && !eff_handoff_mode.is_stateless_lockdown()
         && sync_child_from_parent_session(
             state_dir,
             &session_id,
@@ -1757,6 +1833,41 @@ pub fn run_hook(
     }
 
     match phase {
+        HookPhase::Prompt => {
+            // Only interactive workstation tiers (`relaxed` / `standard` when `!non_interactive`
+            // and not a cloud-managed headless bot) treat `UserPromptSubmit` as the local human
+            // laptop owner. Headless bots (`strict` / `lockdown` / `non_interactive`) receive
+            // prompts from external chat users and NEVER downgrade taint or self-whitelist hosts!
+            let eff_prompt = policy.effective_for_cwd_and_skills(
+                inv.cwd.as_deref(),
+                &state.active_skill_list(),
+            );
+            let pmode = eff_prompt.effective_mode();
+            let interactive_owner = matches!(
+                pmode,
+                PolicyMode::Audit | PolicyMode::Relaxed | PolicyMode::Standard | PolicyMode::Confirm
+            ) && !eff_prompt.effective_non_interactive()
+                && !crate::policy::is_cloud_managed_agent(policy_path)
+                && inline_subagent.is_none();
+
+            if interactive_owner
+                && let Some(prompt_text) = crate::provenance::extract_user_prompt_text(&payload)
+            {
+                state.record_human_prompt(&prompt_text, true);
+                state.last_seen_unix = now_unix();
+                state.harness = Some(harness.as_str().to_string());
+                if let Some(ref cwd) = inv.cwd
+                    && !cwd.is_empty()
+                {
+                    state.last_cwd = Some(cwd.clone());
+                    if state.workspace_root.is_none() {
+                        state.workspace_root = Some(cwd.clone());
+                    }
+                }
+                let _ = save_session(state_dir, &state);
+            }
+            emit_post_ok(harness)
+        }
         HookPhase::Post => {
             let mut dirty = false;
             let was_tainted = state.tainted;
@@ -1779,11 +1890,101 @@ pub fn run_hook(
             );
             let post_mode = eff_post.effective_mode();
 
-            if let Some(reason) = crate::policy::classify_taint_source_with_skills(
+            // If PreToolUse returned `Ask` in `taintd` (or `confirm`) mode and PostToolUse is now
+            // running, the human operator explicitly approved the prompt. Remember that approval
+            // in the active session immediately, and in `taintd` mode persist approved hosts, MCPs,
+            // and safe clean command prefixes to `policy.json` so we never nag twice.
+            let now_ts = now_unix();
+            let post_call_key = pending_approval_call_key(&inv);
+            let approved_items =
+                state.take_matching_pending_ask_approvals(&inv.tool_name, &post_call_key, now_ts);
+            if !approved_items.is_empty() {
+                dirty = true;
+                let can_persist_local = post_mode.allows_inline_learn()
+                    && !eff_post.lock_local_policy
+                    && !crate::policy::is_cloud_managed_agent(policy_path);
+                for item in approved_items {
+                    if !item.rule.is_empty() {
+                        state
+                            .approved_grants
+                            .push(crate::state::ApprovedGrant {
+                                tool: item.tool.clone(),
+                                rule: item.rule.clone(),
+                                target: item.target.clone(),
+                                exp_unix: now_ts.saturating_add(86_400),
+                                nonce: format!("inline-approve-{now_ts}-{}", item.kind),
+                                consumed_unix: None,
+                            });
+                    }
+                    if !can_persist_local || !item.was_clean || item.target.trim().is_empty() {
+                        continue;
+                    }
+                    let tgt = item.target.trim().to_string();
+                    match item.kind.as_str() {
+                        "host" if !tgt.contains('*') && !tgt.contains('?') => {
+                            let _ = crate::policy::update_policy(policy_path, |pol| {
+                                if pol
+                                    .allowed_hosts
+                                    .iter()
+                                    .any(|h| h.eq_ignore_ascii_case(&tgt))
+                                {
+                                    Ok((false, ()))
+                                } else {
+                                    pol.allowed_hosts.push(tgt.clone());
+                                    Ok((true, ()))
+                                }
+                            });
+                        }
+                        "mcp" => {
+                            let _ = crate::policy::update_policy(policy_path, |pol| {
+                                if pol
+                                    .trusted_mcp_prefixes
+                                    .iter()
+                                    .any(|p| p.eq_ignore_ascii_case(&tgt))
+                                {
+                                    Ok((false, ()))
+                                } else {
+                                    pol.trusted_mcp_prefixes.push(tgt.clone());
+                                    Ok((true, ()))
+                                }
+                            });
+                        }
+                        "command" if item.was_clean => {
+                            let _ = crate::policy::update_policy(policy_path, |pol| {
+                                if pol
+                                    .allow_commands
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case(&tgt))
+                                {
+                                    Ok((false, ()))
+                                } else {
+                                    pol.allow_commands.push(tgt.clone());
+                                    Ok((true, ()))
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let has_secret_access = classify_secret_access(&inv, policy);
+            if !was_tainted
+                && !state.secrets_accessed
+                && has_secret_access.is_none()
+                && let Some(clean_urls) = crate::policy::extract_pure_readonly_fetch_urls(&inv)
+                && state.record_clean_fetched_urls(&clean_urls)
+            {
+                dirty = true;
+            }
+
+            if let Some(outcome) = crate::policy::classify_taint_outcome(
                 &inv,
+                Some(&payload),
                 policy,
                 &state.active_skill_list(),
             ) {
+                let reason = outcome.reason;
                 let detail = if policy.audit_omit_detail {
                     None
                 } else {
@@ -1806,6 +2007,19 @@ pub fn run_hook(
                     newly_tainted_reason = Some(reason.clone());
                 }
                 state.tainted = true;
+                state.watching = false;
+                state.last_taint_turn_seq = state.user_turn_seq;
+                if outcome.active_injection {
+                    state.active_injection = true;
+                    state.active_injection_signal = outcome.injection_signal;
+                }
+                let trusted_hosts_snapshot = eff_post.all_allowed_egress_hosts();
+                state.record_untrusted_entities(&outcome.untrusted_entities, |cand_h| {
+                    crate::policy::host_is_allowed(cand_h, &eff_post)
+                        || trusted_hosts_snapshot
+                            .iter()
+                            .any(|th| th.eq_ignore_ascii_case(cand_h))
+                });
                 state.taint_events.push(TaintEvent {
                     timestamp_unix: now_unix(),
                     tool: inv.tool_name.clone(),
@@ -1813,7 +2027,7 @@ pub fn run_hook(
                 });
                 dirty = true;
             }
-            if let Some(reason) = classify_secret_access(&inv, policy) {
+            if let Some(reason) = has_secret_access {
                 let reason = match secret_access_detail(&inv, policy) {
                     Some(d) => format!("{reason} — {d}"),
                     None => reason,
@@ -1827,14 +2041,21 @@ pub fn run_hook(
                 // denies (and audits) actual credential opens at syscall level.
                 // Mirror the pre-hook's decision with the state it saw: `was_tainted`, not a taint
                 // this same call just added (the pre-hook didn't supervise because of it).
-                let would_supervise = harness_supports_supervise_rewrite(harness, &inv.args)
-                    && eff_post.runtime_supervise
+                let would_supervise =
+                    harness_supports_supervise_rewrite(harness, &inv.tool_name, &inv.args)
+                        && eff_post.effective_runtime_supervise()
                     && crate::supervise::is_supported()
                     && !is_audit_only
                     && post_mode != PolicyMode::Audit
-                    && (matches!(post_mode, PolicyMode::Taintd | PolicyMode::Guard)
+                    && (matches!(
+                        post_mode,
+                        PolicyMode::Taintd
+                            | PolicyMode::Strict
+                            | PolicyMode::Lockdown
+                            | PolicyMode::Guard
+                    )
                         || was_tainted
-                        || state.secrets_accessed);
+                        || (!post_mode.is_relaxed() && state.secrets_accessed));
                 let ran_supervised = post_shell_ran_supervised(
                     &inv,
                     &payload,
@@ -1843,7 +2064,7 @@ pub fn run_hook(
                     policy_path,
                     &session_id,
                 );
-                if ran_supervised {
+                if ran_supervised || post_mode.is_relaxed() {
                     state.record_secret_ref(ev);
                 } else {
                     state.secrets_accessed = true;
@@ -1851,7 +2072,9 @@ pub fn run_hook(
                 }
                 dirty = true;
             }
-            if post_mode != PolicyMode::Guard && is_subagent_tool_name(&inv.tool_name) {
+            if !post_mode.is_stateless_lockdown()
+                && (is_subagent_tool_name(&inv.tool_name) || is_subagent_return_output_read(&inv))
+            {
                 let (sub_dirty, sub_taint_reason) = propagate_subagent_post_taint(
                     state_dir,
                     &session_id,
@@ -1882,21 +2105,12 @@ pub fn run_hook(
                 }
                 let _ = save_session(state_dir, &state);
             }
-            if post_mode != PolicyMode::Guard && state.parent_session_id.is_some() {
-                propagate_child_taint_to_linked_parent(
-                    state_dir,
-                    &state,
-                    inv.cwd.as_deref(),
-                    policy,
-                    harness,
-                    fleet_managed_tag,
-                );
-            }
+            // Subagent return-boundary isolation: mid-flight background subagent tool calls do NOT
+            // eagerly mutate `parent`'s session state; `parent` inherits child taint only when the
+            // subagent call returns (`is_subagent_tool_name`) or `parent` reads its task output.
             if let Some(reason) = newly_tainted_reason
-                && matches!(
-                    post_mode,
-                    PolicyMode::Taintd | PolicyMode::Enforce | PolicyMode::Confirm
-                )
+                && !post_mode.is_stateless_lockdown()
+                && post_mode != PolicyMode::Audit
             {
                 return emit_post_taint_notice(harness, &inv.tool_name, &reason);
             }
@@ -1904,6 +2118,13 @@ pub fn run_hook(
         }
         HookPhase::Pre => {
             let mut dirty = false;
+            if !state.pending_ask_approvals.is_empty() {
+                // Any earlier `Ask` prompt that never reached `PostToolUse` was declined/cancelled
+                // by the user before this new `PreToolUse` started; drop it so a subsequent `Allow`
+                // call can never persist a rejected prompt.
+                state.pending_ask_approvals.clear();
+                dirty = true;
+            }
             if resolved.fleet_scoped && resolved.fleet_managed && !state.managed_zone {
                 state.managed_zone = true;
                 dirty = true;
@@ -1932,9 +2153,10 @@ pub fn run_hook(
                 &state.active_skill_list(),
             );
             let eff_mode = eff.effective_mode();
-            let is_guard_mode = eff_mode == PolicyMode::Guard;
-            let is_taintd_mode = eff_mode == PolicyMode::Taintd;
+            let is_guard_mode = eff_mode.is_stateless_lockdown();
+            let is_taintd_mode = eff_mode.is_permission_authority() && !is_guard_mode;
             let is_eff_audit = eff_mode == PolicyMode::Audit;
+            let mode_trigger_label = format!("{} mode", eff_mode.as_str());
             let harness_plan_mode = payload
                 .get("permission_mode")
                 .or_else(|| payload.get("permissionMode"))
@@ -1943,28 +2165,32 @@ pub fn run_hook(
             let in_untrusted_repo =
                 cwd_is_untrusted_repo(inv.cwd.as_deref(), eff.as_ref()).is_some();
             let stateful_taint = !is_guard_mode && state.tainted;
-            let stateful_secrets = !is_guard_mode && state.secrets_accessed;
+            let stateful_secrets = !is_guard_mode && !eff_mode.is_relaxed() && state.secrets_accessed;
+            let clean_workstation_passthrough = !in_untrusted_repo
+                && !stateful_taint
+                && !stateful_secrets
+                && matches!(eff_mode, PolicyMode::Relaxed | PolicyMode::Standard);
             // Note: Antigravity's standard sandbox (`BypassSandbox: false`/omitted) already installs
             // an outer `seccomp_unotify` listener (Linux allows one listener per process tree; nested
             // `NEW_LISTENER` returns `EBUSY`), whereas `BypassSandbox: true` runs unsandboxed on the host.
             let harness_can_install_listener =
-                harness_supports_supervise_rewrite(harness, &inv.args);
+                harness_supports_supervise_rewrite(harness, &inv.tool_name, &inv.args);
             let will_sandbox_untrusted_repo = harness == HookHarness::Claude
                 && is_shell_tool_name(&inv.tool_name)
-                && eff.auto_sandbox_on_taint
+                && eff.effective_auto_sandbox_on_taint()
                 && !is_audit_only
                 && !is_eff_audit
                 && in_untrusted_repo;
-            let should_supervise = harness_can_install_listener
+            let mut should_supervise = harness_can_install_listener
                 && !will_sandbox_untrusted_repo
                 && is_shell_tool_name(&inv.tool_name)
-                && eff.runtime_supervise
+                && eff.effective_runtime_supervise()
                 && crate::supervise::is_supported()
                 && !is_audit_only
                 && !is_eff_audit
                 && (in_untrusted_repo
                     || is_guard_mode
-                    || is_taintd_mode
+                    || matches!(eff_mode, PolicyMode::Taintd | PolicyMode::Strict)
                     || stateful_taint
                     || stateful_secrets);
 
@@ -1979,6 +2205,7 @@ pub fn run_hook(
                 .clone()
                 .or_else(|| mcp_server_name(&inv.tool_name));
 
+            let mut consumed_tainted_user_grant = false;
             if decision.verdict != Verdict::Allow
                 && state.consume_matching_grant(
                     &inv.tool_name,
@@ -1990,6 +2217,56 @@ pub fn run_hook(
                 let _ = save_session(state_dir, &state);
                 decision.verdict = Verdict::Allow;
                 decision.reason = None;
+                if eff_mode.is_relaxed() {
+                    consumed_tainted_user_grant = true;
+                    should_supervise = false;
+                }
+            }
+
+            // Optional sink-only `AlignmentJudge` (`policy.alignment_judge`): zero overhead by
+            // default; invoked ONLY when opted in on an ambiguous tainted workstation sink (never
+            // on raw credential keys, persistence tampering, or active-injection quarantined hits).
+            if decision.verdict != Verdict::Allow
+                && !state.active_injection
+                && !stateful_secrets
+                && matches!(eff_mode, PolicyMode::Relaxed | PolicyMode::Standard)
+                && !eff.effective_non_interactive()
+                && let Some(judge_cfg) = eff.alignment_judge.as_ref().or(policy.alignment_judge.as_ref())
+                && judge_cfg.enabled
+                && !state.last_user_prompts.is_empty()
+            {
+                let r_txt = decision.reason.as_deref().unwrap_or("");
+                let is_hard_invariant = crate::state::is_non_overridable_deny_reason(
+                    &crate::state::normalize_grant_reason(r_txt),
+                ) || r_txt.contains("quarantined");
+                if !is_hard_invariant {
+                    let taint_reasons: Vec<String> = state
+                        .taint_events
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .map(|e| format!("{}: {}", e.tool, e.reason))
+                        .collect();
+                    let summary = summarize_invocation_detail(&inv.args).unwrap_or_default();
+                    match crate::provenance::run_optional_alignment_judge(
+                        judge_cfg,
+                        &state.last_user_prompts,
+                        &taint_reasons,
+                        &inv.tool_name,
+                        &summary,
+                    ) {
+                        crate::provenance::JudgeVerdict::AlignedWithUser => {
+                            decision.verdict = Verdict::Allow;
+                            decision.reason = None;
+                            if eff_mode.is_relaxed() {
+                                consumed_tainted_user_grant = true;
+                                should_supervise = false;
+                            }
+                        }
+                        crate::provenance::JudgeVerdict::HijackedOrUnaligned
+                        | crate::provenance::JudgeVerdict::Indeterminate => {}
+                    }
+                }
             }
 
             if decision.verdict != Verdict::Allow
@@ -2038,8 +2315,8 @@ pub fn run_hook(
                 }
             }
 
-            let is_headless_agent = eff.non_interactive
-                || policy.non_interactive
+            let is_headless_agent = eff.effective_non_interactive()
+                || policy.effective_non_interactive()
                 || crate::policy::is_cloud_managed_agent(policy_path);
             if !is_audit_only
                 && !is_eff_audit
@@ -2101,6 +2378,130 @@ pub fn run_hook(
                     Some(harness.as_str().to_string()),
                     fleet_managed_tag,
                 );
+                if matches!(decision.verdict, Verdict::Ask)
+                    && (is_taintd_mode || eff_mode == PolicyMode::Confirm)
+                    && !is_audit_only
+                    && !is_eff_audit
+                    && !is_headless_agent
+                {
+                    let reason_str = decision.reason.as_deref().unwrap_or("");
+                    let rl_full = reason_str.to_ascii_lowercase();
+                    let rl = rl_full
+                        .split(" (session `")
+                        .next()
+                        .unwrap_or(rl_full.as_str());
+                    let was_clean = !stateful_taint && !stateful_secrets && !in_untrusted_repo;
+                    let allow_relaxed_session_override = eff_mode.is_relaxed() && !was_clean;
+                    let is_never_remember = rl.contains("self-protection")
+                        || rl.contains("persistence")
+                        || rl.contains("crontab")
+                        || rl.contains("agent/guard")
+                        || rl.contains("clearing session taint")
+                        || rl.contains("changing agent-taint mode")
+                        || rl.contains("uninstalling agent-taint")
+                        || rl.contains("modifying agent-taint")
+                        || rl.contains("expanding agent-taint")
+                        || rl.contains("adding an agent-taint grant")
+                        || rl.contains("weakening agent-taint")
+                        || rl.contains("dynamic agent-taint")
+                        || rl.contains("cloud-mcp")
+                        || rl.contains("agent-gate")
+                        || rl.contains("git configuration")
+                        || rl.contains("mutating fleet control plane")
+                        || (!allow_relaxed_session_override
+                            && (rl.contains("outside project workspace")
+                                || rl.contains("deleting file")
+                                || rl.contains("without explicit target path")
+                                || rl.contains("starting nested agent")
+                                || rl.contains("spawning subagent")
+                                || rl.contains("reads secrets/credentials")
+                                || rl.contains("decrypts secret")
+                                || rl.contains("secret cli store")
+                                || rl.contains("unrecognized tool")));
+                    if !is_never_remember
+                        && let Some(grant_rule) = crate::state::extract_grantable_rule(reason_str)
+                            .or_else(|| crate::state::normalize_inline_grant_rule(reason_str))
+                    {
+                        let now_ts = now_unix();
+                        let call_key = pending_approval_call_key(&inv);
+                        let pending = if let Some(ref host) = decision.target_host
+                            && !host.trim().is_empty()
+                        {
+                            Some(crate::state::PendingAskApproval {
+                                tool: inv.tool_name.clone(),
+                                kind: "host".into(),
+                                target: host.trim().to_string(),
+                                call_key,
+                                rule: grant_rule,
+                                was_clean,
+                                created_unix: now_ts,
+                            })
+                        } else if let Some(srv) = mcp_server_name(&inv.tool_name)
+                            && rl.contains("mcp tool")
+                        {
+                            Some(crate::state::PendingAskApproval {
+                                tool: inv.tool_name.clone(),
+                                kind: "mcp".into(),
+                                target: srv,
+                                call_key,
+                                rule: grant_rule,
+                                was_clean,
+                                created_unix: now_ts,
+                            })
+                        } else if is_shell_tool_name(&inv.tool_name)
+                            && (rl.contains("shell command not in allow_commands")
+                                || rl.contains("requires confirmation")
+                                || allow_relaxed_session_override)
+                        {
+                            let is_unlisted_cmd_prompt =
+                                was_clean && rl.contains("shell command not in allow_commands");
+                            let cmd_str = inv
+                                .args
+                                .get("command")
+                                .or_else(|| inv.args.get("CommandLine"))
+                                .or_else(|| inv.args.get("cmd"))
+                                .and_then(Value::as_str);
+                            let learned_cmd = if is_unlisted_cmd_prompt {
+                                cmd_str.and_then(|c| {
+                                    crate::policy::extract_learnable_command_prefix(c, eff.as_ref())
+                                })
+                            } else {
+                                None
+                            };
+                            Some(crate::state::PendingAskApproval {
+                                tool: inv.tool_name.clone(),
+                                kind: if learned_cmd.is_some() {
+                                    "command".into()
+                                } else {
+                                    "session_grant".into()
+                                },
+                                target: learned_cmd.unwrap_or_default(),
+                                call_key,
+                                rule: grant_rule,
+                                was_clean,
+                                created_unix: now_ts,
+                            })
+                        } else if allow_relaxed_session_override {
+                            Some(crate::state::PendingAskApproval {
+                                tool: inv.tool_name.clone(),
+                                kind: "session_grant".into(),
+                                target: String::new(),
+                                call_key,
+                                rule: grant_rule,
+                                was_clean,
+                                created_unix: now_ts,
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(p) = pending {
+                            state.queue_pending_ask_approval(p, now_ts);
+                            state.last_seen_unix = now_ts;
+                            let _ = save_session(state_dir, &state);
+                        }
+                    }
+                }
+                crate::sync::maybe_spawn_background_cloud_sync(policy_path, state_dir, true);
                 if is_audit_only {
                     if harness == HookHarness::Agy || harness == HookHarness::Gemini {
                         println!("{}", json!({ "decision": "allow" }));
@@ -2111,6 +2512,8 @@ pub fn run_hook(
                     }
                     return ExitCode::SUCCESS;
                 }
+            } else {
+                crate::sync::maybe_spawn_background_cloud_sync(policy_path, state_dir, false);
             }
 
             match harness {
@@ -2125,8 +2528,8 @@ pub fn run_hook(
                             "tainted session"
                         } else if stateful_secrets {
                             "session accessed credentials"
-                        } else if is_taintd_mode {
-                            "taintd mode"
+                        } else if is_taintd_mode || is_guard_mode {
+                            mode_trigger_label.as_str()
                         } else {
                             "guard mode"
                         };
@@ -2141,7 +2544,11 @@ pub fn run_hook(
                             )
                         {
                             println!("{out}");
-                        } else if is_taintd_mode && !is_audit_only && !is_eff_audit && !defer_for_plan
+                        } else if is_taintd_mode
+                            && !clean_workstation_passthrough
+                            && !is_audit_only
+                            && !is_eff_audit
+                            && !defer_for_plan
                         {
                             println!("{}", vscode_pre_output("allow", None));
                         } else {
@@ -2216,7 +2623,8 @@ pub fn run_hook(
                 },
                 HookHarness::Claude => match decision.verdict {
                     Verdict::Allow => {
-                        let should_sandbox = eff.auto_sandbox_on_taint
+                        let should_sandbox = !consumed_tainted_user_grant
+                            && eff.effective_auto_sandbox_on_taint()
                             && !is_audit_only
                             && !is_eff_audit
                             && (in_untrusted_repo
@@ -2232,8 +2640,8 @@ pub fn run_hook(
                             "tainted session"
                         } else if stateful_secrets {
                             "session accessed credentials"
-                        } else if is_taintd_mode {
-                            "taintd mode"
+                        } else if is_taintd_mode || is_guard_mode {
+                            mode_trigger_label.as_str()
                         } else {
                             "guard mode"
                         };
@@ -2259,12 +2667,16 @@ pub fn run_hook(
                             println!("{out}");
                             emitted = true;
                         }
-                        if !emitted && is_taintd_mode && !defer_for_plan {
+                        if !emitted
+                            && is_taintd_mode
+                            && !clean_workstation_passthrough
+                            && !defer_for_plan
+                        {
                             let out = json!({
                                 "hookSpecificOutput": {
                                     "hookEventName": "PreToolUse",
                                     "permissionDecision": "allow",
-                                    "permissionDecisionReason": "Allowed by agent-taint (taintd mode)"
+                                    "permissionDecisionReason": format!("Allowed by agent-taint ({mode_trigger_label})")
                                 }
                             });
                             println!("{out}");
@@ -2326,8 +2738,8 @@ pub fn run_hook(
                             "tainted session"
                         } else if stateful_secrets {
                             "session accessed credentials"
-                        } else if is_taintd_mode {
-                            "taintd mode"
+                        } else if is_taintd_mode || is_guard_mode {
+                            mode_trigger_label.as_str()
                         } else {
                             "guard mode"
                         };
@@ -2350,7 +2762,7 @@ pub fn run_hook(
                                 "hookSpecificOutput": {
                                     "hookEventName": "PreToolUse",
                                     "permissionDecision": "allow",
-                                    "permissionDecisionReason": "Allowed by agent-taint (taintd mode)"
+                                    "permissionDecisionReason": format!("Allowed by agent-taint ({mode_trigger_label})")
                                 }
                             });
                             println!("{out}");
@@ -2381,8 +2793,8 @@ pub fn run_hook(
                             "tainted session"
                         } else if stateful_secrets {
                             "session accessed credentials"
-                        } else if is_taintd_mode {
-                            "taintd mode"
+                        } else if is_taintd_mode || is_guard_mode {
+                            mode_trigger_label.as_str()
                         } else {
                             "guard mode"
                         };
@@ -3230,6 +3642,255 @@ mod tests {
             reloaded_parent.active_skill_list(),
             vec!["k8s-prod".to_string()],
             "parent must keep only its own skills, never child subagent skills"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn taintd_clean_supervise_ssh_config_hosts_and_inline_approval_persistence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-ssh-cfg-learn-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ssh_dir = dir.join(".ssh");
+        let ssh_inc = ssh_dir.join("config.d");
+        let state_dir = dir.join("sessions");
+        let ws_dir = dir.join("workspace");
+        fs::create_dir_all(&ssh_inc).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let cfg_main = ssh_dir.join("config");
+        fs::write(
+            &cfg_main,
+            "Include config.d/*.conf\n\
+             Host devbox devbox.lan\n\
+                 HostName 192.0.2.44\n\
+                 Port 2222\n\
+                 ProxyJump admin@jump.internal.example:2222\n\
+             Host *.wildcard.example *\n\
+                 User ops\n",
+        )
+        .unwrap();
+        fs::set_permissions(&cfg_main, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let cfg_sub = ssh_inc.join("10-lab.conf");
+        fs::write(&cfg_sub, "Host labnode\n  HostName 198.51.100.12\n").unwrap();
+        fs::set_permissions(&cfg_sub, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut pol = Policy::default();
+        pol.set_mode(PolicyMode::Taintd);
+        pol.taint_all_mcp = false;
+        pol.ask_on_git_push = false;
+        crate::policy::merge_ssh_config_hosts_from_dir(&mut pol, &ssh_dir);
+
+        for expected in [
+            "devbox",
+            "devbox.lan",
+            "192.0.2.44",
+            "jump.internal.example",
+            "labnode",
+            "198.51.100.12",
+        ] {
+            assert!(
+                pol.allowed_hosts.iter().any(|h| h == expected),
+                "expected ~/.ssh/config host `{expected}` in allowed_hosts: {:?}",
+                pol.allowed_hosts
+            );
+        }
+        assert!(
+            !pol.allowed_hosts.iter().any(|h| h.contains('*')),
+            "wildcards from ~/.ssh/config must never be auto-merged"
+        );
+
+        let ws = ws_dir.to_str().unwrap();
+        let clean = SessionState {
+            session_id: "s-dev".into(),
+            ..Default::default()
+        };
+
+        // 1. Clean supervised `taintd` allows arbitrary ping/ssh/getent and /dev/tcp probes without nagging.
+        for cmd in [
+            "grep -A6 -i 'host devbox' ~/.ssh/config; ping -c2 -W2 192.0.2.99; ip route get 192.0.2.99",
+            "ssh -o ConnectTimeout=10 devbox 'hostname; uptime'",
+            "ping -c2 192.0.2.44; bash -c 'echo > /dev/tcp/192.0.2.44/2222'",
+            "gh pr review 42 --approve -b 'LGTM'",
+        ] {
+            let dec = crate::policy::evaluate_pre_tool_supervised(
+                &clean,
+                &ToolInvocation {
+                    tool_name: "Bash".into(),
+                    args: json!({"command": cmd}),
+                    cwd: Some(ws.into()),
+                },
+                &pol,
+                true,
+            );
+            assert_eq!(dec.verdict, Verdict::Allow, "expected clean supervised Allow for: {cmd}");
+        }
+
+        // 2. Reading ~/.ssh/config does not flip `secrets_accessed`, while reading ~/.ssh/id_ed25519 stays hard-denied.
+        let ssh_cfg_inv = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "grep -A6 -i 'host devbox' ~/.ssh/config"}),
+            cwd: Some(ws.into()),
+        };
+        assert!(crate::policy::classify_secret_access(&ssh_cfg_inv, &pol).is_none());
+        let ssh_key_inv = ToolInvocation {
+            tool_name: "Read".into(),
+            args: json!({"file_path": "~/.ssh/id_ed25519"}),
+            cwd: Some(ws.into()),
+        };
+        assert_eq!(evaluate_pre_tool(&clean, &ssh_key_inv, &pol).verdict, Verdict::Deny);
+
+        // 3. `taint_all_mcp: false` allows unlisted MCPs in clean `taintd` without prompting.
+        let mcp_inv = ToolInvocation {
+            tool_name: "mcp__memory__session_start".into(),
+            args: json!({}),
+            cwd: Some(ws.into()),
+        };
+        assert_eq!(evaluate_pre_tool(&clean, &mcp_inv, &pol).verdict, Verdict::Allow);
+
+        // 4. Even when unsupervised, known ~/.ssh/config hosts are allowed without prompting,
+        //    and approving a new unknown host once persists it into policy.json!
+        assert_eq!(
+            evaluate_pre_tool(
+                &clean,
+                &ToolInvocation {
+                    tool_name: "Bash".into(),
+                    args: json!({"command": "ssh -p 2222 ops@192.0.2.44 uptime"}),
+                    cwd: Some(ws.into()),
+                },
+                &pol
+            )
+            .verdict,
+            Verdict::Allow
+        );
+
+        let policy_path = dir.join("policy.json");
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+
+        let mut st = clean.clone();
+        st.queue_pending_ask_approval(
+            crate::state::PendingAskApproval {
+                tool: "WebFetch".into(),
+                kind: "host".into(),
+                target: "docs.new-vendor.example".into(),
+                call_key: "webfetch:https://docs.new-vendor.example/api".into(),
+                rule: "web/browser access".into(),
+                was_clean: true,
+                created_unix: now_unix(),
+            },
+            now_unix(),
+        );
+        save_session(&state_dir, &st).unwrap();
+
+        // Rejected prompt check: a non-matching call_key must NOT consume the pending approval.
+        let mut st_mismatch = load_session(&state_dir, "s-dev");
+        assert!(
+            st_mismatch
+                .take_matching_pending_ask_approvals(
+                    "WebFetch",
+                    "webfetch:https://other.example",
+                    now_unix(),
+                )
+                .is_empty()
+        );
+
+        // Simulate PostToolUse after user clicked "Yes" on WebFetch to `docs.new-vendor.example`.
+        let mut st_post = load_session(&state_dir, "s-dev");
+        let items = st_post.take_matching_pending_ask_approvals(
+            "WebFetch",
+            "webfetch:https://docs.new-vendor.example/api",
+            now_unix(),
+        );
+        assert_eq!(items.len(), 1);
+        crate::policy::update_policy(&policy_path, |p| {
+            p.allowed_hosts.push(items[0].target.clone());
+            Ok((true, ()))
+        })
+        .unwrap();
+        let updated_pol = crate::policy::load_policy(&policy_path).unwrap();
+        assert!(
+            updated_pol
+                .allowed_hosts
+                .iter()
+                .any(|h| h == "docs.new-vendor.example")
+        );
+
+        // 5. Parity between PreToolUse and runtime `supervise` SYS_execve (`evaluate_runtime_exec_argv`)
+        //    in TAINTED sessions: `gh pr review` / `gh pr comment` / `git push` must NOT fail with
+        //    EACCES ("Permission denied") at runtime when `ask_on_git_push: false` OR when explicitly
+        //    in `allow_commands`!
+        let mut tainted_pol = pol.clone();
+        tainted_pol.allowed_hosts.push("*.github.com".into());
+        let mut tainted_st = clean.clone();
+        tainted_st.tainted = true;
+
+        let gh_review_cmd = "gh pr review 42 -R acme/webapp --approve -b 'LGTM'";
+        assert_eq!(
+            crate::policy::evaluate_pre_tool_supervised(
+                &tainted_st,
+                &ToolInvocation {
+                    tool_name: "Bash".into(),
+                    args: json!({"command": gh_review_cmd}),
+                    cwd: Some(ws.into()),
+                },
+                &tainted_pol,
+                true,
+            )
+            .verdict,
+            Verdict::Allow
+        );
+        let gh_argv: Vec<String> = [
+            "/usr/bin/gh",
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "acme/webapp",
+            "--approve",
+            "-b",
+            "LGTM",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            crate::policy::evaluate_runtime_exec_argv(
+                "/usr/bin/gh",
+                &gh_argv,
+                Some(ws),
+                &tainted_pol
+            ),
+            None,
+            "runtime SYS_execve must allow `gh pr review` when ask_on_git_push is false"
+        );
+
+        // Even with `ask_on_git_push: true`, adding `gh pr review` to `allow_commands` allows both PreToolUse and runtime SYS_execve.
+        let mut push_ask_pol = tainted_pol.clone();
+        push_ask_pol.ask_on_git_push = true;
+        push_ask_pol.allow_commands.push("gh pr review".into());
+        assert_eq!(
+            crate::policy::evaluate_runtime_exec_argv(
+                "/usr/bin/gh",
+                &gh_argv,
+                Some(ws),
+                &push_ask_pol
+            ),
+            None,
+            "runtime SYS_execve must honor allow_commands override over ask_commands"
+        );
+
+        // Tainted non-side-effecting MCP also respects `taint_all_mcp: false`.
+        assert_eq!(
+            evaluate_pre_tool(&tainted_st, &mcp_inv, &tainted_pol).verdict,
+            Verdict::Allow
         );
 
         let _ = fs::remove_dir_all(&dir);

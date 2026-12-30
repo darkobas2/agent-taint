@@ -116,13 +116,7 @@ fn check_policy(policy_path: &Path) -> DoctorCheck {
     match load_policy(policy_path) {
         Ok(pol) => {
             let mode = pol.effective_mode();
-            let mode_str = match mode {
-                PolicyMode::Taintd => "taintd",
-                PolicyMode::Enforce => "enforce",
-                PolicyMode::Confirm => "confirm",
-                PolicyMode::Guard => "guard",
-                PolicyMode::Audit => "audit",
-            };
+            let mode_str = mode.as_str();
             let fleet_note = if has_fleet {
                 let ver = fs::read_to_string(policy_path.with_extension("json.version"))
                     .ok()
@@ -148,7 +142,7 @@ fn check_policy(policy_path: &Path) -> DoctorCheck {
                     status: CheckStatus::Warn,
                     detail,
                     hint: Some(
-                        "Audit mode logs without blocking. Run `agent-taint mode enforce` (or `guard` / `confirm`) when ready."
+                        "Audit mode logs without blocking. Run `agent-taint mode standard` (or `relaxed` / `strict` / `lockdown`) when ready."
                             .into(),
                     ),
                 }

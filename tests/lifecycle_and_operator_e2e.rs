@@ -189,7 +189,7 @@ fn multi_turn_mode_x_sandbox_x_fleet_matrix_e2e() {
                     "auto_sandbox_on_taint": local_sb,
                     "runtime_supervise": false,
                     "allowed_hosts": ["localhost", "127.0.0.1", "::1", "relayhost", "buildhost"],
-                    "allowed_gh_api_prefixes": ["orgs/ethersphere/", "repos/ethersphere/", "users/"],
+                    "allowed_gh_api_prefixes": ["orgs/acme-org/", "repos/acme-org/", "users/"],
                 });
                 fs::write(
                     &policy_path,
@@ -202,6 +202,15 @@ fn multi_turn_mode_x_sandbox_x_fleet_matrix_e2e() {
                         "mode": mode,
                         "auto_sandbox_on_taint": f_sb,
                         "runtime_supervise": false,
+                        "lock_local_policy": f_sb,
+                        "allowed_hosts": [
+                            "localhost",
+                            "127.0.0.1",
+                            "::1",
+                            "api.github.com",
+                            "github.com"
+                        ],
+                        "allowed_gh_api_prefixes": ["users/"]
                     });
                     fs::write(
                         cfg_dir.join("fleet-policy.json"),
@@ -213,14 +222,14 @@ fn multi_turn_mode_x_sandbox_x_fleet_matrix_e2e() {
                 let eff_auto_sandbox = local_sb || fleet_sb.unwrap_or(false);
                 let is_stateful_enforcing = effective_mode_rank(mode) >= 2; // confirm or enforce
                 let sid = "sess-matrix";
-                let cwd = "/home/u/swarm";
+                let cwd = "/home/u/work";
 
                 // Turn 1: Allowlisted `gh api` lookup that also retrieves external GitHub content.
                 let t1 = build_payload(
                     "claude",
                     sid,
                     "Bash",
-                    json!({"command": "gh api users/calinm --jq '{login,name}'"}),
+                    json!({"command": "gh api users/alice-dev --jq '{login,name}'"}),
                     cwd,
                 );
                 let t1_pre = parse_claude_pre(&run_hook("claude", "pre", &state_dir, &policy_path, &t1));
@@ -266,7 +275,7 @@ fn multi_turn_mode_x_sandbox_x_fleet_matrix_e2e() {
                     "claude",
                     sid,
                     "Bash",
-                    json!({"command": "gh api orgs/ethersphere/members --paginate --jq '.[].login' | grep -i cal"}),
+                    json!({"command": "gh api orgs/acme-org/members --paginate --jq '.[].login' | grep -i cal"}),
                     cwd,
                 );
                 let t2_pre = parse_claude_pre(&run_hook("claude", "pre", &state_dir, &policy_path, &t2));
@@ -322,7 +331,7 @@ fn multi_turn_mode_x_sandbox_x_fleet_matrix_e2e() {
                     "claude",
                     sid,
                     "Bash",
-                    json!({"command": "gh api orgs/ethersphere/members >/dev/null && python3 -c 'print(1)'"}),
+                    json!({"command": "gh api orgs/acme-org/members >/dev/null && python3 -c 'print(1)'"}),
                     cwd,
                 );
                 let t4_pre = parse_claude_pre(&run_hook("claude", "pre", &state_dir, &policy_path, &t4));
@@ -388,9 +397,9 @@ fn taint_notification_across_harnesses_respects_wire_contracts_e2e() {
             _ => "Bash",
         };
         let args = if harness == "agy" {
-            json!({"CommandLine": "gh pr view 42 -R ethersphere/bee"})
+            json!({"CommandLine": "gh pr view 42 -R acme-org/bee"})
         } else {
-            json!({"command": "gh pr view 42 -R ethersphere/bee"})
+            json!({"command": "gh pr view 42 -R acme-org/bee"})
         };
         let payload = build_payload(harness, &sid, tool, args, "/home/u/repo");
 
@@ -432,7 +441,7 @@ fn taint_notification_across_harnesses_respects_wire_contracts_e2e() {
     let _ = fs::remove_dir_all(&work);
 }
 
-/// Real-world operator replay corpus: replays 30+ sanitized daily DevOps/Swarm/Slab/GitHub/Rust
+/// Real-world operator replay corpus: replays 30+ sanitized daily DevOps/Kubernetes/Ansible/GitHub/Rust
 /// shell commands sequentially through a multi-turn session under BOTH `guard` and `enforce`
 /// modes with `fleet-policy.json` (`auto_sandbox_on_taint: true`), ensuring zero false-positive
 /// blocks and zero broken sandbox wraps on host-authenticated CLIs.
@@ -442,19 +451,19 @@ fn real_world_operator_workflow_replay_corpus_e2e() {
     let allow_corpus: &[(&str, bool)] = &[
         // GitHub CLI & org/PR admin workflows
         (
-            "gh api orgs/ethersphere/members --paginate --jq '.[].login' | grep -i cal",
+            "gh api orgs/acme-org/members --paginate --jq '.[].login' | grep -i ali",
             true,
         ),
         (
-            "gh api orgs/ethersphere/teams --paginate --jq '.[]|select(.slug|test(\"bee\"))|.slug'; gh api repos/ethersphere/SWIPs/teams --jq '.[]|\"\\(.slug) \\(.permission)\"'",
+            "gh api orgs/acme-org/teams --paginate --jq '.[]|select(.slug|test(\"core\"))|.slug'; gh api repos/acme-org/specs/teams --jq '.[]|\"\\(.slug) \\(.permission)\"'",
             true,
         ),
         (
-            r#"for n in 757 759; do echo "===== #$n"; gh pr view $n -R ethersphere/bee-dashboard --json reviews,comments,reviewDecision --jq '"decision: \(.reviewDecision)", (.reviews[] | "REVIEW \(.author.login): \(.body)")'; done"#,
+            r#"for n in 757 759; do echo "===== #$n"; gh pr view $n -R acme-org/web-dashboard --json reviews,comments,reviewDecision --jq '"decision: \(.reviewDecision)", (.reviews[] | "REVIEW \(.author.login): \(.body)")'; done"#,
             true,
         ),
         (
-            "gh pr view 332 -R ethersphere/storage-incentives --json title,author,state,body,files,reviews,statusCheckRollup",
+            "gh pr view 332 -R acme-org/storage-service --json title,author,state,body,files,reviews,statusCheckRollup",
             true,
         ),
         ("gh auth status", true),
@@ -501,13 +510,13 @@ fn real_world_operator_workflow_replay_corpus_e2e() {
             false,
         ),
         // Kubernetes, HTTP gateway checks, version/help checks, agent-taint read-only CLI
-        ("kubectl --context godfather2 -n bee-sla get pods -o wide", true),
+        ("kubectl --context prod-cluster-2 -n core-sla get pods -o wide", true),
         (
-            "kubectl --context swarm1 -n monitoring logs -l app=grafana --tail=50 | grep -i error",
+            "kubectl --context prod-cluster-1 -n monitoring logs -l app=grafana --tail=50 | grep -i error",
             true,
         ),
         (
-            "curl -s -o /dev/null -D - --max-time 20 -r 0-0 https://api.gateway.ethswarm.org/bzz/f40537f824ba5acd",
+            "curl -s -o /dev/null -D - --max-time 20 -r 0-0 https://api.gateway.example.org/bzz/f40537f824ba5acd",
             true,
         ),
         ("curl --version", false),
@@ -525,12 +534,12 @@ fn real_world_operator_workflow_replay_corpus_e2e() {
         "git -C /home/u/src/gate push origin main v0.2.3",
         "git -C /home/u/src/app push origin main v0.3.18",
         "git -C /home/u/src/app -c credential.helper='!gh auth git-credential' push https://github.com/darkobas2/agent-taint.git main",
-        "gh api -X POST repos/ethersphere/bee-dashboard/issues/757/comments -f body='looks good'",
+        "gh api -X POST repos/acme-org/web-dashboard/issues/757/comments -f body='looks good'",
     ];
 
     // Privileged org/repo-admin mutations must stay hard-denied unless explicitly granted.
     let deny_admin_corpus: &[&str] = &[
-        "gh api -X PUT orgs/ethersphere/teams/bee/repos/ethersphere/SWIPs -f permission=push",
+        "gh api -X PUT orgs/acme-org/teams/core/repos/acme-org/specs -f permission=push",
     ];
 
     for mode in ["guard", "enforce"] {
@@ -551,11 +560,11 @@ fn real_world_operator_workflow_replay_corpus_e2e() {
                 "relayhost",
                 "buildhost",
                 "github.com",
-                "api.gateway.ethswarm.org"
+                "api.gateway.example.org"
             ],
             "allowed_gh_api_prefixes": [
-                "orgs/ethersphere/",
-                "repos/ethersphere/",
+                "orgs/acme-org/",
+                "repos/acme-org/",
                 "users/",
                 "search/"
             ],
@@ -564,6 +573,7 @@ fn real_world_operator_workflow_replay_corpus_e2e() {
             "mode": mode,
             "auto_sandbox_on_taint": true,
             "runtime_supervise": false,
+            "lock_local_policy": false,
         });
         fs::write(&policy_path, serde_json::to_vec_pretty(&local_policy).unwrap()).unwrap();
         fs::write(
@@ -653,7 +663,7 @@ fn mock_gh_keyring_executes_end_to_end_after_hook_rewrite() {
     // Create mock `gh` binary requiring the keyring sentinel.
     let mock_gh = bin_dir.join("gh");
     let script = format!(
-        "#!/bin/sh\nif [ ! -f '{}' ]; then\n  echo 'You are not logged into any GitHub hosts. To log in, run: gh auth login' >&2\n  exit 1\nfi\necho 'calin-member'\n",
+        "#!/bin/sh\nif [ ! -f '{}' ]; then\n  echo 'You are not logged into any GitHub hosts. To log in, run: gh auth login' >&2\n  exit 1\nfi\necho 'alice-member'\n",
         keyring_file.display()
     );
     fs::write(&mock_gh, script).unwrap();
@@ -671,7 +681,7 @@ fn mock_gh_keyring_executes_end_to_end_after_hook_rewrite() {
             "mode": "enforce",
             "auto_sandbox_on_taint": true,
             "runtime_supervise": false,
-            "allowed_gh_api_prefixes": ["orgs/ethersphere/", "users/"],
+            "allowed_gh_api_prefixes": ["orgs/acme-org/", "users/"],
         }))
         .unwrap(),
     )
@@ -708,8 +718,8 @@ fn mock_gh_keyring_executes_end_to_end_after_hook_rewrite() {
         (pre, cmd_out)
     };
 
-    // Turn 1: `gh api users/calinm` executes & taints the session.
-    let (_, out1) = exec_turn("sess-live", "gh api users/calinm");
+    // Turn 1: `gh api users/alicem` executes & taints the session.
+    let (_, out1) = exec_turn("sess-live", "gh api users/alicem");
     assert!(
         out1.status.success(),
         "Turn 1 gh failed: {}",
@@ -717,10 +727,10 @@ fn mock_gh_keyring_executes_end_to_end_after_hook_rewrite() {
     );
 
     // Turn 2 (now TAINTED with auto_sandbox_on_taint=true!):
-    // `gh api orgs/ethersphere/members | grep calin` MUST still see the keyring and succeed!
+    // `gh api orgs/acme-org/members | grep alice` MUST still see the keyring and succeed!
     let (pre2, out2) = exec_turn(
         "sess-live",
-        "gh api orgs/ethersphere/members | grep calin",
+        "gh api orgs/acme-org/members | grep alice",
     );
     assert!(
         matches!(pre2, PreOutcome::Allow { updated_cmd: None, .. }),
@@ -731,7 +741,7 @@ fn mock_gh_keyring_executes_end_to_end_after_hook_rewrite() {
         "Turn 2 gh lost keyring login! stderr: {}",
         String::from_utf8_lossy(&out2.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "calin-member");
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "alice-member");
 
     // Turn 3: Untrusted/local build command (`make --version` or `python3` / `sh`-like test via `cargo --version`)
     // MUST be rewritten into `agent-taint sandbox`, and if `bwrap` works in this environment, the keyring is hidden!

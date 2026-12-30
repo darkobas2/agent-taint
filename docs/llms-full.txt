@@ -2,30 +2,36 @@
 
 URL: https://taintd.dev/
 Docs: https://taintd.dev/docs.html
-Releases: agent-taint 0.6.6 | agent-gate 0.3.5 | agent-taint-cloud 0.3.4
+Releases: agent-taint 0.9.0 | agent-gate 0.3.5 | agent-taint-cloud 0.4.0
 Source: https://github.com/darkobas2/agent-taint | https://github.com/darkobas2/agent-gate
 License: MIT OR Apache-2.0 (local OSS binaries); self-hosted commercial control plane (`taintd cloud`).
 Contact: hello@taintd.dev
 
 ## 1. Overview & Threat Model
 
-`agent-taint 0.6.6` breaks the "lethal trifecta" (untrusted input + access to secrets + outbound network egress) and the "reverse trifecta" (secret read followed by untrusted egress) deterministically in <5ms per tool call with zero daemons, zero proxies, and zero LLM-as-a-judge calls.
+`agent-taint 0.9.0` breaks the "lethal trifecta" (untrusted input + access to secrets + outbound network egress) via a deterministic `<0.5ms` **Causal Flow IFC & Provenance Engine** across a 4-state session lattice (`Clean`, `SecretsOnly`, `TaintedOnly`, `FullTrifecta`), 3 live statusline states (`● clean`, `◐ watching`, `● tainted` / `● tainted!`), and a linear 5-tier monotonic strictness scale (`audit`, `relaxed`, `standard`, `strict`, `lockdown`) with zero daemons and zero mandatory LLM calls — combining 7-harness `UserPromptSubmit` (`hook <harness> prompt`) human-intent tracking, FIDES typed output declassification, passive turn-downgrade to `◐ watching` with session-long CaMeL `quarantined_hosts`/`quarantined_urls` delayed-attack tripwires, structural & steganographic injection scanning, an optional sink-only `alignment_judge`, and taint-activated Linux `seccomp_unotify` kernel supervision.
 
 Three progressive defense layers:
 1. Layer 1 — Default Hook (`strict_shell: false`): Fast, low-friction protection against credential reads (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.env*`, `/proc/*/environ`, `agent-taint/device.key`), vault CLIs (`bws`, `bw`, `op`, `vault`, `sops`, `kubectl get secret -o`), persistence edits (`~/.bashrc`, `~/.zshrc`, `authorized_keys`, `crontab`, harness settings), obfuscated exec (`base64 -d | sh`, `eval`), and known egress tools (`curl`, `wget`, `ssh`, `scp`, `rsync`, `nc`, inline Python/Node/Ruby HTTP). Name-bound for shell tools.
 2. Layer 2 — Strict Allowlist (`strict_shell: true`): Flips tainted sessions to default-deny for shell execution; only safe read-only/build prefixes in `allow_commands` run without confirmation. Non-name-bound (blocks renamed binaries and custom scripts).
 3. Layer 3 — Kernel Supervision & OS Sandbox:
-   - Linux `seccomp_unotify` Runtime Supervisor (`agent-taint supervise` / `runtime_supervise: true`, enabled by default on Linux >= 5.5): transparent unprivileged Linux syscall supervision with no root/sudo required, using `ADDFD` socket handoff. Enforces egress host allowlist, local DNS proxy QNAME filtering (UDP + TCP `:53` / `127.0.0.53` hardening), `execve` interception, `AF_UNIX` container/agent socket blocking (Docker, Podman, SSH agent, GPG agent, systemd with inode-verified read-only CLI rules), `io_uring` & `ptrace` denial, and persistence/credential write protection with verified executable identity (inode / root-owned paths).
+   - Linux `seccomp_unotify` Runtime Supervisor (`agent-taint supervise` / `runtime_supervise: true`, enabled by default on Linux >= 5.5): transparent unprivileged Linux syscall supervision with no root/sudo required, using `ADDFD` socket handoff. Enforces egress host allowlist, local DNS proxy QNAME filtering (UDP + TCP `:53` / `127.0.0.53` hardening; permits safe single-label local hostname lookups via system DNS without opening unallowlisted socket connects), `execve` interception, `AF_UNIX` container/agent socket blocking (Docker, Podman, SSH agent, GPG agent, D-Bus/systemd with inode- and `/proc/<pid>/maps`-verified CLI rules for safe `docker`, `ssh`, `gpg`, and `gh`/`glab` OS-keyring lookups), `io_uring` & `ptrace` denial, and persistence/credential write protection with verified executable identity (inode / root-owned paths).
    - OS Kernel Sandbox (`agent-taint sandbox -- <cmd>`): Linux `bwrap --unshare-net` (with native Linux Landlock LSM fallback) or macOS Seatbelt `(deny network*)`. Kernel-enforced network isolation, credential dir + `$XDG_RUNTIME_DIR` keyring/socket masking, and secret + keyring env scrubbing (`SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `GNOME_KEYRING_CONTROL`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`).
 
-Five enforcement modes (`agent-taint mode <taintd|enforce|confirm|guard|audit>`):
-- `taintd` (Permission Authority, v0.6.0): replaces harness Ask / Auto / Allow All permission prompts with one unified deterministic policy engine — auto-approving safe workspace reads, edits, trusted MCPs, and allowlisted/supervised dev commands while gating risky writes, credentials, and tainted egress (plus full session taint + reverse trifecta).
-- `enforce` (default): session taint tracking + reverse trifecta + hard `Deny` on disallowed actions when tainted (`WebFetch` after secret read prompts `Ask`; `WebSearch` stays allowed).
-- `confirm`: session taint tracking + inline `Ask` for credential reads, `WebFetch`/browser, side-effecting untrusted MCPs, and non-allowlisted egress; persistence writes, obfuscated exec, and `deny_commands` stay hard-denied.
-- `guard`: stateless per-call blocking without tainting the session (blocks credential reads, persistence writes, obfuscated exec, `deny_commands`, non-allowlisted egress, and side-effecting untrusted MCPs on every call; allows normal coding, `WebFetch`/`WebSearch`, and subagents).
-- `audit`: non-blocking learn mode (logs would-be blocks to `audit.jsonl`).
+Monotonic 5-Tier Strictness Scale (`agent-taint mode <audit|relaxed|standard|strict|lockdown>`; backward-compatible legacy aliases `taintd|enforce|confirm|guard`):
+- `0. audit`: non-blocking learn mode (logs taint & would-be blocks to `audit.jsonl`; `runtime_supervise=false`).
+- `1. relaxed` (Laptop Daily Driver; legacy alias `confirm`): invisible while clean (defers normal permissions to the harness, drops `SecretsOnly`, never wraps clean commands in `seccomp_unotify`, and blocks only persistence/guard writes). Unified zero-config auto-discovery trusts single-tenant `allowed_hosts`, `~/.ssh/config` (+ `Include`s), workspace Ansible inventories (`ansible.cfg` + `inventory/**/*.{yml,yaml,ini}` `ansible_host`), current & sibling git repo orgs, `~/.config/gh/hosts.yml` logged-in GitHub user(s), private harness scratchpads, built-in CVE registries, and local/memory/infra MCPs plus built-in Claude Code harness plugins (`mcp__plugin_*`) and outbound reply/react calls (only inbound reads from standalone external messaging/email MCPs or web search/browser tools taint by default). Once tainted, deploy/infra runners (`ansible-playbook`, `ansible`, `terraform`, `tofu`, `helm upgrade`, `kubectl apply`), secret CLIs, outside-workspace writes, and unlisted hosts prompt `[Yes/No]` (`Ask`) upfront and run unwrapped with a 24h session grant upon approval (without mutating `policy.json`).
+- `2. standard` (Team Default; legacy alias `taintd`): invisible while clean (blocks persistence/guard writes; `SecretsOnly` triggers only on explicit plaintext secret dumps and gates unknown external egress / web search, never local MCPs or `allowed_hosts`). Shares unified zero-config auto-discovery with `relaxed`; once tainted, hard-denies plaintext secret reads and FullTrifecta unknown egress while prompting `Ask` on new read-only hosts and `git push`.
+- `3. strict` (Headless Bots / CI; legacy alias `enforce`): fail-closed autonomous enforcement (`runtime_supervise=true`, `strict_shell=true`, `auto_sandbox_on_taint=true`, `non_interactive=true`). Hard-denies unlisted hosts, raw secret dumps, and non-`allow_commands` shell calls without interactive prompts; honors `lock_local_policy: true`.
+- `4. lockdown` (Zero-Trust Code Audit; legacy alias `guard`): turn-0 stateless containment (`runtime_supervise=true`, `strict_shell=true`, `auto_sandbox_on_taint=true` from turn 0). Blocks raw credentials, unlisted `WebFetch`/egress, and unlisted shell commands from the very first tool call.
 
-Fleet mode floor hierarchy: `taintd > enforce > guard > confirm > audit`.
+Pure-Rust `.git/index` + Content Credential Classifier, `$ANSIBLE_VAULT;` Exemption & Subagent Return-Boundary Isolation:
+- Git-tracked workspace files (parsed in <0.5ms via pure-Rust `DIRC` v2/v3/v4 `.git/index` + worktree support) and AES-256 encrypted `$ANSIBLE_VAULT;` ciphertext at rest never false-positive as credentials on `*secret*`, `*credential*`, or `*.key` filenames unless fast content inspection (`<= 256 KB`) finds actual plaintext private keys, live token prefixes, or hardcoded secret literals (only `ansible-vault view|decrypt` exposes plaintext).
+- Background subagents enforce taint locally mid-flight and only propagate taint to the parent `main` session at the subagent return boundary (`Task`/`Agent`/`invoke_subagent` `PostToolUse` or reading `/tasks/<id>.output`).
+
+Fleet Cloud `lock_local_policy` Rule:
+- `lock_local_policy: false` (developer workstations outside `managed_paths`/`managed_remotes`): `fleet-policy.json` contributes org `allowed_hosts`, `trusted_hosts`, `trusted_github_orgs`, and `trusted_mcp_prefixes` additively while respecting local `policy.json` `mode` and boolean presets.
+- `lock_local_policy: true` (headless bots / `kind: "agent"`, or `managed_paths`/`managed_remotes` work-zone escalation): `fleet-policy.json` enforces the cloud mode floor (`lockdown (4) > strict (3) > standard (2) > relaxed (1) > audit (0)`) and locks local overrides.
 
 ## 2. Supported Harnesses (Global User-Level Hooks, Fail-Closed)
 
@@ -50,40 +56,44 @@ Both `agent-taint` and `agent-gate` support all 7 harnesses, with zero-arg `inst
   - `org_locked` (badge `GATE:CLOUD-PINS`): strict org-signed `gate-pins:v1` only; no local override.
   - `audit` (badge `GATE:AUDIT`): observe and report config drift without blocking.
 - Three distinct, non-overlapping fleet controls: `agent-taint` runtime mode (`TAINT:*`), `agent-gate` config governance (`GATE:*`), and `lock_local_policy` (`NO-LOCAL-POLICY`).
-- `gh pr view`, `gh pr diff`, `gh issue view`, and `gh api` are allowed to run even under `strict_shell: true`, and ALWAYS taint the session (because external PR/issue text can carry prompt injection even on an approved repository).
+- `gh pr view`, `gh pr diff`, `gh pr checks`, `gh issue view`, `gh run list`, `gh run view`, and `gh api` are allowed to run even under `strict_shell: true`, and PR/issue/run-log fetches ALWAYS taint the session (because external PR/issue text and CI logs can carry prompt injection even on an approved repository).
 
 ## 4. Policy Schema (`~/.config/agent-taint/policy.json`)
 
 Top-level fields:
-- `mode` (`"taintd" | "enforce" | "confirm" | "guard" | "audit"`, default `"enforce"`): runtime enforcement mode; fleet floor hierarchy is `taintd > enforce > guard > confirm > audit`.
+- `mode` (`"audit" | "relaxed" | "standard" | "strict" | "lockdown"`, default `"enforce"`; legacy aliases `"taintd" | "enforce" | "confirm" | "guard"`): monotonic 5-tier strictness scale; omitted/`null` boolean sub-toggles (`runtime_supervise`, `taint_all_mcp`, `ask_on_git_push`, `strict_shell`, `auto_sandbox_on_taint`, `non_interactive`) automatically resolve from the selected tier's preset defaults. Fleet floor hierarchy: `lockdown > strict > standard > relaxed > audit`.
 - `gate_mode` (`"hybrid" | "allow_gpg_force" | "org_locked" | "audit"`, default `"hybrid"`): fleet-only `policy:v2` governance for `agent-gate`.
 - `runtime_supervise` (bool, default true on Linux >= 5.5, graceful fallback on macOS): Linux unprivileged `seccomp_unotify` syscall & DNS supervision for shell commands (`agent-taint supervise`).
 - `auto_sandbox_on_taint` (bool, default false): Claude Code (`install claude --auto-sandbox`) automatic `Bash` wrapping inside `agent-taint sandbox` once a session is tainted or `secrets_accessed`.
 - `non_interactive` (bool, default false): fail-closed headless mode (escalates `Ask` to `Deny`; used for standalone bots & CI).
 - `auto_request_on_block` (bool, default false): enrolled endpoints automatically submit a `device:v2`-signed `allow_once` request to `taintd cloud` on grantable blocks (when `secrets_accessed == false`) and poll briefly for Autopilot / ChatOps approval.
 - `auto_request_wait_secs` (u64, default 4, `1..=15`): maximum seconds `PreToolUse` polls `/api/v1/requests/{id}` when `auto_request_on_block: true`.
+- `alignment_judge` (`AlignmentJudgeConfig?`, default `null`): optional opt-in sink-only semantic alignment judge (`{ enabled, provider: "openai"|"anthropic"|"gemini", endpoint, model, api_key_env, timeout_ms }`, `0ms` overhead by default). Audits ambiguous tainted workstation sinks against recent `UserPromptSubmit` prompts (supports local Ollama/vLLM `/v1/chat/completions`); never overrides credential key blocks, persistence tampering, or `quarantined_*` tripwire hits.
 - `audit_only` (bool, default false): legacy shorthand for `"mode": "audit"` (kept in sync by `agent-taint mode`).
 - `audit_omit_detail` (bool, default false): omit command snippets from local `audit.jsonl`.
 - `taint_all_mcp` (bool, default true): treat all `mcp__*`/`mcp_*` tools as taint sources unless listed in `trusted_mcp_prefixes`.
 - `strict_shell` (bool, default false): default-deny shell in tainted sessions.
-- `ask_on_git_push` (bool, default true): downgrade `git push`/`gh pr|issue` to `Ask`.
-- `allowed_hosts` (string[], default `["localhost","127.0.0.1","::1"]`): exact host, `*.domain.tld` subdomain wildcard (requires >=2 DNS labels after `*.`; `*` and `*.com` rejected), or `host/org/repo/` subpath scoping for multi-tenant hosts (applies to shell egress, `WebFetch`, and `seccomp_unotify` supervisor).
+- `ask_on_git_push` (bool, default true): prompt on `git push`/`gh pr|issue` (`false` disables those confirmation prompts on interactive endpoints; `non_interactive: true` headless bots hard-deny; explicit `allow_commands` entries override `ask_commands`).
+- `allowed_hosts` (string[], default `["localhost","127.0.0.1","::1"]`): exact host, `*.domain.tld` subdomain wildcard (requires >=2 DNS labels after `*.`; `*` and `*.com` rejected), or `host/org/repo/` subpath scoping for multi-tenant hosts (applies to shell egress, `WebFetch`, and `seccomp_unotify` supervisor; automatically predicts official companion API/docs/advisory hosts such as `nvd.nist.gov` <-> `services.nvd.nist.gov`, `cve.org` <-> `cveawg.mitre.org`, `osv.dev` <-> `api.osv.dev`, and static `docs.*`/`security.*`/`services.*` subdomains on non-multi-tenant vendor domains).
+- `trusted_hosts` (string[], default `[]`; built-in CVE registries automatically included in `relaxed`/`standard`): two-tier source trust — hosts/wildcards/subpaths that are both egress-allowed and input-trusted (fetching them does not taint the session; `agent-taint trust-host`).
+- `trusted_github_orgs` (string[], default `[]`; workspace `origin` org automatically trusted in `relaxed`): GitHub/GitLab org or user logins whose code, commits, CI checks, and `MEMBER`/`OWNER`/`COLLABORATOR` PRs do not taint the session (`agent-taint trust-org`).
 - `trusted_mcp_prefixes` (string[]): trusted local MCP prefixes.
 - `blocked_mcp_prefixes` (string[]): MCP server prefixes hard-denied on every call outside `audit` mode (3-state MCP governance: `approved` / `unreviewed` / `blocked`).
 - `allowed_gh_api_prefixes` (string[]): read-only `gh api` GET endpoint prefixes.
 - `grants` (Grant[]): remembered operator grants recorded via `agent-taint allow` (`egress:<host>` or `path:</tmp/...>`; active in clean sessions only).
 - `untrusted_repos` (string[]): paths or `~/` / `*` / `**` globs where sessions start tainted.
 - `repo_profiles` (map<path-or-glob, RepoProfile>): exact/prefix outranks glob; ties break by longest pattern.
-  RepoProfile fields: `untrusted`, `strict_shell`, `deny_network`, `allowed_hosts`, `allowed_gh_api_prefixes`, `trusted_mcp_prefixes`, `blocked_mcp_prefixes`, `deny_commands`, `ask_commands`, `allow_commands`.
+  RepoProfile fields: `untrusted`, `strict_shell`, `deny_network`, `allowed_hosts`, `trusted_hosts`, `trusted_github_orgs`, `allowed_gh_api_prefixes`, `trusted_mcp_prefixes`, `blocked_mcp_prefixes`, `deny_commands`, `ask_commands`, `skip_ask_commands`, `allow_commands`, `allowed_credential_paths`.
+- `allowed_credential_paths` (string[]): narrow false-positive file names, subpaths, or scoped globs (e.g. `.env.ci`, `config/*.key`) exempted from credential detection via `agent-taint allow-secret` (alias `exempt-secret`); rejects broad catch-alls (`.env`, `*.key`), symlink escapes, fleet-mandated `extra_credential_paths`, and host keystores (`~/.ssh`, `~/.aws`, `~/.gnupg`, `/proc`, `agent-taint` configs).
 - `deny_commands`, `ask_commands`, `allow_commands`, `extra_taint_tools`, `extra_credential_paths`, `extra_untrusted_paths`.
 - Fleet-only scoping & lockdown: `managed_paths` (path/glob patterns like `~/work/**`), `managed_remotes` (git remote globs like `github.com/acme/*`), and `lock_local_policy` (bool; ignores local `policy.json` inside managed zones, badge `NO-LOCAL-POLICY`). Unmanaged personal folders use local `policy.json` only and never upload audit events; cross-zone tool calls targeting a managed path auto-escalate the session.
 
-## 5. Fleet Control Plane (`taintd cloud 0.3.4`)
+## 5. Fleet Control Plane (`taintd cloud 0.4.0`)
 
 - Zero-token enrollment: single-use join token (`atj_...`) exchanges for a per-machine Ed25519 key stored in macOS Keychain (`security -i` stdin), Linux `systemd-creds` (`LoadCredentialEncrypted=`), Linux `secret-tool`, or container `--allow-file-key`.
 - `device:v2` Ed25519 request signing over method + path + query + body SHA-256 + timestamp + nonce.
 - `policy:v2` (including `mode`, `gate_mode`, `runtime_supervise`, `non_interactive`, `lock_local_policy`), `grant:v2`, `mcp-pins:v1`, `gate-pins:v1`, & `compliance-evidence:v1` domain-separated Ed25519 server signatures with monotonic anti-rollback versioning.
-- Unambiguous policy badges: `TAINT:*` (`TAINT:TAINTD`, `TAINT:ENFORCE`, `TAINT:GUARD`, `TAINT:CONFIRM`, `TAINT:AUDIT`), `GATE:*` (`GATE:LOCAL+CLOUD`, `GATE:GPG-FORCE`, `GATE:CLOUD-PINS`, `GATE:AUDIT`), and `NO-LOCAL-POLICY`.
+- Unambiguous policy badges & collapsed Advanced Overrides: `TAINT:*` (`TAINT:RELAXED`, `TAINT:STANDARD`, `TAINT:STRICT`, `TAINT:LOCKDOWN`, `TAINT:AUDIT`, plus legacy aliases), `GATE:*` (`GATE:LOCAL+CLOUD`, `GATE:GPG-FORCE`, `GATE:CLOUD-PINS`, `GATE:AUDIT`), `NO-LOCAL-POLICY`, additive `trusted_hosts` & `trusted_github_orgs` overlay inheritance, and 3-state (`Inherit from mode` / `Force ON` / `Force OFF`) Advanced Overrides with `null` overlay reset.
 - One-click Audit Feed tuning: `+ Allow Host`, `+ Trust MCP`, and `Trust repo` (drops a false-positive `untrusted_repos` block from a cloud-managed agent's signed `policy:v2` profile) directly inside every Audit Feed table.
 - Built-in Security Autopilot (`/api/v1/autopilot/config`, `/api/v1/autopilot/run`, `/api/v1/autopilot/decisions`, `/api/v1/autopilot/decisions/{id}/{apply,dismiss}`): triages live break-glass `/api/v1/requests` (`triage_mode`: `off|propose|auto`) to mint Ed25519 `allow_once` grants or auto-deny high-risk requests, and synthesizes/publishes corroborated `allowed_hosts` & `trusted_mcp_prefixes` from `audit` telemetry (`learn_mode`: `off|propose|auto_publish`) without ever auto-graduating `mode`. Supports zero-dependency `heuristic` or dedicated `AUTOPILOT_API_KEY` (`AUTOPILOT_*`) `openai`/`anthropic`/`gemini` providers; wraps untrusted log strings in XML-escaped `<untrusted_telemetry>` data-only blocks and enforces a deterministic Rust capability ceiling (never approves `secrets_accessed`, credentials, persistence, vault CLIs, `clear_taint`, or public multi-tenant exfil sinks; requires `min_clean_peers` clean-machine corroboration and `newly_blocked_events == 0` impact preview).
 - Safe Learn Mode: aggregate, preview, and promote observed hosts, commands, and Shadow MCPs before switching off `audit_only`, plus tag-staged canary rollouts (`canary_tags` + promote/abort) and monotonic rollback.
@@ -103,21 +113,25 @@ Top-level fields:
 # Install prebuilt SHA256-verified binaries (Linux & macOS)
 curl -fsSL https://taintd.dev/install.sh | sh -s -- --with-gate   # or omit --with-gate, or use --gate-only
 
-# agent-taint 0.6.6
+# agent-taint 0.9.0
 agent-taint install [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--strict] [--auto-sandbox] [--system] [--no-setup]
 agent-taint uninstall [claude|cursor|vscode|agy|opencode|codex|gemini|all] [--system]
+agent-taint hook <claude|cursor|vscode|agy|opencode|codex|gemini> <pre|post|prompt> [--strict] [--audit]
 agent-taint config [-i | --explain | --json | --project <dir> | show | set <key> <value> | toggle <key>]
 agent-taint policy [--explain] [-C <dir>] [--session <ID>] [--skill <SKILL>] [-v] [--json]
 agent-taint doctor [--json]
 agent-taint ebpf check
-agent-taint mode <taintd|enforce|confirm|guard|audit>
+agent-taint mode <audit|relaxed|standard|strict|lockdown>
 agent-taint status [session-id] [--here] | statusline [--no-color] | taint <session-id> | clear [session-id | --here | --older-than <HOURS> | --all]
 agent-taint discover [--apply-local-mcp] [--apply-ssh] [--json]
 agent-taint review [-i] [--to-skill] [--skill <name>] [--project <dir>] [--clear] [--json] [--nudge]
 agent-taint allow [<egress:host|path:prefix>] [--write] [--global] | --list | --remove <SPEC>
 agent-taint allow-host <add|remove|list> <host|*.domain|host/path/> [--global]
+agent-taint trust-host <add|remove|list> <host|*.domain|host/path/> [--global] [--project <dir>]
+agent-taint trust-org <add|remove|list> <github-or-gitlab-org> [--global] [--project <dir>]
 agent-taint trusted-mcp <add|remove|list> <prefix> [--global]
-agent-taint repo-profile <set|remove|list> <path-or-glob> [--strict-shell true|false] [--deny-network] [--allow-host ...]
+agent-taint allow-secret <add|remove|list> <path-or-glob> [--global] [--project <dir>]
+agent-taint repo-profile <set|remove|list> <path-or-glob> [--strict-shell true|false] [--deny-network] [--allow-host ...] [--trust-host ...] [--trust-org ...] [--allow-secret ...]
 agent-taint supervise [--allow-host <h>] [--allow-net] [--audit-only] [-C <dir>] -- <command...>
 agent-taint sandbox [--allow-net] [--allow-host <h>] [--proxy-egress] [--print] -- <command...>
 agent-taint wrap <harness> [--allow-host <h>] [--proxy-egress] [-- <args...>]

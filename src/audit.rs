@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::policy::{
-    Policy, extract_url_allow_suggestion, is_valid_host_or_url_prefix, load_policy, update_policy,
+    Policy, extract_url_allow_suggestion, is_bogus_review_host, is_invalid_repo_profile_root,
+    is_valid_host_or_url_prefix, is_valid_learnable_command_prefix, load_policy,
+    sanitize_polluted_policy, update_policy,
 };
 use crate::state::now_unix;
 
@@ -88,7 +90,9 @@ pub fn summarize_invocation_detail(args: &Value) -> Option<String> {
     .map(str::trim)
     .filter(|s| !s.is_empty())?;
 
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let unwrapped = crate::policy::unwrap_supervised_command(raw);
+    let effective_raw = unwrapped.as_deref().unwrap_or(raw);
+    let collapsed = effective_raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let redacted = redact_secrets(&collapsed);
     Some(truncate_chars(&redacted, 120))
 }
@@ -169,7 +173,7 @@ fn expand_tilde_repo_key(path: &str) -> String {
 
 fn collapse_project_cwd(raw_cwd: &str) -> String {
     let trimmed = raw_cwd.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_invalid_repo_profile_root(trimmed) {
         return String::new();
     }
     let home = std::env::var("HOME").unwrap_or_default();
@@ -181,6 +185,7 @@ fn collapse_project_cwd(raw_cwd: &str) -> String {
             let ds = dir.to_string_lossy();
             if dir.parent().is_none()
                 || (!home_clean.is_empty() && ds == home_clean)
+                || is_invalid_repo_profile_root(&ds)
                 || matches!(ds.as_ref(), "/tmp" | "/var" | "/home" | "/Users" | "/root")
             {
                 break;
@@ -196,7 +201,11 @@ fn collapse_project_cwd(raw_cwd: &str) -> String {
             cur = dir.parent();
         }
     }
-    shorten_home(trimmed)
+    if is_invalid_repo_profile_root(trimmed) {
+        String::new()
+    } else {
+        shorten_home(trimmed)
+    }
 }
 
 fn dedup_ancestor_projects(projects: BTreeSet<String>) -> Vec<String> {
@@ -560,11 +569,26 @@ fn extract_asked_command(reason: &str) -> Option<String> {
     }
 }
 
-fn extract_strict_shell_command(reason: &str, detail: Option<&str>) -> Option<String> {
+fn extract_strict_shell_command(
+    tool: &str,
+    reason: &str,
+    detail: Option<&str>,
+) -> Option<String> {
     if !reason.contains("shell command not in allow_commands") {
         return None;
     }
+    if !tool.is_empty()
+        && !matches!(
+            tool.to_ascii_lowercase().as_str(),
+            "bash" | "sh" | "run_command" | "run_terminal_cmd" | "execute_command" | "shell"
+        )
+    {
+        return None;
+    }
     let cmdline = detail?.trim();
+    if cmdline.starts_with('#') {
+        return None;
+    }
     for tok in cmdline.split_whitespace() {
         if matches!(tok, "&&" | "||" | ";" | "|") {
             break;
@@ -572,12 +596,15 @@ fn extract_strict_shell_command(reason: &str, detail: Option<&str>) -> Option<St
         if tok.contains('=') && !tok.starts_with('-') {
             continue;
         }
+        if tok.contains('…') {
+            return None;
+        }
         let clean = tok.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')'));
         if clean.is_empty() || clean.starts_with('$') || clean.starts_with('-') {
             return None;
         }
         let base = clean.rsplit('/').next().unwrap_or(clean);
-        if base.is_empty() {
+        if base.is_empty() || !is_valid_learnable_command_prefix(base) {
             return None;
         }
         return Some(base.to_string());
@@ -621,6 +648,7 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
             }
             if let Some(ref host) = e.target_host
                 && is_valid_host_or_url_prefix(host)
+                && !is_bogus_review_host(host)
             {
                 slot.hosts.insert(host.clone());
             }
@@ -653,11 +681,12 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
         if let Some(host) = e
             .target_host
             .as_deref()
-            .filter(|h| is_valid_host_or_url_prefix(h))
+            .filter(|h| is_valid_host_or_url_prefix(h) && !is_bogus_review_host(h))
             .map(String::from)
             .or_else(|| {
                 if e.phase == "pre" {
                     extract_web_tool_host_fallback(&e.reason, e.detail.as_deref())
+                        .filter(|h| !is_bogus_review_host(h))
                 } else {
                     None
                 }
@@ -681,7 +710,9 @@ pub fn summarize_review(path: &Path, entries: &[AuditEntry]) -> ReviewSummary {
                 if let Some(ref c) = short_cwd {
                     slot.1.insert(c.clone());
                 }
-            } else if let Some(cmd) = extract_strict_shell_command(&e.reason, e.detail.as_deref()) {
+            } else if let Some(cmd) =
+                extract_strict_shell_command(&e.tool, &e.reason, e.detail.as_deref())
+            {
                 let slot = strict_cmd_counts.entry(cmd).or_default();
                 slot.0 += 1;
                 if let Some(ref c) = short_cwd {
@@ -1268,12 +1299,28 @@ pub fn run_interactive_review(
     policy_path: &Path,
     default_project: Option<&str>,
 ) -> Result<()> {
+    if policy_path.exists() {
+        let scrubbed = update_policy(policy_path, |p| {
+            let n = sanitize_polluted_policy(p);
+            Ok((n > 0, n))
+        })
+        .unwrap_or(0);
+        if scrubbed > 0 {
+            let st = crate::ui::Style::stdout();
+            println!(
+                "{} Cleaned {scrubbed} invalid/legacy review entry(ies) from {}\n",
+                st.ok(),
+                st.dim(&policy_path.display().to_string())
+            );
+        }
+    }
     let (path, entries) = load_audit_entries(state_dir)?;
     if entries.is_empty() {
         println!("No audit events recorded yet ({}).", path.display());
         return Ok(());
     }
     let pol = load_policy(policy_path)?;
+    let default_project = default_project.filter(|p| !is_invalid_repo_profile_root(p));
     let summary = summarize_review(&path, &entries);
 
     struct Candidate {
@@ -1348,20 +1395,27 @@ pub fn run_interactive_review(
             });
         }
     }
-    for c in summary.strict_shell_commands {
-        if let Some(missing) = unconfigured_projects_for_item(
-            &pol,
-            ReviewKind::StrictCmd,
-            &c.value,
-            &c.projects,
-            default_project,
-        ) {
-            candidates.push(Candidate {
-                kind: ReviewKind::StrictCmd,
-                value: c.value,
-                count: c.count,
-                projects: missing,
-            });
+    let any_strict_shell = pol.effective_strict_shell()
+        || pol
+            .repo_profiles
+            .values()
+            .any(|rp| rp.strict_shell == Some(true));
+    if any_strict_shell {
+        for c in summary.strict_shell_commands {
+            if let Some(missing) = unconfigured_projects_for_item(
+                &pol,
+                ReviewKind::StrictCmd,
+                &c.value,
+                &c.projects,
+                default_project,
+            ) {
+                candidates.push(Candidate {
+                    kind: ReviewKind::StrictCmd,
+                    value: c.value,
+                    count: c.count,
+                    projects: missing,
+                });
+            }
         }
     }
     candidates.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
@@ -1558,12 +1612,22 @@ pub fn run_interactive_review(
             st.bold(&format!("Applied {approved} rule(s)."))
         );
         io::stdout().flush()?;
-        let mut line = String::new();
-        if reader.read_line(&mut line)? > 0
-            && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-        {
-            fs::remove_file(&path)?;
-            println!("{} Cleared {}", st.ok(), st.dim(&path.display().to_string()));
+        for attempt in 0..2 {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let ans = line.trim().to_ascii_lowercase();
+            if matches!(ans.as_str(), "y" | "yes") {
+                fs::remove_file(&path)?;
+                println!("{} Cleared {}", st.ok(), st.dim(&path.display().to_string()));
+                break;
+            } else if ans.is_empty() || matches!(ans.as_str(), "n" | "no") {
+                break;
+            } else if attempt == 0 {
+                print!("  Please enter y or n [N]: ");
+                io::stdout().flush()?;
+            }
         }
     }
     Ok(())
@@ -2306,7 +2370,7 @@ mod tests {
         let missing = unconfigured_projects_for_item(
             &pol,
             ReviewKind::Host,
-            "api.gateway.ethswarm.org",
+            "api.gateway.example.org",
             &["/home/u/acmeorg/infra".to_string()],
             Some("/home/u/fieldapp"),
         );
@@ -2316,12 +2380,12 @@ mod tests {
             .entry("/home/u/acmeorg/infra".to_string())
             .or_default()
             .allowed_hosts
-            .push("api.gateway.ethswarm.org".to_string());
+            .push("api.gateway.example.org".to_string());
         assert_eq!(
             unconfigured_projects_for_item(
                 &pol,
                 ReviewKind::Host,
-                "api.gateway.ethswarm.org",
+                "api.gateway.example.org",
                 &["/home/u/acmeorg/infra".to_string()],
                 Some("/home/u/fieldapp"),
             ),
@@ -2331,7 +2395,7 @@ mod tests {
         let multi = unconfigured_projects_for_item(
             &pol,
             ReviewKind::Host,
-            "api.gateway.ethswarm.org",
+            "api.gateway.example.org",
             &[
                 "/home/u/acmeorg/infra".to_string(),
                 "/home/u/other".to_string(),
@@ -2588,9 +2652,9 @@ mod tests {
                 audit_only: false,
                 mcp_server: None,
                 target_host: None,
-                reason: "agent-taint: `gh api` endpoint `orgs/ethersphere/members` is not allowlisted (run `agent-taint allow-gh-api add orgs/ethersphere/`)".into(),
+                reason: "agent-taint: `gh api` endpoint `orgs/acme-org/members` is not allowlisted (run `agent-taint allow-gh-api add orgs/acme-org/`)".into(),
                 cwd: Some("/work/bee-ops".into()),
-                detail: Some("gh api orgs/ethersphere/members".into()),
+                detail: Some("gh api orgs/acme-org/members".into()),
                 skill: None,
                 harness: Some("claude".into()),
                 fleet_managed: None,
@@ -2621,6 +2685,198 @@ mod tests {
         let repo_m = &manifests[1];
         assert_eq!(repo_m.target, "repo");
         assert_eq!(repo_m.scope, "repo");
-        assert_eq!(repo_m.permissions.gh_api, vec!["orgs/ethersphere"]);
+        assert_eq!(repo_m.permissions.gh_api, vec!["orgs/acme-org"]);
+    }
+
+    #[test]
+    fn summarize_review_and_sanitizer_reject_truncated_keywords_interpreters_and_home_root() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/tester".to_string());
+        let claude_dot = format!("{}/{}", home.trim_end_matches('/'), ".claude");
+        let real_proj = format!("{}/{}", home.trim_end_matches('/'), "work/service-a");
+
+        let mk_strict = |tool: &str, cwd: &str, detail: &str| AuditEntry {
+            timestamp_unix: 200,
+            session_id: "s-rev".into(),
+            phase: "pre".into(),
+            tool: tool.into(),
+            action: "ask".into(),
+            audit_only: false,
+            mcp_server: None,
+            target_host: None,
+            reason: "agent-taint (taintd): shell command not in allow_commands requires confirmation"
+                .into(),
+            cwd: Some(cwd.into()),
+            detail: Some(detail.into()),
+            skill: None,
+            harness: Some("claude".into()),
+            fleet_managed: None,
+        };
+
+        let entries = vec![
+            mk_strict("Bash", &home, "cd /tmp && ls"),
+            mk_strict("Bash", &claude_dot, "for x in 1 2; do echo $x; done"),
+            mk_strict("Bash", &real_proj, "python3 -c 'print(1)'"),
+            mk_strict("Bash", &real_proj, "agent-taint clear s-rev"),
+            mk_strict("Bash", &real_proj, "curl -s https://example.com"),
+            mk_strict("Bash", &real_proj, "ssh host1 uptime"),
+            mk_strict("Bash", &real_proj, "ca…"),
+            mk_strict("Bash", &real_proj, "+%H:%M:%S);"),
+            mk_strict("Bash", &real_proj, "30"),
+            mk_strict("Bash", &real_proj, ". ./env.sh"),
+            mk_strict("Bash", &real_proj, "node.rs"),
+            mk_strict("Agent", &real_proj, "Interactive walkthrough"),
+            mk_strict("Bash", &home, "ldd /usr/bin/true"),
+            mk_strict("Bash", &real_proj, "timeout 10 pytest"),
+            AuditEntry {
+                timestamp_unix: 201,
+                session_id: "s-rev".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: Some("txt".into()),
+                reason: "blocked host".into(),
+                cwd: Some(home.clone()),
+                detail: Some("cat notes.txt".into()),
+                skill: None,
+                harness: Some("claude".into()),
+                fleet_managed: None,
+            },
+            AuditEntry {
+                timestamp_unix: 202,
+                session_id: "s-rev".into(),
+                phase: "pre".into(),
+                tool: "Bash".into(),
+                action: "deny".into(),
+                audit_only: false,
+                mcp_server: None,
+                target_host: Some("metrics.acme.internal".into()),
+                reason: "blocked host".into(),
+                cwd: Some(home.clone()),
+                detail: Some("curl -s https://metrics.acme.internal".into()),
+                skill: None,
+                harness: Some("claude".into()),
+                fleet_managed: None,
+            },
+        ];
+
+        let summary = summarize_review(Path::new("/tmp/audit.jsonl"), &entries);
+        let strict_vals: Vec<&str> = summary
+            .strict_shell_commands
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(strict_vals, vec!["ldd", "timeout"]);
+
+        // Events executed in `$HOME` or `~/.claude` must NOT attach `~` or `~/.claude` as a project scope!
+        let ldd_item = summary
+            .strict_shell_commands
+            .iter()
+            .find(|c| c.value == "ldd")
+            .unwrap();
+        assert!(
+            ldd_item.projects.is_empty(),
+            "$HOME must never become a project scope: {:?}",
+            ldd_item.projects
+        );
+
+        let host_vals: Vec<&str> = summary
+            .blocked_hosts
+            .iter()
+            .map(|h| h.value.as_str())
+            .collect();
+        assert_eq!(host_vals, vec!["metrics.acme.internal"]);
+
+        // Test `sanitize_polluted_policy` on a polluted policy structure.
+        let mut pol = Policy::default();
+        pol.allow_commands.extend([
+            "cd".into(),
+            "for".into(),
+            "python3".into(),
+            "agent-taint".into(),
+            "curl".into(),
+            "ssh".into(),
+            "ca…".into(),
+            "+%H:%M:%S);".into(),
+            "30".into(),
+            "node.rs".into(),
+            "Interactive".into(),
+            "ldd".into(),
+            "timeout".into(),
+            "remote-run.sh".into(),
+        ]);
+        pol.allowed_hosts.extend([
+            "txt".into(),
+            "portal.example.org.example.org".into(),
+            "metrics.acme.internal".into(),
+        ]);
+        pol.repo_profiles.insert(
+            home.clone(),
+            crate::policy::RepoProfile {
+                allow_commands: vec!["cd".into(), "sed".into()],
+                ..Default::default()
+            },
+        );
+        pol.repo_profiles.insert(
+            claude_dot,
+            crate::policy::RepoProfile {
+                allow_commands: vec!["python3".into()],
+                ..Default::default()
+            },
+        );
+        pol.repo_profiles.insert(
+            real_proj.clone(),
+            crate::policy::RepoProfile {
+                allow_commands: vec!["python3".into(), "remote-run.sh".into()],
+                allowed_hosts: vec!["txt".into(), "api.acme.internal".into()],
+                ..Default::default()
+            },
+        );
+
+        let removed = sanitize_polluted_policy(&mut pol);
+        assert!(removed >= 14, "expected polluted entries to be scrubbed, got {removed}");
+        assert!(!pol.repo_profiles.contains_key(&home));
+        assert!(pol.repo_profiles.contains_key(&real_proj));
+        assert_eq!(
+            pol.repo_profiles[&real_proj].allow_commands,
+            vec!["remote-run.sh"]
+        );
+        assert_eq!(
+            pol.repo_profiles[&real_proj].allowed_hosts,
+            vec!["api.acme.internal"]
+        );
+        for bad in [
+            "cd",
+            "for",
+            "python3",
+            "agent-taint",
+            "curl",
+            "ssh",
+            "ca…",
+            "+%H:%M:%S);",
+            "30",
+            "node.rs",
+            "Interactive",
+        ] {
+            assert!(
+                !pol.allow_commands.iter().any(|c| c == bad),
+                "`{bad}` must be scrubbed from allow_commands"
+            );
+        }
+        assert!(pol.allow_commands.iter().any(|c| c == "ldd"));
+        assert!(pol.allow_commands.iter().any(|c| c == "timeout"));
+        assert!(pol.allow_commands.iter().any(|c| c == "cargo test"));
+        assert!(!pol.allowed_hosts.iter().any(|h| h == "txt"));
+        assert!(
+            !pol.allowed_hosts
+                .iter()
+                .any(|h| h == "portal.example.org.example.org")
+        );
+        assert!(
+            pol.allowed_hosts
+                .iter()
+                .any(|h| h == "metrics.acme.internal")
+        );
     }
 }

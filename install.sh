@@ -21,7 +21,7 @@ Options:
 
 Environment variables:
   INSTALL_DIR   Destination directory (default: $HOME/.local/bin)
-  VERSION       Pin agent-taint release tag (e.g. v0.6.6)
+  VERSION       Pin agent-taint release tag (e.g. v0.9.0)
   GATE_VERSION  Pin agent-gate release tag (e.g. v0.3.5)
 EOF
 }

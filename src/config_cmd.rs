@@ -106,8 +106,18 @@ pub struct CoreConfigView {
     pub egress_backend: String,
     pub trusted_mcp_count: usize,
     pub allowed_hosts_count: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub trusted_hosts_count: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub trusted_github_orgs_count: usize,
     pub allowed_gh_api_count: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub allowed_credential_paths_count: usize,
     pub repo_profiles_count: usize,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,7 +129,13 @@ pub struct WorkspaceConfigView {
     pub deny_network: bool,
     pub project_trusted_mcps: usize,
     pub project_allowed_hosts: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub project_trusted_hosts: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub project_trusted_github_orgs: usize,
     pub project_allowed_gh_api: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub project_allowed_credential_paths: usize,
 }
 
 fn shorten_home(path: &str) -> String {
@@ -188,11 +204,15 @@ fn describe_egress_backend() -> String {
 
 fn mode_description(mode: PolicyMode) -> &'static str {
     match mode {
-        PolicyMode::Taintd => "Full control (recommended): agent-taint decides every tool call instead of the harness Ask/Auto setting; strict only after untrusted input",
-        PolicyMode::Enforce => "Block after untrusted input: normal harness permissions until the session reads untrusted content, then risky actions are blocked",
-        PolicyMode::Confirm => "Ask after untrusted input: like enforce, but asks for confirmation instead of blocking",
-        PolicyMode::Guard => "Always strict: no taint tracking; risky actions are blocked on every call, even in a clean session",
-        PolicyMode::Audit => "Log only: records what would be blocked, never blocks",
+        PolicyMode::Audit => "0. Observe & Learn: records what would be blocked, never blocks",
+        PolicyMode::Relaxed => "1. Laptop Daily Driver: full permission authority, integrity-only clean supervise, trusts CVE/docs & workspace org",
+        PolicyMode::Standard => "2. Team Default: full permission authority, prompts & saves unfamiliar hosts/MCPs once, trusts org members",
+        PolicyMode::Strict => "3. Headless Bots / CI: strict shell + auto-sandbox when tainted, converts interactive Ask to DENY",
+        PolicyMode::Lockdown => "4. Zero-Trust Code Audit: turn-0 strict containment even in clean sessions",
+        PolicyMode::Taintd => "Full control (legacy alias for `standard`): agent-taint decides every tool call; strict after untrusted input",
+        PolicyMode::Enforce => "Block after untrusted input (legacy alias for `strict`)",
+        PolicyMode::Confirm => "Ask after untrusted input (legacy alias for `relaxed`)",
+        PolicyMode::Guard => "Always strict (legacy alias for `lockdown`): risky actions blocked on every call",
     }
 }
 
@@ -209,20 +229,24 @@ fn parse_bool_toggle(raw: &str, current: bool) -> Result<bool> {
 
 fn parse_mode_value(raw: &str, current: PolicyMode) -> Result<PolicyMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "audit" | "a" | "0" => Ok(PolicyMode::Audit),
+        "relaxed" | "r" | "1" => Ok(PolicyMode::Relaxed),
+        "standard" | "s" | "2" => Ok(PolicyMode::Standard),
+        "strict" | "3" => Ok(PolicyMode::Strict),
+        "lockdown" | "l" | "4" => Ok(PolicyMode::Lockdown),
         "taintd" | "t" => Ok(PolicyMode::Taintd),
         "enforce" | "e" => Ok(PolicyMode::Enforce),
         "confirm" | "c" => Ok(PolicyMode::Confirm),
         "guard" | "g" => Ok(PolicyMode::Guard),
-        "audit" | "a" => Ok(PolicyMode::Audit),
         "toggle" | "cycle" | "next" => Ok(match current {
-            PolicyMode::Taintd => PolicyMode::Enforce,
-            PolicyMode::Enforce => PolicyMode::Confirm,
-            PolicyMode::Confirm => PolicyMode::Guard,
-            PolicyMode::Guard => PolicyMode::Audit,
-            PolicyMode::Audit => PolicyMode::Taintd,
+            PolicyMode::Audit => PolicyMode::Relaxed,
+            PolicyMode::Relaxed | PolicyMode::Confirm => PolicyMode::Standard,
+            PolicyMode::Standard | PolicyMode::Taintd => PolicyMode::Strict,
+            PolicyMode::Strict | PolicyMode::Enforce => PolicyMode::Lockdown,
+            PolicyMode::Lockdown | PolicyMode::Guard => PolicyMode::Audit,
         }),
         other => bail!(
-            "expected `taintd`, `enforce`, `confirm`, `guard`, `audit`, or `cycle` (got `{other}`)"
+            "expected `audit`, `relaxed`, `standard`, `strict`, `lockdown` (or legacy `taintd`/`enforce`/`confirm`/`guard`, or `cycle`; got `{other}`)"
         ),
     }
 }
@@ -284,7 +308,12 @@ pub fn build_core_config_view(
             deny_network: prof.is_some_and(|p| p.deny_network),
             project_trusted_mcps: prof.map(|p| p.trusted_mcp_prefixes.len()).unwrap_or(0),
             project_allowed_hosts: prof.map(|p| p.allowed_hosts.len()).unwrap_or(0),
+            project_trusted_hosts: prof.map(|p| p.trusted_hosts.len()).unwrap_or(0),
+            project_trusted_github_orgs: prof.map(|p| p.trusted_github_orgs.len()).unwrap_or(0),
             project_allowed_gh_api: prof.map(|p| p.allowed_gh_api_prefixes.len()).unwrap_or(0),
+            project_allowed_credential_paths: prof
+                .map(|p| p.allowed_credential_paths.len())
+                .unwrap_or(0),
         }
     });
 
@@ -313,7 +342,10 @@ pub fn build_core_config_view(
         egress_backend,
         trusted_mcp_count: eff_pol.trusted_mcp_prefixes.len(),
         allowed_hosts_count: eff_pol.allowed_hosts.len(),
+        trusted_hosts_count: eff_pol.trusted_hosts.len(),
+        trusted_github_orgs_count: eff_pol.trusted_github_orgs.len(),
         allowed_gh_api_count: eff_pol.allowed_gh_api_prefixes.len(),
+        allowed_credential_paths_count: eff_pol.allowed_credential_paths.len(),
         repo_profiles_count: eff_pol.repo_profiles.len(),
     };
 
@@ -366,8 +398,8 @@ pub fn format_core_config(view: &CoreConfigView, eff_pol: &Policy, st: Style) ->
     let fmt_mode = |m: &str| -> String {
         let padded = format!("{m:<9}");
         match m {
-            "enforce" => st.green(&padded),
-            "guard" => st.cyan(&padded),
+            "relaxed" | "standard" | "taintd" | "enforce" => st.green(&padded),
+            "strict" | "lockdown" | "guard" => st.cyan(&padded),
             "confirm" | "audit" => st.yellow(&padded),
             _ => padded,
         }
@@ -442,7 +474,7 @@ pub fn format_core_config(view: &CoreConfigView, eff_pol: &Policy, st: Style) ->
         st.cyan("[5]"),
         key_col("ask-on-git-push"),
         fmt_bool(view.ask_on_git_push, None),
-        st.dim("Prompt instead of hard-deny on git push / gh pr|issue"),
+        st.dim("Prompt on git push / gh pr (off = allow without prompting on interactive machines)"),
         floor_note(view.ask_on_git_push, view.local_ask_on_git_push)
     );
     let _ = writeln!(
@@ -538,7 +570,7 @@ pub fn format_core_config(view: &CoreConfigView, eff_pol: &Policy, st: Style) ->
     );
 
     let _ = writeln!(out, "{}", st.section("Allowlists Summary"));
-    let (proj_mcp, proj_hosts, proj_gh) = view
+    let (proj_mcp, proj_hosts, proj_gh, proj_sec) = view
         .workspace
         .as_ref()
         .map(|w| {
@@ -546,9 +578,10 @@ pub fn format_core_config(view: &CoreConfigView, eff_pol: &Policy, st: Style) ->
                 w.project_trusted_mcps,
                 w.project_allowed_hosts,
                 w.project_allowed_gh_api,
+                w.project_allowed_credential_paths,
             )
         })
-        .unwrap_or((0, 0, 0));
+        .unwrap_or((0, 0, 0, 0));
     let _ = writeln!(
         out,
         "  {}   {} global · {} workspace{}",
@@ -573,6 +606,46 @@ pub fn format_core_config(view: &CoreConfigView, eff_pol: &Policy, st: Style) ->
         proj_gh,
         st.dim(&format_preview_list(&eff_pol.allowed_gh_api_prefixes, 3))
     );
+        if view.trusted_hosts_count > 0 {
+            let proj_th = view
+                .workspace
+                .as_ref()
+                .map(|w| w.project_trusted_hosts)
+                .unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "  {}   {} global · {} workspace{}",
+                st.dim("Trusted hosts:"),
+                st.bold(&view.trusted_hosts_count.to_string()),
+                proj_th,
+                st.dim(&format_preview_list(&eff_pol.trusted_hosts, 4))
+            );
+        }
+        if view.trusted_github_orgs_count > 0 {
+            let proj_to = view
+                .workspace
+                .as_ref()
+                .map(|w| w.project_trusted_github_orgs)
+                .unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "  {}   {} global · {} workspace{}",
+                st.dim("Trusted orgs: "),
+                st.bold(&view.trusted_github_orgs_count.to_string()),
+                proj_to,
+                st.dim(&format_preview_list(&eff_pol.trusted_github_orgs, 4))
+            );
+        }
+    if view.allowed_credential_paths_count > 0 || proj_sec > 0 {
+        let _ = writeln!(
+            out,
+            "  {}   {} global · {} workspace{}",
+            st.dim("Secret exempt:"),
+            st.bold(&view.allowed_credential_paths_count.to_string()),
+            proj_sec,
+            st.dim(&format_preview_list(&eff_pol.allowed_credential_paths, 3))
+        );
+    }
     let _ = writeln!(
         out,
         "  {}   {} configured\n",
@@ -600,7 +673,11 @@ pub fn apply_config_mutation(
         ConfigKey::Mode => {
             let next = parse_mode_value(value_or_toggle, pol.effective_mode())?;
             let changed = pol.effective_mode() != next || pol.mode != Some(next);
-            pol.set_mode(next);
+            if next.is_v07_tier() {
+                pol.set_mode_with_defaults(next);
+            } else {
+                pol.set_mode(next);
+            }
             Ok((changed, next.as_str().to_string()))
         }
         ConfigKey::AutoSandbox => {
@@ -764,7 +841,15 @@ pub fn run_interactive_config_with_io<R: BufRead, W: Write>(
         if rest.is_none()
             && matches!(
                 first.to_ascii_lowercase().as_str(),
-                "enforce" | "confirm" | "guard" | "audit"
+                "audit"
+                    | "relaxed"
+                    | "standard"
+                    | "strict"
+                    | "lockdown"
+                    | "taintd"
+                    | "enforce"
+                    | "confirm"
+                    | "guard"
             )
         {
             let val = apply_config_mutation(policy_path, project_scope, ConfigKey::Mode, first)?;
@@ -786,11 +871,12 @@ pub fn run_interactive_config_with_io<R: BufRead, W: Write>(
         } else if key == ConfigKey::Mode {
             write!(
                 writer,
-                "  Mode — {} / {} / {} / {} (Enter to cycle from `{}`): ",
-                st.green("[e]nforce"),
-                st.yellow("[c]onfirm"),
-                st.cyan("[g]uard"),
+                "  Strictness — {} / {} / {} / {} / {} (Enter to cycle from `{}`): ",
                 st.yellow("[a]udit"),
+                st.green("[r]elaxed"),
+                st.green("[s]tandard"),
+                st.cyan("strict [3]"),
+                st.cyan("[l]ockdown"),
                 view.mode
             )?;
             writer.flush()?;
@@ -878,7 +964,7 @@ mod tests {
         assert!(view.strict_shell);
         assert!(view.runtime_supervise);
         assert!(!view.local_taint_all_mcp);
-        assert!(view.taint_all_mcp);
+        assert!(!view.taint_all_mcp);
 
         let ws = view.workspace.as_ref().unwrap();
         assert_eq!(ws.strict_shell_override, Some(false));
@@ -895,7 +981,7 @@ mod tests {
         let formatted = format_core_config(&view, &eff_pol, Style::plain());
         assert!(formatted.contains("Core Configuration"));
         assert!(formatted.contains("[2] auto-sandbox"));
-        assert!(formatted.contains("(enforced by fleet floor)"));
+        assert!(!formatted.contains("(enforced by fleet floor)"));
         assert!(formatted.contains("Workspace Overrides"));
 
         let _ = fs::remove_dir_all(&dir);

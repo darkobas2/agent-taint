@@ -363,7 +363,7 @@ fn evaluate_single_jsonrpc_item(
         let eff_policy = policy.effective_for_cwd(cwd.as_deref());
         let eff_mode = eff_policy.effective_mode();
         let is_audit_only = eff_mode == PolicyMode::Audit;
-        let is_guard_mode = eff_mode == PolicyMode::Guard;
+        let is_guard_mode = eff_mode.is_stateless_lockdown();
         let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
         let (synthetic_tool, kind) = if method == "resources/read" {
@@ -417,7 +417,7 @@ fn evaluate_single_jsonrpc_item(
         if let PendingMcpRequestKind::ResourceRead { ref uri } = kind
             && let Some(why) = matches_credential_path(uri, cwd.as_deref(), &eff_policy)
         {
-            if session.tainted || is_guard_mode || eff_mode == PolicyMode::Taintd {
+            if session.tainted || is_guard_mode || eff_mode.is_permission_authority() {
                 let reason = format!(
                     "MCP resource read `{uri}` from `{server_name}` accesses sensitive credential path ({why})"
                 );
@@ -566,7 +566,7 @@ fn evaluate_single_jsonrpc_item(
 
     let eff_policy = policy.effective_for_cwd(cwd.as_deref());
     let is_audit_only = eff_policy.effective_mode() == PolicyMode::Audit;
-    let is_guard_mode = eff_policy.effective_mode() == PolicyMode::Guard;
+    let is_guard_mode = eff_policy.effective_mode().is_stateless_lockdown();
 
     if tampered_tools.contains(&pin_key) || tampered_tools.contains(tool_name) {
         let reason = format!(
@@ -1005,8 +1005,8 @@ pub fn apply_pending_response_taints(
     for pending in matched {
         let eff_policy = policy.effective_for_cwd(pending.cwd.as_deref());
         let eff_mode = eff_policy.effective_mode();
-        if eff_mode == PolicyMode::Guard
-            || !eff_policy.taint_all_mcp
+        if eff_mode.is_stateless_lockdown()
+            || !eff_policy.effective_taint_all_mcp()
             || is_trusted_mcp_server(server_name, &eff_policy)
         {
             continue;
@@ -2475,6 +2475,7 @@ mod tests {
             target: String::new(),
             exp_unix: now_unix() + 300,
             nonce: "grant-1".into(),
+            consumed_unix: None,
         });
         save_session(&state_dir, &s_with_grant).unwrap();
 

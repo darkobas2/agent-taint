@@ -18,6 +18,9 @@ const RECENT_DENY_SECS: u64 = 10 * 60;
 pub struct Snapshot {
     pub mode: String,
     pub tainted: bool,
+    pub watching: bool,
+    pub active_injection: bool,
+    pub quarantined_count: usize,
     pub taint_tool: Option<String>,
     pub secrets: bool,
     pub secret_detail: Option<String>,
@@ -56,11 +59,16 @@ pub fn snapshot(state_dir: &Path, policy_path: &Path, session_id: &str, cwd: Opt
     let mode = load_policy_for_context(policy_path, cwd, None, state.managed_zone)
         .map(|r| r.policy.effective_mode().as_str().to_string())
         .unwrap_or_else(|_| "policy-error".to_string());
-    let since = now_unix().saturating_sub(RECENT_DENY_SECS);
+    let since = now_unix()
+        .saturating_sub(RECENT_DENY_SECS)
+        .max(crate::state::last_cleared_unix(state_dir, session_id));
     let recent = session_denies(&audit_log_path(state_dir), session_id, since);
     Snapshot {
         mode,
         tainted: state.tainted,
+        watching: state.watching,
+        active_injection: state.active_injection,
+        quarantined_count: state.quarantined_hosts.len(),
         taint_tool: state.taint_events.first().map(|e| e.tool.clone()),
         secrets: state.secrets_accessed,
         secret_detail: state
@@ -262,10 +270,18 @@ pub fn render(s: &Snapshot, color: bool) -> String {
         }
     };
     let mut parts = vec![format!("🛡 {}", s.mode)];
-    if s.mode == "guard" || s.mode == "audit" {
+    if matches!(s.mode.as_str(), "guard" | "lockdown" | "audit") {
     } else if s.tainted {
         let via = s.taint_tool.as_deref().map(|t| format!(" via {t}")).unwrap_or_default();
-        parts.push(paint("31", &format!("● tainted{via}")));
+        let bang = if s.active_injection { "!" } else { "" };
+        parts.push(paint("31", &format!("● tainted{bang}{via}")));
+    } else if s.watching {
+        let q = if s.quarantined_count > 0 {
+            format!(" ({} quarantined)", s.quarantined_count)
+        } else {
+            String::new()
+        };
+        parts.push(paint("36", &format!("◐ watching{q}")));
     } else {
         parts.push(paint("32", "● clean"));
     }
@@ -300,6 +316,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(render(&s, false), "🛡 taintd · ● clean");
+        s.watching = true;
+        s.quarantined_count = 2;
+        assert_eq!(render(&s, false), "🛡 taintd · ◐ watching (2 quarantined)");
+        s.watching = false;
+        s.quarantined_count = 0;
         s.tainted = true;
         s.taint_tool = Some("WebFetch".into());
         s.secrets = true;

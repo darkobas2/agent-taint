@@ -852,6 +852,7 @@ pub fn build_claude_managed_settings(strict: bool) -> Value {
     let strict_flag = if strict { " --strict" } else { "" };
     let pre_cmd = claude_pre_command(&bin, strict_flag);
     let post_cmd = format!("{bin} hook claude post");
+    let prompt_cmd = format!("{bin} hook claude prompt");
     let start_cmd = format!("{bin} review --nudge");
     json!({
         "allowManagedHooksOnly": true,
@@ -861,6 +862,14 @@ pub fn build_claude_managed_settings(strict: bool) -> Value {
                     "matcher": "",
                     "hooks": [
                         { "type": "command", "command": start_cmd }
+                    ]
+                }
+            ],
+            "UserPromptSubmit": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        { "type": "command", "command": prompt_cmd }
                     ]
                 }
             ],
@@ -900,6 +909,7 @@ pub fn install_system_managed(
             let strict_flag = if strict { " --strict" } else { "" };
             let pre_cmd = claude_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook claude post");
+            let prompt_cmd = format!("{bin} hook claude prompt");
             let start_cmd = format!("{bin} review --nudge");
             let obj = doc
                 .as_object_mut()
@@ -911,6 +921,7 @@ pub fn install_system_managed(
                 .as_object_mut()
                 .context("hooks must be a JSON object")?;
             ensure_claude_event(hooks, "SessionStart", &start_cmd)?;
+            ensure_claude_event(hooks, "UserPromptSubmit", &prompt_cmd)?;
             ensure_claude_event(hooks, "PreToolUse", &pre_cmd)?;
             ensure_claude_event(hooks, "PostToolUse", &post_cmd)?;
             serde_json::to_vec_pretty(&doc)?
@@ -928,8 +939,10 @@ pub fn install_system_managed(
                 .context("hooks must be a JSON object")?;
             let bin = resolve_hook_binary_shell(true);
             let strict_flag = if strict { " --strict" } else { "" };
+            let prompt_cmd = format!("{bin} hook cursor prompt");
             let pre_cmd = format!("{bin} hook cursor pre{strict_flag}");
             let post_cmd = format!("{bin} hook cursor post");
+            ensure_cursor_event(hooks, "beforeSubmitPrompt", &prompt_cmd, false)?;
             ensure_cursor_event(hooks, "preToolUse", &pre_cmd, true)?;
             ensure_cursor_event(hooks, "postToolUse", &post_cmd, false)?;
             serde_json::to_vec_pretty(&doc)?
@@ -938,11 +951,13 @@ pub fn install_system_managed(
             let _ = read_existing_json_or_default(&target, || json!({ "version": 1 }))?;
             let bin = resolve_hook_binary_shell(true);
             let strict_flag = if strict { " --strict" } else { "" };
+            let prompt_cmd = format!("{bin} hook vscode prompt");
             let pre_cmd = vscode_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook vscode post");
             let doc = json!({
                 "version": 1,
                 "hooks": {
+                    "userPromptSubmitted": [{ "type": "command", "bash": prompt_cmd, "timeoutSec": 10 }],
                     "preToolUse": [{ "type": "command", "bash": pre_cmd, "timeoutSec": 10 }],
                     "postToolUse": [{ "type": "command", "bash": post_cmd, "timeoutSec": 10 }]
                 }
@@ -1065,6 +1080,7 @@ fn install_single_harness_in_home(
             let bin = resolve_hook_binary_shell(false);
             let pre_cmd = claude_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook claude post");
+            let prompt_cmd = format!("{bin} hook claude prompt");
             let start_cmd = format!("{bin} review --nudge");
 
             let hooks = doc
@@ -1076,6 +1092,7 @@ fn install_single_harness_in_home(
                 .context("hooks must be a JSON object")?;
 
             let added_start = ensure_claude_event(hooks, "SessionStart", &start_cmd)?;
+            let added_prompt = ensure_claude_event(hooks, "UserPromptSubmit", &prompt_cmd)?;
             let added_pre = ensure_claude_event(hooks, "PreToolUse", &pre_cmd)?;
             let added_post = ensure_claude_event(hooks, "PostToolUse", &post_cmd)?;
             let statusline_cmd = format!("{bin} statusline");
@@ -1086,7 +1103,7 @@ fn install_single_harness_in_home(
                 );
             }
 
-            if added_start || added_pre || added_post || statusline == Some(true) {
+            if added_start || added_prompt || added_pre || added_post || statusline == Some(true) {
                 write_config_atomic(&settings_path, serde_json::to_vec_pretty(&doc)?, false)?;
                 println!(
                     "Installed Claude Code SessionStart + PreToolUse + PostToolUse hooks in {}",
@@ -1121,6 +1138,7 @@ fn install_single_harness_in_home(
             let bin = resolve_hook_binary_shell(false);
             let pre_cmd = agy_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook agy post");
+            let prompt_cmd = format!("{bin} hook agy prompt");
             let start_cmd = format!("{bin} review --nudge");
 
             let plugin_json = json!({
@@ -1133,6 +1151,13 @@ fn install_single_harness_in_home(
                         {
                             "type": "command",
                             "command": start_cmd,
+                            "timeout": 5
+                        }
+                    ],
+                    "UserPromptSubmit": [
+                        {
+                            "type": "command",
+                            "command": prompt_cmd,
                             "timeout": 5
                         }
                     ],
@@ -1238,7 +1263,7 @@ export default {{
   setup(ctx: any) {{
     const directory = resolveCwd(ctx);
 
-    const runHook = (phase: "pre" | "post", payload: Record<string, unknown>) => {{
+    const runHook = (phase: "pre" | "post" | "prompt", payload: Record<string, unknown>) => {{
       const args = ["hook", "opencode", phase];
       if (phase === "pre" && {strict}) {{
         args.push("--strict");
@@ -1256,6 +1281,13 @@ export default {{
         throw new Error(msg || `Blocked by agent-taint (exit ${{res.status}})`);
       }}
     }};
+
+    ctx.chat?.hook?.("message", (event: any, output?: any) => {{
+      runHook("prompt", {{
+        sessionID: event?.sessionID ?? event?.sessionId,
+        prompt: output?.message?.content ?? event?.prompt ?? event?.text ?? "",
+      }});
+    }});
 
     ctx.tool.hook("execute.before", (event: any, output?: any) => {{
       runHook("pre", {{
@@ -1301,10 +1333,12 @@ export default {{
             let bin = resolve_hook_binary_shell(false);
             let pre_cmd = format!("{bin} hook cursor pre{strict_flag}");
             let post_cmd = format!("{bin} hook cursor post");
+            let prompt_cmd = format!("{bin} hook cursor prompt");
 
+            let added_prompt = ensure_cursor_event(hooks, "beforeSubmitPrompt", &prompt_cmd, false)?;
             let added_pre = ensure_cursor_event(hooks, "preToolUse", &pre_cmd, true)?;
             let added_post = ensure_cursor_event(hooks, "postToolUse", &post_cmd, false)?;
-            if added_pre || added_post {
+            if added_prompt || added_pre || added_post {
                 write_config_atomic(&hooks_path, serde_json::to_vec_pretty(&doc)?, false)?;
                 println!(
                     "Installed Cursor preToolUse (failClosed) + postToolUse hooks in {}",
@@ -1325,9 +1359,17 @@ export default {{
             let bin = resolve_hook_binary_shell(false);
             let pre_cmd = vscode_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook vscode post");
+            let prompt_cmd = format!("{bin} hook vscode prompt");
             let doc = json!({
                 "version": 1,
                 "hooks": {
+                    "userPromptSubmitted": [
+                        {
+                            "type": "command",
+                            "bash": prompt_cmd,
+                            "timeoutSec": 5
+                        }
+                    ],
                     "preToolUse": [
                         {
                             "type": "command",
@@ -1359,6 +1401,7 @@ export default {{
             let bin = resolve_hook_binary_shell(false);
             let pre_cmd = codex_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook codex post");
+            let prompt_cmd = format!("{bin} hook codex prompt");
             let hooks = doc
                 .as_object_mut()
                 .context("~/.codex/hooks.json must be a JSON object")?
@@ -1366,9 +1409,10 @@ export default {{
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .context("hooks must be a JSON object")?;
+            let added_prompt = ensure_claude_event(hooks, "UserPromptSubmit", &prompt_cmd)?;
             let added_pre = ensure_claude_event(hooks, "PreToolUse", &pre_cmd)?;
             let added_post = ensure_claude_event(hooks, "PostToolUse", &post_cmd)?;
-            if added_pre || added_post {
+            if added_prompt || added_pre || added_post {
                 write_config_atomic(&hooks_path, serde_json::to_vec_pretty(&doc)?, false)?;
                 println!(
                     "Installed Codex CLI PreToolUse (fail-closed) + PostToolUse hooks in {}",
@@ -1390,6 +1434,7 @@ export default {{
             let bin = resolve_hook_binary_shell(false);
             let pre_cmd = gemini_pre_command(&bin, strict_flag);
             let post_cmd = format!("{bin} hook gemini post");
+            let prompt_cmd = format!("{bin} hook gemini prompt");
             let hooks = doc
                 .as_object_mut()
                 .context("~/.gemini/settings.json must be a JSON object")?
@@ -1397,9 +1442,10 @@ export default {{
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .context("hooks must be a JSON object")?;
+            let added_prompt = ensure_claude_event(hooks, "BeforeAgent", &prompt_cmd)?;
             let added_pre = ensure_claude_event(hooks, "BeforeTool", &pre_cmd)?;
             let added_post = ensure_claude_event(hooks, "AfterTool", &post_cmd)?;
-            if added_pre || added_post {
+            if added_prompt || added_pre || added_post {
                 write_config_atomic(&settings_path, serde_json::to_vec_pretty(&doc)?, false)?;
                 println!(
                     "Installed Gemini CLI BeforeTool + AfterTool hooks in {}",

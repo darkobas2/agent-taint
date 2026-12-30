@@ -1720,11 +1720,11 @@ mod tests {
 ```permissions
 destinations:
   - alerts.example.com
-  - github.com/ethersphere/bee
+  - github.com/acme-org/bee
 mcps:
   - grafana
 gh_api:
-  - repos/ethersphere/bee/pulls
+  - repos/acme-org/bee/pulls
 ```
 "#,
         );
@@ -1817,7 +1817,7 @@ permissions:
             assert_eq!(
                 evaluate_pre_tool(
                     &tainted,
-                    &bash_inv("gh api repos/ethersphere/bee/pulls", &canon_repo),
+                    &bash_inv("gh api repos/acme-org/bee/pulls", &canon_repo),
                     &policy,
                 )
                 .verdict,

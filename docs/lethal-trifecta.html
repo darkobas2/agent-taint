@@ -455,11 +455,11 @@ bash examples/demo.sh</code></pre>
 agent-taint install          # auto-detects installed harnesses (or: claude | cursor | vscode | agy | opencode | codex | gemini)</code></pre>
 
     <div class="callout info">
-      <strong>Start friction-free:</strong> if you want to see what your workflow hits before turning
-      on hard blocks, switch to audit or confirm mode with <code>agent-taint mode audit</code> or
-      <code>agent-taint mode confirm</code>, run <code>agent-taint review -i</code> to allowlist
-      trusted local MCPs or SSH hosts, or try <code>agent-taint mode taintd</code> (Permission Authority)
-      to unify noisy harness permission prompts under one policy.
+      <strong>Start friction-free:</strong> choose a tier on the linear Strictness scale —
+      <code>agent-taint mode audit</code> to observe without blocking,
+      <code>agent-taint mode relaxed</code> for daily-driver laptop work (invisible while clean, auto-discovering
+      your <code>allowed_hosts</code>, <code>~/.ssh/config</code>, Ansible inventories, workspace git orgs, and local MCPs),
+      or <code>agent-taint mode standard</code> for team PR review workflows.
     </div>
 
     <div class="cta-box">

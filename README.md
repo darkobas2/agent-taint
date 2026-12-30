@@ -16,9 +16,15 @@ Try the safe offline demo yourself:
 bash examples/demo.sh
 ```
 
-## How it works
+## How it works (`v0.9.0` Causal Flow IFC)
 
-1. **`PostToolUse` (`post`)** watches for **taint sources**:
+0. **`UserPromptSubmit` (`prompt`)** tracks explicit human intent on interactive workstations (`relaxed`/`standard`):
+   - Authorizes hosts/URLs/paths explicitly typed by the human operator (`trusted_user_*`) for that turn.
+   - Downgrades prior passive external reads (`!active_injection`) to **`◐ watching`** on the next human prompt while keeping every untrusted-introduced domain/URL locked in `quarantined_hosts` / `quarantined_urls` for the entire session. (Headless `strict`/`lockdown`/`non_interactive` bots never downgrade taint from incoming chat prompts.)
+
+1. **`PostToolUse` (`post`)** classifies outputs via **Causal Flow IFC**:
+   - **FIDES typed output declassification**: constrained non-instructional return values (`"reacted"`, `"sent"`, HTTP status codes, numbers, booleans, UUIDs, hashes) auto-declassify with **0 taint**.
+   - **Passive vs. Active Injection (`● tainted!`)**: benign technical docs set passive taint + quarantine unfamiliar external hosts/URLs, whereas structural/steganographic injection signals (override directives, spoofed `</tool_result>`/`<system-reminder>` tags, hidden HTML comments, Unicode tag/bidi/zero-width smuggling, ANSI OSC escapes, exfil stagers) lock sticky `● tainted!` across turns until `agent-taint clear`.
    - Web & browser tools (`WebFetch`, `WebSearch`, `search_web`, `browser_*`, etc.)
    - MCP tools (`mcp__*` / `mcp_*`, configurable via `taint_all_mcp`)
    - Shell commands fetching external data (`curl`, `wget`, `git pull`, `git fetch`, `gh issue/pr view`, `gh api`)
@@ -30,7 +36,7 @@ bash examples/demo.sh
    - **Network egress & obfuscated exec → `DENY`**: blocks `curl`, `wget`, `nc`/`socat`, `ssh`/`scp`/`rsync`, `cargo/npm publish`, `/dev/tcp/`, `base64 -d | sh`, `eval $(...)`, inline `python`/`node` HTTP/socket calls, and side-effecting MCP/web tools.
    - **Persistence / agent config writes → `DENY`**: blocks edits to `~/.bashrc`, `~/.zshrc`, `~/.claude/`, `~/.codex/`, `~/.gemini/`, `~/.config/opencode/`, `authorized_keys`, `crontab`.
    - **Subagent laundering guard → `ASK`**: requires confirmation before spawning subagents (`Agent`, `invoke_subagent`, `Task`, `swarm`, `run_workflow`) from a tainted session.
-   - **`git push` / `gh pr|issue` → `ASK`** (`ask_on_git_push: true` by default): prompts for confirmation in Antigravity (`force_ask`) or blocks until cleared in Claude Code / OpenCode.
+   - **`git push` / `gh pr|issue` → `ASK`** (`ask_on_git_push: true` by default; setting `false` turns off confirmation prompts on interactive endpoints, while `non_interactive: true` headless bots hard-deny; explicit `allow_commands` entries override `ask_commands`).
    - **Strict mode (`--strict`)**: downgrades *all* shell execution in a tainted session to `force_ask` (Antigravity) or `deny` (Claude Code / OpenCode).
    - **Self-protection, in every session (tainted or not):** writes to agent-taint's own state, log, policy and binary, to agent-gate's config, and to harness hook/settings files, plus `agent-taint clear`/`mode`/allowlist changes, `agent-gate approve`/`install` and `cargo (un)install` of either tool, ask for confirmation (tainted sessions deny the file writes outright). A clean agent can't switch the guard off before it reads something untrusted. A corrupt or unreadable session file loads as tainted.
    - **Fails closed (Claude Code):** the installed `PreToolUse` hook turns any failure (binary missing, crash) into a block; `agent-taint install claude` upgrades an older hook in place. OpenCode's plugin already blocks on failure.
@@ -97,13 +103,17 @@ agent-taint discover --json   # structured JSON output for MDM / fleet inventory
 # Optionally trust discovered local MCPs and/or explicit SSH hosts
 agent-taint discover --apply-local-mcp --apply-ssh
 
-# 2. Switch enforcement mode (`taintd`, `enforce`, `confirm`, `guard`, or `audit`)
-agent-taint mode audit      # learn mode — log without blocking
+# 2. Switch Strictness tier (`audit`, `relaxed`, `standard`, `strict`, or `lockdown`; legacy aliases `taintd|enforce|confirm|guard` remain supported)
+agent-taint mode audit      # 0. Observe & Learn — log without blocking
 agent-taint review          # shows which MCPs/hosts/gh-api prefixes your workflow hit
-agent-taint mode taintd     # full permission authority — overrides harness Allow-All/Auto/Ask modes (respects plan mode)
-agent-taint mode enforce    # session taint tracking + hard blocking (default)
-agent-taint mode confirm    # session taint tracking + inline Ask for egress/web/MCP/credentials
-agent-taint mode guard      # stateless per-call blocking (no session tainting)
+agent-taint mode relaxed    # 1. Laptop Daily Driver — invisible while clean; auto-discovers allowed_hosts, ~/.ssh/config, Ansible inventories, git orgs & local MCPs; upfront [Yes/No] override when tainted
+agent-taint mode standard   # 2. Team Default — invisible while clean (SecretsOnly gates unknown egress); auto-discovery + tainted git push prompt
+agent-taint mode strict     # 3. Headless Bots / CI — strict_shell + non_interactive + auto_sandbox_on_taint
+agent-taint mode lockdown   # 4. Zero-Trust Code Audit — turn-0 stateless strict containment
+
+# Trust non-tainting documentation hosts or GitHub/GitLab orgs
+agent-taint trust-host add docs.internal.example
+agent-taint trust-org add my-org
 ```
 
 ## Managing session taint & allowlists
@@ -138,9 +148,14 @@ agent-taint untrusted-repo add /path/to/cloned-repo
 agent-taint untrusted-repo list
 
 # Or define a per-project capability profile (stored in ~/.config/agent-taint/policy.json, never in the repo)
-agent-taint repo-profile set ~/work/infra --allow-gh-api repos/myorg/ --allow-host 10.0.0.10
+agent-taint repo-profile set ~/work/infra --allow-gh-api repos/myorg/ --allow-host 10.0.0.10 --allow-secret "config/*.key"
 agent-taint repo-profile set /tmp/stranger-repo --untrusted --deny-network --strict-shell true
 agent-taint repo-profile list
+
+# Exempt narrow non-sensitive false-positive credential paths/globs (project-scoped by default, or --global; never exempts host SSH/AWS/GPG/vault keys)
+agent-taint allow-secret add "config/public.key"
+agent-taint allow-secret add ".env.ci"
+agent-taint allow-secret list
 
 # Strict allowlist mode (`strict_shell: true`): only read-only `allow_commands` pass without confirmation
 agent-taint allow-cmd add "kubectl get"

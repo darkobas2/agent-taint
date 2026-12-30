@@ -7,11 +7,13 @@ mod doctor;
 mod ebpf;
 mod explain;
 mod gate_grants;
+mod git_index;
 mod grants;
 mod hooks;
 mod install;
 mod mcp_proxy;
 mod policy;
+mod provenance;
 mod proxy;
 mod sandbox;
 mod state;
@@ -20,6 +22,8 @@ mod supervise;
 mod sync;
 mod ui;
 mod wag;
+#[cfg(test)]
+mod detection_benchmark_tests;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -167,7 +171,19 @@ enum Cmd {
         #[command(subcommand)]
         action: AllowHostAction,
     },
-    /// Manage read-only `gh api` endpoint prefixes allowed when tainted (e.g. `repos/ethersphere/`)
+    /// Manage trusted remote hosts whose documentation/API responses do not taint sessions (and are egress-allowed)
+    #[command(name = "trust-host")]
+    TrustHost {
+        #[command(subcommand)]
+        action: TrustHostAction,
+    },
+    /// Manage trusted GitHub/GitLab orgs whose repositories, member PRs, and CI checks do not taint sessions
+    #[command(name = "trust-org")]
+    TrustOrg {
+        #[command(subcommand)]
+        action: TrustOrgAction,
+    },
+    /// Manage read-only `gh api` endpoint prefixes allowed when tainted (e.g. `repos/acme-org/`)
     AllowGhApi {
         #[command(subcommand)]
         action: AllowGhApiAction,
@@ -177,6 +193,12 @@ enum Cmd {
     AllowCommand {
         #[command(subcommand)]
         action: AllowCmdAction,
+    },
+    /// Exempt non-sensitive false-positive file paths/globs from credential detection (never exempts host SSH/AWS/GPG/vault keys)
+    #[command(name = "allow-secret", visible_alias = "exempt-secret")]
+    AllowSecret {
+        #[command(subcommand)]
+        action: AllowSecretAction,
     },
     /// Run a command inside an OS-level bubblewrap (`bwrap`) sandbox (no network, credentials hidden, secret env scrubbed)
     Sandbox {
@@ -371,7 +393,7 @@ enum Cmd {
         #[arg(long)]
         project: Option<PathBuf>,
     },
-    /// Switch enforcement mode (taintd, enforce, confirm, guard, audit) in policy.json
+    /// Switch strictness mode (audit, relaxed, standard, strict, lockdown) in policy.json
     Mode {
         #[arg(value_enum)]
         mode: RunMode,
@@ -643,12 +665,21 @@ enum RepoProfileAction {
         /// Allow destination host(s) only inside this repo (repeatable)
         #[arg(long = "allow-host")]
         allow_hosts: Vec<String>,
+        /// Trust remote source host(s) only inside this repo so reads do not taint (repeatable)
+        #[arg(long = "trust-host")]
+        trust_hosts: Vec<String>,
+        /// Trust GitHub/GitLab org(s) only inside this repo (repeatable)
+        #[arg(long = "trust-org")]
+        trust_orgs: Vec<String>,
         /// Allow read-only `gh api` prefix(es) only inside this repo (repeatable)
         #[arg(long = "allow-gh-api")]
         allow_gh_api: Vec<String>,
         /// Trust MCP server prefix(es) only inside this repo (repeatable)
         #[arg(long = "trust-mcp")]
         trust_mcp: Vec<String>,
+        /// Exempt false-positive credential path/glob(s) only inside this repo (repeatable)
+        #[arg(long = "allow-secret")]
+        allow_secrets: Vec<String>,
     },
     /// Remove a per-repo capability profile
     Remove {
@@ -712,6 +743,58 @@ enum AllowHostAction {
 }
 
 #[derive(Subcommand)]
+enum TrustHostAction {
+    /// Trust a remote host so reads do not taint sessions and egress is allowed (scopes to current project by default; pass --global for all projects)
+    Add {
+        host: String,
+        /// Apply globally instead of scoping to the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly scope to a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Remove a trusted source host (from current project by default, or --global)
+    Remove {
+        host: String,
+        /// Remove from global policy instead of the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly target a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// List configured trusted source hosts (global + current project + built-in CVE registries)
+    List,
+}
+
+#[derive(Subcommand)]
+enum TrustOrgAction {
+    /// Trust a GitHub/GitLab org or user so repo reads & member PRs do not taint sessions (scopes to current project by default; pass --global for all projects)
+    Add {
+        org: String,
+        /// Apply globally instead of scoping to the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly scope to a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Remove a trusted GitHub/GitLab org (from current project by default, or --global)
+    Remove {
+        org: String,
+        /// Remove from global policy instead of the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly target a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// List configured trusted GitHub/GitLab orgs (global + current project)
+    List,
+}
+
+#[derive(Subcommand)]
 enum AllowGhApiAction {
     /// Allow read-only `gh api` GETs matching an endpoint prefix (scopes to current project/repo by default; pass --global for all projects)
     Add {
@@ -764,6 +847,32 @@ enum AllowCmdAction {
 }
 
 #[derive(Subcommand)]
+enum AllowSecretAction {
+    /// Exempt a false-positive path, subpath, or glob from credential detection (scopes to current project/repo by default; pass --global for all projects)
+    Add {
+        pattern: String,
+        /// Apply globally instead of scoping to the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly scope to a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Remove an exempted credential path/glob (from current project by default, or --global)
+    Remove {
+        pattern: String,
+        /// Remove from global policy instead of the current project
+        #[arg(long, short = 'g')]
+        global: bool,
+        /// Explicitly target a specific project directory
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// List configured `allowed_credential_paths` exemptions (global + current project)
+    List,
+}
+
+#[derive(Subcommand)]
 enum EbpfAction {
     /// Probe cgroup v2 mount, writable cgroup parent, and CAP_BPF/CAP_NET_ADMIN capabilities
     Check {
@@ -808,16 +917,24 @@ enum WagAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunMode {
-    /// Full control (recommended): agent-taint decides every tool call instead of the harness Ask/Auto setting; strict only after untrusted input
-    Taintd,
-    /// Block after untrusted input: normal harness permissions until the session reads untrusted content, then risky actions are blocked
-    Enforce,
-    /// Ask after untrusted input: like enforce, but asks for confirmation instead of blocking
-    Confirm,
-    /// Always strict: no taint tracking; risky actions are blocked on every call, even in a clean session
-    Guard,
-    /// Log only: records what would be blocked, never blocks
+    /// 0. Observe & Learn: records what would be blocked, never blocks
     Audit,
+    /// 1. Laptop Daily Driver: full permission authority, integrity-only clean supervise, trusts CVE/docs & workspace org
+    Relaxed,
+    /// 2. Team Default (recommended): full permission authority, prompts & saves unfamiliar hosts/MCPs once, trusts org members
+    Standard,
+    /// 3. Headless Bots / CI: strict shell + auto-sandbox when tainted, converts interactive Ask to DENY
+    Strict,
+    /// 4. Zero-Trust Code Audit: turn-0 strict containment even in clean sessions
+    Lockdown,
+    /// Legacy alias for `standard`
+    Taintd,
+    /// Legacy alias for `strict`
+    Enforce,
+    /// Legacy alias for `relaxed`
+    Confirm,
+    /// Legacy alias for `lockdown`
+    Guard,
 }
 
 fn main() -> ExitCode {
@@ -1085,9 +1202,23 @@ fn real_main() -> Result<ExitCode> {
                     strict_shell,
                     deny_network,
                     allow_hosts,
+                    trust_hosts,
+                    trust_orgs,
                     allow_gh_api,
                     trust_mcp,
+                    allow_secrets,
                 } => {
+                    let mut validated_orgs = Vec::new();
+                    for o in trust_orgs {
+                        let clean = policy::normalize_github_org(&o).map_err(anyhow::Error::msg)?;
+                        validated_orgs.push(clean);
+                    }
+                    let mut validated_secrets = Vec::new();
+                    for s in allow_secrets {
+                        let clean = policy::validate_allowed_credential_path(&s)
+                            .map_err(anyhow::Error::msg)?;
+                        validated_secrets.push(clean);
+                    }
                     let expanded = expand_tilde_pathbuf(&path);
                     let abs = fs::canonicalize(&expanded).unwrap_or(expanded);
                     let key = abs.to_string_lossy().to_string();
@@ -1110,6 +1241,23 @@ fn real_main() -> Result<ExitCode> {
                                 entry.allowed_hosts.push(clean);
                             }
                         }
+                        for h in trust_hosts {
+                            let clean = h.trim().to_ascii_lowercase();
+                            if !clean.is_empty()
+                                && !entry.trusted_hosts.iter().any(|x| x.eq_ignore_ascii_case(&clean))
+                            {
+                                entry.trusted_hosts.push(clean);
+                            }
+                        }
+                        for o in validated_orgs {
+                            if !entry
+                                .trusted_github_orgs
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&o))
+                            {
+                                entry.trusted_github_orgs.push(o);
+                            }
+                        }
                         for p in allow_gh_api {
                             let clean = p.trim().trim_start_matches('/').to_ascii_lowercase();
                             if !clean.is_empty()
@@ -1130,6 +1278,15 @@ fn real_main() -> Result<ExitCode> {
                                     .any(|x| x.eq_ignore_ascii_case(&clean))
                             {
                                 entry.trusted_mcp_prefixes.push(clean);
+                            }
+                        }
+                        for s in validated_secrets {
+                            if !entry
+                                .allowed_credential_paths
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&s))
+                            {
+                                entry.allowed_credential_paths.push(s);
                             }
                         }
                         Ok((true, ()))
@@ -1311,6 +1468,194 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::TrustHost { action } => {
+            let cwd = std::env::current_dir().ok();
+            match action {
+                TrustHostAction::Add {
+                    host,
+                    global,
+                    project,
+                } => {
+                    let clean = host.trim().to_ascii_lowercase();
+                    if clean.is_empty() {
+                        anyhow::bail!("trusted host must not be empty");
+                    }
+                    let (added, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let list = match &scope {
+                            Some(repo) => {
+                                &mut pol
+                                    .repo_profiles
+                                    .entry(repo.clone())
+                                    .or_default()
+                                    .trusted_hosts
+                            }
+                            None => &mut pol.trusted_hosts,
+                        };
+                        if !list.iter().any(|h| h.eq_ignore_ascii_case(&clean)) {
+                            list.push(clean.clone());
+                            Ok((true, (true, scope)))
+                        } else {
+                            Ok((false, (false, scope)))
+                        }
+                    })?;
+                    print_scoped_add(
+                        "Trusted source host",
+                        &clean,
+                        added,
+                        scope.as_deref(),
+                        &policy_path,
+                    );
+                }
+                TrustHostAction::Remove {
+                    host,
+                    global,
+                    project,
+                } => {
+                    let clean = host.trim().to_ascii_lowercase();
+                    let (removed, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let changed = match &scope {
+                            Some(repo) => pol.repo_profiles.get_mut(repo).is_some_and(|rp| {
+                                let before = rp.trusted_hosts.len();
+                                rp.trusted_hosts.retain(|h| !h.eq_ignore_ascii_case(&clean));
+                                rp.trusted_hosts.len() != before
+                            }),
+                            None => {
+                                let before = pol.trusted_hosts.len();
+                                pol.trusted_hosts.retain(|h| !h.eq_ignore_ascii_case(&clean));
+                                pol.trusted_hosts.len() != before
+                            }
+                        };
+                        Ok((changed, (changed, scope)))
+                    })?;
+                    print_scoped_remove(
+                        "Trusted source host",
+                        &clean,
+                        removed,
+                        scope.as_deref(),
+                        &policy_path,
+                    );
+                }
+                TrustHostAction::List => {
+                    let pol = load_policy(&policy_path)?;
+                    let scope = detect_project_scope(&pol, cwd.as_deref(), false, None);
+                    let proj_items = scope
+                        .as_deref()
+                        .and_then(|k| pol.repo_profiles.get(k))
+                        .map(|rp| rp.trusted_hosts.as_slice())
+                        .unwrap_or(&[]);
+                    print_scoped_list(
+                        "trusted source hosts (`trusted_hosts`)",
+                        &pol.trusted_hosts,
+                        scope.as_deref(),
+                        proj_items,
+                    );
+                    if pol.effective_mode().allows_implicit_cve_trust() {
+                        let st = ui::Style::stdout();
+                        println!(
+                            "  {}",
+                            st.dim(&format!(
+                                "(+ built-in CVE/advisory hosts in `{}` mode: {})",
+                                pol.effective_mode().as_str(),
+                                Policy::builtin_trusted_cve_hosts().join(", ")
+                            ))
+                        );
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::TrustOrg { action } => {
+            let cwd = std::env::current_dir().ok();
+            match action {
+                TrustOrgAction::Add {
+                    org,
+                    global,
+                    project,
+                } => {
+                    let clean = policy::normalize_github_org(&org).map_err(anyhow::Error::msg)?;
+                    let (added, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let list = match &scope {
+                            Some(repo) => {
+                                &mut pol
+                                    .repo_profiles
+                                    .entry(repo.clone())
+                                    .or_default()
+                                    .trusted_github_orgs
+                            }
+                            None => &mut pol.trusted_github_orgs,
+                        };
+                        if !list.iter().any(|o| o.eq_ignore_ascii_case(&clean)) {
+                            list.push(clean.clone());
+                            Ok((true, (true, scope)))
+                        } else {
+                            Ok((false, (false, scope)))
+                        }
+                    })?;
+                    print_scoped_add(
+                        "Trusted GitHub/GitLab org",
+                        &clean,
+                        added,
+                        scope.as_deref(),
+                        &policy_path,
+                    );
+                }
+                TrustOrgAction::Remove {
+                    org,
+                    global,
+                    project,
+                } => {
+                    let clean = policy::normalize_github_org(&org).map_err(anyhow::Error::msg)?;
+                    let (removed, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let changed = match &scope {
+                            Some(repo) => pol.repo_profiles.get_mut(repo).is_some_and(|rp| {
+                                let before = rp.trusted_github_orgs.len();
+                                rp.trusted_github_orgs
+                                    .retain(|o| !o.eq_ignore_ascii_case(&clean));
+                                rp.trusted_github_orgs.len() != before
+                            }),
+                            None => {
+                                let before = pol.trusted_github_orgs.len();
+                                pol.trusted_github_orgs
+                                    .retain(|o| !o.eq_ignore_ascii_case(&clean));
+                                pol.trusted_github_orgs.len() != before
+                            }
+                        };
+                        Ok((changed, (changed, scope)))
+                    })?;
+                    print_scoped_remove(
+                        "Trusted GitHub/GitLab org",
+                        &clean,
+                        removed,
+                        scope.as_deref(),
+                        &policy_path,
+                    );
+                }
+                TrustOrgAction::List => {
+                    let pol = load_policy(&policy_path)?;
+                    let scope = detect_project_scope(&pol, cwd.as_deref(), false, None);
+                    let proj_items = scope
+                        .as_deref()
+                        .and_then(|k| pol.repo_profiles.get(k))
+                        .map(|rp| rp.trusted_github_orgs.as_slice())
+                        .unwrap_or(&[]);
+                    print_scoped_list(
+                        "trusted GitHub/GitLab orgs (`trusted_github_orgs`)",
+                        &pol.trusted_github_orgs,
+                        scope.as_deref(),
+                        proj_items,
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::AllowGhApi { action } => {
             let cwd = std::env::current_dir().ok();
             match action {
@@ -1416,16 +1761,51 @@ fn real_main() -> Result<ExitCode> {
                     let (added, scope) = update_policy(&policy_path, |pol| {
                         let scope =
                             detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
-                        let list = match &scope {
-                            Some(repo) => &mut pol.repo_profiles.entry(repo.clone()).or_default().allow_commands,
-                            None => &mut pol.allow_commands,
-                        };
-                        if !list.iter().any(|c| c.eq_ignore_ascii_case(&clean)) {
-                            list.push(clean.clone());
-                            Ok((true, (true, scope)))
-                        } else {
-                            Ok((false, (false, scope)))
+                        let mut changed = false;
+                        match &scope {
+                            Some(repo) => {
+                                let had_global_ask = pol
+                                    .ask_commands
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case(&clean));
+                                let rp = pol.repo_profiles.entry(repo.clone()).or_default();
+                                if !rp.allow_commands.iter().any(|c| c.eq_ignore_ascii_case(&clean))
+                                {
+                                    rp.allow_commands.push(clean.clone());
+                                    changed = true;
+                                }
+                                let before_ask = rp.ask_commands.len();
+                                rp.ask_commands.retain(|c| !c.eq_ignore_ascii_case(&clean));
+                                if rp.ask_commands.len() != before_ask {
+                                    changed = true;
+                                }
+                                if had_global_ask
+                                    && !rp
+                                        .skip_ask_commands
+                                        .iter()
+                                        .any(|c| c.eq_ignore_ascii_case(&clean))
+                                {
+                                    rp.skip_ask_commands.push(clean.clone());
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                if !pol
+                                    .allow_commands
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case(&clean))
+                                {
+                                    pol.allow_commands.push(clean.clone());
+                                    changed = true;
+                                }
+                                let before_ask = pol.ask_commands.len();
+                                pol.ask_commands.retain(|c| !c.eq_ignore_ascii_case(&clean));
+                                if pol.ask_commands.len() != before_ask {
+                                    changed = true;
+                                }
+                            }
                         }
+                        Ok((changed, (changed, scope)))
                     })?;
                     print_scoped_add(
                         "Allowed command prefix",
@@ -1486,6 +1866,95 @@ fn real_main() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::AllowSecret { action } => {
+            let cwd = std::env::current_dir().ok();
+            match action {
+                AllowSecretAction::Add {
+                    pattern,
+                    global,
+                    project,
+                } => {
+                    let clean = policy::validate_allowed_credential_path(&pattern)
+                        .map_err(anyhow::Error::msg)?;
+                    let (added, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let list = match &scope {
+                            Some(repo) => {
+                                &mut pol
+                                    .repo_profiles
+                                    .entry(repo.clone())
+                                    .or_default()
+                                    .allowed_credential_paths
+                            }
+                            None => &mut pol.allowed_credential_paths,
+                        };
+                        if !list.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+                            list.push(clean.clone());
+                            Ok((true, (true, scope)))
+                        } else {
+                            Ok((false, (false, scope)))
+                        }
+                    })?;
+                    print_scoped_add(
+                        "Exempted credential path",
+                        &clean,
+                        added,
+                        scope.as_deref(),
+                        &policy_path,
+                    );
+                }
+                AllowSecretAction::Remove {
+                    pattern,
+                    global,
+                    project,
+                } => {
+                    let clean = pattern.trim().to_string();
+                    let (removed, scope) = update_policy(&policy_path, |pol| {
+                        let scope =
+                            detect_project_scope(pol, cwd.as_deref(), global, project.as_deref());
+                        let changed = match &scope {
+                            Some(repo) => pol.repo_profiles.get_mut(repo).is_some_and(|rp| {
+                                let before = rp.allowed_credential_paths.len();
+                                rp.allowed_credential_paths
+                                    .retain(|p| !p.eq_ignore_ascii_case(&clean));
+                                rp.allowed_credential_paths.len() != before
+                            }),
+                            None => {
+                                let before = pol.allowed_credential_paths.len();
+                                pol.allowed_credential_paths
+                                    .retain(|p| !p.eq_ignore_ascii_case(&clean));
+                                pol.allowed_credential_paths.len() != before
+                            }
+                        };
+                        Ok((changed, (changed, scope)))
+                    })?;
+                    print_scoped_remove(
+                        "Exempted credential path",
+                        &clean,
+                        removed,
+                        scope.as_deref(),
+                        &policy_path,
+                    );
+                }
+                AllowSecretAction::List => {
+                    let pol = load_policy(&policy_path)?;
+                    let scope = detect_project_scope(&pol, cwd.as_deref(), false, None);
+                    let proj_items = scope
+                        .as_deref()
+                        .and_then(|k| pol.repo_profiles.get(k))
+                        .map(|rp| rp.allowed_credential_paths.as_slice())
+                        .unwrap_or(&[]);
+                    print_scoped_list(
+                        "exempted credential paths (`allowed_credential_paths`)",
+                        &pol.allowed_credential_paths,
+                        scope.as_deref(),
+                        proj_items,
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Sandbox {
             allow_net,
             mut allow_hosts,
@@ -1500,7 +1969,7 @@ fn real_main() -> Result<ExitCode> {
                     .ok()
                     .map(|p| p.to_string_lossy().to_string());
                 let effective = pol.effective_for_cwd(cwd.as_deref());
-                allow_hosts.extend(effective.allowed_hosts.iter().cloned());
+                allow_hosts.extend(effective.all_allowed_egress_hosts());
             }
             run_sandbox(allow_net, &allow_hosts, proxy_egress, print, &cmd)
         }
@@ -1520,7 +1989,7 @@ fn real_main() -> Result<ExitCode> {
                     .ok()
                     .map(|p| p.to_string_lossy().to_string());
                 let effective = pol.effective_for_cwd(cwd.as_deref());
-                allow_hosts.extend(effective.allowed_hosts.iter().cloned());
+                allow_hosts.extend(effective.all_allowed_egress_hosts());
             }
             run_wrap(&harness, no_net, expose_env, &allow_hosts, proxy_egress, print, &args)
         }
@@ -1546,13 +2015,19 @@ fn real_main() -> Result<ExitCode> {
             // no credential access). Fail closed: without a hook-supplied session id, or when this
             // supervisor was itself started inside a seccomp-filtered (supervised) process, the
             // caller's taint state is unknown, so treat it as tainted.
-            let (tainted, secrets) = match session_id.as_deref() {
-                Some(sid) if !already_seccomp_filtered() => {
-                    let s = load_session(&state_dir, sid);
-                    (s.tainted, s.secrets_accessed)
-                }
-                _ => (true, true),
-            };
+            let (tainted, secrets, active_session_grants, clean_fetched_urls) =
+                match session_id.as_deref() {
+                    Some(sid) if !already_seccomp_filtered() => {
+                        let s = load_session(&state_dir, sid);
+                        (
+                            s.tainted,
+                            s.secrets_accessed,
+                            s.active_supervise_grants(now_unix()),
+                            s.clean_fetched_urls,
+                        )
+                    }
+                    _ => (true, true, Vec::new(), Vec::new()),
+                };
             let (grant_hosts, path_grants) =
                 grants::active(&resolved.policy.grants, &cwd, tainted, secrets);
             for h in grant_hosts {
@@ -1560,6 +2035,42 @@ fn real_main() -> Result<ExitCode> {
                     allow_hosts.push(h);
                 }
             }
+            for sg in &active_session_grants {
+                let h = sg.target.trim();
+                if !h.is_empty()
+                    && h != "-"
+                    && policy::is_valid_host(h)
+                    && !allow_hosts.iter().any(|existing| existing.eq_ignore_ascii_case(h))
+                {
+                    allow_hosts.push(h.to_string());
+                }
+            }
+            if !secrets
+                && resolved.policy.effective_mode().is_relaxed()
+                && let Some(hosts) = policy::hosts_for_pure_readonly_fetch_supervise_argv(&cmd)
+            {
+                for h in hosts {
+                    if !allow_hosts.iter().any(|existing| existing.eq_ignore_ascii_case(&h)) {
+                        allow_hosts.push(h);
+                    }
+                }
+            } else if !secrets
+                && !clean_fetched_urls.is_empty()
+                && let Some(hosts) =
+                    policy::hosts_for_exact_clean_refetch_supervise_argv(&cmd, &clean_fetched_urls)
+            {
+                for h in hosts {
+                    if !allow_hosts.iter().any(|existing| existing.eq_ignore_ascii_case(&h)) {
+                        allow_hosts.push(h);
+                    }
+                }
+            }
+            let in_trusted_repo =
+                policy::cwd_is_untrusted_repo(cwd.to_str(), &resolved.policy).is_none();
+            let clean_untainted_session = !tainted
+                && !secrets
+                && in_trusted_repo
+                && !resolved.policy.effective_mode().is_stateless_lockdown();
             run_supervise(SuperviseOptions {
                 state_dir: &state_dir,
                 policy: &resolved.policy,
@@ -1567,9 +2078,10 @@ fn real_main() -> Result<ExitCode> {
                 session_id: session_id.as_deref(),
                 extra_allow_hosts: &allow_hosts,
                 path_grants: &path_grants,
-                allow_gpg_signing: !tainted
-                    && policy::cwd_is_untrusted_repo(cwd.to_str(), &resolved.policy).is_none(),
-                allow_all_net: allow_net,
+                session_grants: &active_session_grants,
+                untainted_session: !tainted && in_trusted_repo,
+                allow_gpg_signing: in_trusted_repo,
+                allow_all_net: allow_net || clean_untainted_session,
                 audit_only,
                 cmd: &cmd,
             })
@@ -1832,37 +2344,71 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Mode { mode } => {
             let st = ui::Style::stdout();
             let policy_mode = match mode {
+                RunMode::Audit => PolicyMode::Audit,
+                RunMode::Relaxed => PolicyMode::Relaxed,
+                RunMode::Standard => PolicyMode::Standard,
+                RunMode::Strict => PolicyMode::Strict,
+                RunMode::Lockdown => PolicyMode::Lockdown,
                 RunMode::Taintd => PolicyMode::Taintd,
                 RunMode::Enforce => PolicyMode::Enforce,
                 RunMode::Confirm => PolicyMode::Confirm,
                 RunMode::Guard => PolicyMode::Guard,
-                RunMode::Audit => PolicyMode::Audit,
             };
-            update_policy(&policy_path, |pol| {
-                pol.set_mode(policy_mode);
-                Ok((true, ()))
+            let scrubbed = update_policy(&policy_path, |pol| {
+                let cleaned = policy::sanitize_polluted_policy(pol);
+                if policy_mode.is_v07_tier() {
+                    pol.set_mode_with_defaults(policy_mode);
+                } else {
+                    pol.set_mode(policy_mode);
+                }
+                Ok((true, cleaned))
             })?;
             let (badge, desc) = match policy_mode {
+                PolicyMode::Audit => (st.yellow("audit"), "0. observe & learn — logs without blocking"),
+                PolicyMode::Relaxed => (
+                    st.green("relaxed"),
+                    "1. laptop daily driver — zero clean supervise/sandbox, trusts CVE/docs, local MCPs, SSH/Ansible hosts & workspace org",
+                ),
+                PolicyMode::Standard => (
+                    st.green("standard"),
+                    "2. team default — full permission authority, prompts & saves unfamiliar hosts/MCPs once, trusts org members",
+                ),
+                PolicyMode::Strict => (
+                    st.cyan("strict"),
+                    "3. headless bots / CI — strict shell + auto-sandbox when tainted, converts interactive Ask to DENY",
+                ),
+                PolicyMode::Lockdown => (
+                    st.cyan("lockdown"),
+                    "4. zero-trust code audit — turn-0 strict containment even in clean sessions",
+                ),
                 PolicyMode::Taintd => (
                     st.green("taintd"),
-                    "full permission authority (overrides harness Ask / Auto / Allow All + session taint tracking)",
+                    "legacy alias for `standard` — full permission authority + session taint tracking",
                 ),
-                PolicyMode::Enforce => (st.green("enforce"), "session taint tracking + hard blocking"),
+                PolicyMode::Enforce => (
+                    st.green("enforce"),
+                    "legacy alias for `strict` — session taint tracking + hard blocking",
+                ),
                 PolicyMode::Confirm => (
                     st.yellow("confirm"),
-                    "session taint tracking + inline Ask (persistence/obfuscation/deny_commands stay hard-denied)",
+                    "legacy alias for `relaxed` — session taint tracking + inline Ask",
                 ),
                 PolicyMode::Guard => (
                     st.cyan("guard"),
-                    "stateless per-call blocking (no session tainting)",
+                    "legacy alias for `lockdown` — stateless per-call blocking",
                 ),
-                PolicyMode::Audit => (st.yellow("audit"), "logging only — no blocks"),
             };
             println!(
                 "{} Mode set to {badge} — {desc}\n  {}",
                 st.ok(),
                 st.dim(&policy_path.display().to_string())
             );
+            if scrubbed > 0 {
+                println!(
+                    "  {} Scrubbed {scrubbed} invalid/legacy review entry(ies) from policy.json",
+                    st.ok()
+                );
+            }
             let merged = load_policy(&policy_path)?;
             let eff_mode = merged.effective_mode();
             if eff_mode != policy_mode {

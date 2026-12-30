@@ -195,6 +195,7 @@ pub fn target_is_allowed(host: &str, request_path: Option<&str>, patterns: &[Str
     patterns
         .iter()
         .any(|p| target_matches_pattern(host, request_path, p))
+        || crate::policy::companion_host_matches_patterns(host, patterns)
 }
 
 pub fn host_is_allowed(host: &str, patterns: &[String]) -> bool {
@@ -1160,11 +1161,22 @@ mod tests {
         let up_thread = thread::spawn(move || {
             if let Ok((mut s, _)) = upstream.accept() {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf);
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
                 let _ = s.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
                 );
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Write);
             }
         });
 

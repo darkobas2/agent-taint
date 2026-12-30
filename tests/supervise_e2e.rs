@@ -1180,9 +1180,8 @@ fn end_to_end_claude_hook_to_supervise_to_post_developer_workflows() {
             .unwrap_or_else(|_| "{\"tainted\":false}".to_string()),
     )
     .unwrap();
-    assert_eq!(
-        sess_after_clean["tainted"].as_bool().unwrap_or(false),
-        false,
+    assert!(
+        !sess_after_clean["tainted"].as_bool().unwrap_or(false),
         "localhost Python HTTP check + symlinked ssh config read must NOT taint session: {sess_after_clean}"
     );
 

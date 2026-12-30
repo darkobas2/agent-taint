@@ -460,9 +460,8 @@ fn v08_invisible_while_clean_auto_discovery_and_tainted_relaxed_deploy_override(
         .status
         .success()
     );
-    assert_eq!(
+    assert!(
         read_session_flags(&state_dir, sid).0,
-        true,
         "external Discord MCP must taint the session even in relaxed mode"
     );
 

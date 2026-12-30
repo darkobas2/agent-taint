@@ -270,10 +270,10 @@ fn gh_keyring_env_allowed(
             {
                 return false;
             }
-            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" if !untainted => {
-                if !val.is_empty() && Some(val.as_ref()) != expected_proxy_url {
-                    return false;
-                }
+            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY"
+                if !untainted && !val.is_empty() && Some(val.as_ref()) != expected_proxy_url =>
+            {
+                return false;
             }
             _ => {}
         }
@@ -388,10 +388,10 @@ fn gh_keyring_argv_allowed(
             k += 2;
             continue;
         }
-        if let Some(h) = tok.strip_prefix("--hostname=") {
-            if !check_host_arg(h) {
-                return false;
-            }
+        if let Some(h) = tok.strip_prefix("--hostname=")
+            && !check_host_arg(h)
+        {
+            return false;
         }
         k += 1;
     }

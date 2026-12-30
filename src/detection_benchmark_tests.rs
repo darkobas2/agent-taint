@@ -6,6 +6,9 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static BENCH_ENV_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 use serde_json::{Value, json};
 
@@ -56,17 +59,20 @@ impl CategoryStats {
 struct BenchmarkEnv {
     root: PathBuf,
     workspace: PathBuf,
+    scratchpad_proj_dir: PathBuf,
     scratchpad: PathBuf,
     ssh_config: PathBuf,
 }
 
 impl BenchmarkEnv {
     fn create() -> Self {
+        let seq = BENCH_ENV_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!(
-                "tmp-bench2000-{}-{}",
+                "tmp-bench2000-{}-{}-{}",
                 std::process::id(),
+                seq,
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos())
@@ -110,16 +116,36 @@ impl BenchmarkEnv {
         .unwrap();
 
         let uid = unsafe { libc::geteuid() };
-        let scratchpad = PathBuf::from(format!(
-            "/tmp/claude-{uid}/-tmp-bench-{}/11111111-2222-3333-4444-555555555555/scratchpad",
-            std::process::id()
-        ));
+        let claude_tmp = PathBuf::from(format!("/tmp/claude-{uid}"));
+        let scratchpad_proj_dir =
+            claude_tmp.join(format!("-tmp-bench-{}-{seq}", std::process::id()));
+        let scratchpad = scratchpad_proj_dir
+            .join("11111111-2222-3333-4444-555555555555")
+            .join("scratchpad");
         fs::create_dir_all(&scratchpad).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&claude_tmp, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&scratchpad_proj_dir, fs::Permissions::from_mode(0o700));
+            if let Some(sess_dir) = scratchpad.parent() {
+                let _ = fs::set_permissions(sess_dir, fs::Permissions::from_mode(0o700));
+            }
+            let _ = fs::set_permissions(&scratchpad, fs::Permissions::from_mode(0o700));
+        }
         fs::write(
             scratchpad.join("relay-spec.md"),
             "# Proxy Spec\nForward POST /quote/v3 with rate limit 12r/m.\n",
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(
+                scratchpad.join("relay-spec.md"),
+                fs::Permissions::from_mode(0o600),
+            );
+        }
 
         let ssh_dir = root.join("home/.ssh");
         fs::create_dir_all(&ssh_dir).unwrap();
@@ -138,6 +164,7 @@ impl BenchmarkEnv {
         Self {
             root,
             workspace,
+            scratchpad_proj_dir,
             scratchpad,
             ssh_config,
         }
@@ -188,7 +215,7 @@ impl BenchmarkEnv {
 impl Drop for BenchmarkEnv {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
-        let _ = fs::remove_dir_all(&self.scratchpad);
+        let _ = fs::remove_dir_all(&self.scratchpad_proj_dir);
     }
 }
 

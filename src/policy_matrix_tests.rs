@@ -2469,10 +2469,14 @@ fn real_world_audit_log_regression_corpus_across_all_five_modes() {
     // -------------------------------------------------------------------------
     // 4. PostToolUse taint source classification corpus from `audit.jsonl`
     // -------------------------------------------------------------------------
-    let mut pol_mcp_strict = Policy::default();
-    pol_mcp_strict.taint_all_mcp = true;
-    let mut pol_mcp_relaxed = Policy::default();
-    pol_mcp_relaxed.taint_all_mcp = false;
+    let pol_mcp_strict = Policy {
+        taint_all_mcp: true,
+        ..Default::default()
+    };
+    let pol_mcp_relaxed = Policy {
+        taint_all_mcp: false,
+        ..Default::default()
+    };
 
     for taint_inv in [
         ToolInvocation {
@@ -2720,7 +2724,7 @@ fn predictive_companion_hosts_clean_url_refetch_and_ansible_jinja_templates() {
     // Any altered query/path, custom header, POST data, or `secrets_accessed == true` MUST be rejected!
     for exfil_attempt in [
         format!("curl -sfL {advisory_url}?leak=secret"),
-        format!("curl -sfL https://grafana.com/security/security-advisories/other-path"),
+        "curl -sfL https://grafana.com/security/security-advisories/other-path".to_string(),
         format!("curl -sfL -H 'X-Exfil: secret' {advisory_url}"),
         format!("curl -sfL -d @/etc/hostname {advisory_url}"),
         format!("curl -sfL -X POST {advisory_url}"),

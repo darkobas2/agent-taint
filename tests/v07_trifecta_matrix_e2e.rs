@@ -532,9 +532,8 @@ fn v07_git_index_credential_classifier_and_source_trust_and_subagent_isolation()
             .status
             .success()
     );
-    assert_eq!(
-        read_session_flags(&state_dir, "trust-sess").0,
-        false,
+    assert!(
+        !read_session_flags(&state_dir, "trust-sess").0,
         "MEMBER PR in trusted_github_orgs must not taint in standard mode"
     );
 
@@ -550,9 +549,8 @@ fn v07_git_index_credential_classifier_and_source_trust_and_subagent_isolation()
             .status
             .success()
     );
-    assert_eq!(
+    assert!(
         read_session_flags(&state_dir, "trust-sess").0,
-        true,
         "FIRST_TIME_CONTRIBUTOR PR must still taint in standard mode"
     );
 
@@ -578,9 +576,8 @@ fn v07_git_index_credential_classifier_and_source_trust_and_subagent_isolation()
             .status
             .success()
     );
-    assert_eq!(
-        read_session_flags(&state_dir, "relaxed-org-sess").0,
-        false,
+    assert!(
+        !read_session_flags(&state_dir, "relaxed-org-sess").0,
         "workspace origin org must be auto-trusted in relaxed mode"
     );
 
@@ -601,14 +598,12 @@ fn v07_git_index_credential_classifier_and_source_trust_and_subagent_isolation()
             .status
             .success()
     );
-    assert_eq!(
+    assert!(
         read_session_flags(&state_dir, "parent-main--sub--bg-researcher-1").0,
-        true,
         "subagent session must be tainted immediately"
     );
-    assert_eq!(
-        read_session_flags(&state_dir, "parent-main").0,
-        false,
+    assert!(
+        !read_session_flags(&state_dir, "parent-main").0,
         "parent session must NOT be tainted mid-flight while background subagent is running"
     );
 
@@ -624,9 +619,8 @@ fn v07_git_index_credential_classifier_and_source_trust_and_subagent_isolation()
             .status
             .success()
     );
-    assert_eq!(
+    assert!(
         read_session_flags(&state_dir, "parent-main").0,
-        true,
         "parent session must inherit subagent taint at Task return boundary"
     );
 

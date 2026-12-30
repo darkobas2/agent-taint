@@ -2037,9 +2037,9 @@ fn expand_ssh_include_pattern(ssh_dir: &Path, pat: &str) -> Vec<PathBuf> {
     }
     let resolved = if let Some(rest) = cleaned.strip_prefix("~/.ssh/") {
         ssh_dir.join(rest)
-    } else if cleaned.starts_with("~/") {
+    } else if let Some(rest) = cleaned.strip_prefix("~/") {
         if let Some(home) = ssh_dir.parent() {
-            home.join(&cleaned[2..])
+            home.join(rest)
         } else {
             return Vec::new();
         }
@@ -2276,10 +2276,10 @@ fn parse_ansible_inventory_file(path: &Path, out: &mut Vec<String>) {
             let indent = no_comment.bytes().take_while(|b| *b == b' ').count();
             let t = no_comment.trim();
 
-            if let Some((_, rhs)) = t.split_once("ansible_host:") {
-                if let Some(val) = rhs.split_whitespace().next() {
-                    push_inv_host(val, out);
-                }
+            if let Some((_, rhs)) = t.split_once("ansible_host:")
+                && let Some(val) = rhs.split_whitespace().next()
+            {
+                push_inv_host(val, out);
             }
 
             if let Some(h_indent) = active_hosts_indent
@@ -4189,15 +4189,11 @@ fn is_git_tracked_without_secret_material(raw_path: &str, cwd: Option<&str>) -> 
     }
     let text = String::from_utf8_lossy(&bytes);
     let upper = text.to_ascii_uppercase();
-    if upper.contains("PRIVATE KEY-----")
+    !(upper.contains("PRIVATE KEY-----")
         || upper.contains("PGP PRIVATE KEY BLOCK")
         || text.contains("AGE-SECRET-KEY-1")
         || text_has_high_confidence_secret_token(&text)
-        || config_text_has_hardcoded_secret_assignment(&text)
-    {
-        return false;
-    }
-    true
+        || config_text_has_hardcoded_secret_assignment(&text))
 }
 
 fn is_shared_library_filename(file_name: &str) -> bool {
@@ -5086,14 +5082,12 @@ fn write_targets_build_or_test_exec_hook(
                     | "build.gradle.kts"
                     | "settings.gradle"
                     | "settings.gradle.kts"
-            ) {
-                if payload_texts.is_empty()
-                    || payload_texts
-                        .iter()
-                        .any(|txt| payload_has_exec_or_network_hook_tokens(&txt.to_ascii_lowercase()))
-                {
-                    return Some(format!("build/test execution hook `{p}`"));
-                }
+            ) && (payload_texts.is_empty()
+                || payload_texts
+                    .iter()
+                    .any(|txt| payload_has_exec_or_network_hook_tokens(&txt.to_ascii_lowercase())))
+            {
+                return Some(format!("build/test execution hook `{p}`"));
             }
             if fname == "cargo.toml" {
                 for txt in &payload_texts {
@@ -5473,7 +5467,7 @@ pub(crate) fn is_harness_private_scratchpad_path(
             || [project, session]
                 .iter()
                 .any(|seg| seg.is_empty() || seg.starts_with('.'))
-            || rest.iter().any(|seg| *seg == "..")
+            || rest.contains(&"..")
             || !required_root_session.is_none_or(|req| !req.is_empty() && session == req)
         {
             return false;
@@ -6605,15 +6599,14 @@ fn extract_repo_org_from_gh_or_git_segment(
                 return normalize_github_org(org).ok();
             }
         }
-        if tok.starts_with("https://github.com/")
+        if (tok.starts_with("https://github.com/")
             || tok.starts_with("https://gitlab.com/")
             || tok.starts_with("git@github.com:")
             || tok.starts_with("git@gitlab.com:")
-            || tok.starts_with("ssh://git@")
+            || tok.starts_with("ssh://git@"))
+            && let Some(org) = git_remote_owner_org(tok)
         {
-            if let Some(org) = git_remote_owner_org(tok) {
-                return Some(org);
-            }
+            return Some(org);
         }
         let trimmed_api = tok.trim_start_matches('/').trim_start_matches("https://api.github.com/");
         if let Some(rest) = trimmed_api.strip_prefix("repos/")
@@ -6684,19 +6677,15 @@ fn url_target_matches_trusted_github_org(
                 return false;
             }
         }
-        "github.com" => {
-            if segs.len() >= 2 {
-                let p_low = path_only.to_ascii_lowercase();
-                let is_diff = p_low.ends_with(".diff") || p_low.ends_with(".patch");
-                let is_pr_or_issue = !is_diff
-                    && (p_low.contains("/pull/")
-                        || p_low.contains("/pulls")
-                        || p_low.contains("/issues")
-                        || p_low.contains("/discussions"));
-                (segs[0], is_pr_or_issue)
-            } else {
-                return false;
-            }
+        "github.com" if segs.len() >= 2 => {
+            let p_low = path_only.to_ascii_lowercase();
+            let is_diff = p_low.ends_with(".diff") || p_low.ends_with(".patch");
+            let is_pr_or_issue = !is_diff
+                && (p_low.contains("/pull/")
+                    || p_low.contains("/pulls")
+                    || p_low.contains("/issues")
+                    || p_low.contains("/discussions"));
+            (segs[0], is_pr_or_issue)
         }
         _ => return false,
     };
@@ -16938,10 +16927,9 @@ pub(crate) fn canonicalize_fetch_url(raw: &str) -> Option<String> {
     }
     let (scheme, rest) = if let Some(r) = strip_case_insensitive_prefix(trimmed, "https://") {
         ("https://", r)
-    } else if let Some(r) = strip_case_insensitive_prefix(trimmed, "http://") {
-        ("http://", r)
     } else {
-        return None;
+        let r = strip_case_insensitive_prefix(trimmed, "http://")?;
+        ("http://", r)
     };
     let no_frag = rest.split('#').next().unwrap_or(rest);
     let (authority, path_and_query) = match no_frag.find(['/', '?']) {
@@ -17899,8 +17887,8 @@ fn extract_dns_tool_targets_at(
                         i += 2;
                         continue;
                     }
-                    if a.starts_with('-') {
-                        if !a.starts_with("--") && a[1..].contains('p') {
+                    if let Some(flags) = a.strip_prefix('-') {
+                        if !a.starts_with("--") && flags.contains('p') {
                             allow_single_label_queries = false;
                             if a.ends_with('p') {
                                 i += 2;
@@ -20042,18 +20030,18 @@ fn is_benign_static_readme_badge_or_asset(raw_url: &str, target: &UrlTarget) -> 
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             });
     }
-    if (host == "github.com" || host == "user-images.githubusercontent.com") && !raw_url.contains('?') {
-        if let Some(p) = target.path.as_deref()
-            && let Some(uuid) = p.trim_start_matches('/').strip_prefix("user-attachments/assets/")
-        {
-            let clean = uuid.trim_end_matches('/').split('#').next().unwrap_or(uuid);
-            let parts: Vec<&str> = clean.split('-').collect();
-            return parts.len() == 5
-                && [8usize, 4, 4, 4, 12]
-                    .iter()
-                    .zip(parts.iter())
-                    .all(|(&len, seg)| seg.len() == len && seg.bytes().all(|b| b.is_ascii_hexdigit()));
-        }
+    if (host == "github.com" || host == "user-images.githubusercontent.com")
+        && !raw_url.contains('?')
+        && let Some(p) = target.path.as_deref()
+        && let Some(uuid) = p.trim_start_matches('/').strip_prefix("user-attachments/assets/")
+    {
+        let clean = uuid.trim_end_matches('/').split('#').next().unwrap_or(uuid);
+        let parts: Vec<&str> = clean.split('-').collect();
+        return parts.len() == 5
+            && [8usize, 4, 4, 4, 12]
+                .iter()
+                .zip(parts.iter())
+                .all(|(&len, seg)| seg.len() == len && seg.bytes().all(|b| b.is_ascii_hexdigit()));
     }
     false
 }
@@ -20815,19 +20803,16 @@ fn host_is_obfuscated_numeric_ip(host: &str) -> bool {
     }
     // Dotted octal (`0177.0.0.1`) or dotted hex (`0x7f.0.0.1`)
     let parts: Vec<&str> = h.split('.').collect();
-    if parts.len() >= 2
+    parts.len() >= 2
         && parts.iter().all(|p| {
             !p.is_empty()
                 && (p.bytes().all(|b| b.is_ascii_digit())
                     || (p.starts_with("0x") && p[2..].bytes().all(|b| b.is_ascii_hexdigit())))
         })
         && parts.iter().any(|p| {
-            p.starts_with("0x") || (p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()))
+            p.starts_with("0x")
+                || (p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()))
         })
-    {
-        return true;
-    }
-    false
 }
 
 fn web_tool_has_obfuscated_numeric_ip(args: &Value) -> Option<String> {
@@ -26484,6 +26469,8 @@ done"####;
             checked_real_libs > 0,
             "expected to validate real Linux `/usr/lib*` shared libraries"
         );
+        #[cfg(not(target_os = "linux"))]
+        let _ = checked_real_libs;
     }
 
     #[test]

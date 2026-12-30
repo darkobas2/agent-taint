@@ -911,6 +911,7 @@ pub fn save_session(state_dir: &Path, state: &SessionState) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn record_runtime_secret_open(state_dir: &Path, session_id: &str, path: &str) {
     let sid = session_id.trim();
     if sid.is_empty() || sid == "supervise" {

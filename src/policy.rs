@@ -4240,6 +4240,8 @@ fn has_trusted_system_lib_prefix(lower_path: &str) -> bool {
         "/library/apple/usr/lib/",
         "/opt/homebrew/lib/",
         "/opt/homebrew/cellar/",
+        "/home/linuxbrew/.linuxbrew/lib/",
+        "/home/linuxbrew/.linuxbrew/cellar/",
     ]
     .iter()
     .any(|pfx| lower_path.starts_with(pfx))
@@ -4247,6 +4249,24 @@ fn has_trusted_system_lib_prefix(lower_path: &str) -> bool {
             && (lower_path.contains("/lib/")
                 || lower_path.contains("/lib64/")
                 || lower_path.contains("/libexec/")))
+}
+
+fn is_trusted_system_lib_ancestor(anc_lower: &str) -> bool {
+    has_trusted_system_lib_prefix(anc_lower)
+        || matches!(
+            anc_lower,
+            "/usr/"
+                | "/system/"
+                | "/library/"
+                | "/library/apple/"
+                | "/library/apple/usr/"
+                | "/nix/"
+                | "/nix/store/"
+                | "/opt/"
+                | "/opt/homebrew/"
+                | "/home/linuxbrew/"
+                | "/home/linuxbrew/.linuxbrew/"
+        )
 }
 
 fn is_system_shared_library_path(lower: &str, file_name: &str, raw_path: &str) -> bool {
@@ -4297,6 +4317,12 @@ fn is_system_shared_library_path(lower: &str, file_name: &str, raw_path: &str) -
                     break;
                 }
                 if fs::symlink_metadata(anc).is_ok() {
+                    // Top-level system mount roots in `/` (`/opt`, `/usr`, `/nix`, `/System`, `/Library`)
+                    // cannot be created by unprivileged users and may be bind-mounted or symlinked to
+                    // ephemeral storage (e.g. `/mnt/opt`) on cloud CI runners.
+                    if anc.parent() == Some(Path::new("/")) {
+                        break;
+                    }
                     let Ok(canon_anc) = fs::canonicalize(anc) else {
                         return false;
                     };
@@ -4304,19 +4330,8 @@ fn is_system_shared_library_path(lower: &str, file_name: &str, raw_path: &str) -
                     if !anc_lower.ends_with('/') {
                         anc_lower.push('/');
                     }
-                    let trusted_anc = has_trusted_system_lib_prefix(&anc_lower)
-                        || matches!(anc_lower.as_str(), "/usr/" | "/system/" | "/nix/" | "/opt/");
-                    if !trusted_anc {
+                    if !is_trusted_system_lib_ancestor(&anc_lower) {
                         return false;
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if let Ok(meta) = fs::metadata(&canon_anc)
-                            && meta.permissions().mode() & 0o002 != 0
-                        {
-                            return false;
-                        }
                     }
                     break;
                 }

@@ -478,6 +478,7 @@ impl SessionState {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn grant_allows_runtime_reason(grants: &[ApprovedGrant], runtime_reason: &str) -> bool {
     const MIN_RULE_LEN: usize = 6;
     let core_reason = normalize_grant_reason(runtime_reason);

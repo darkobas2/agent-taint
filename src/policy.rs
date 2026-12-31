@@ -3766,6 +3766,11 @@ fn has_source_or_doc_extension(file_name: &str) -> bool {
 }
 
 fn is_system_public_ca_cert_path(lower: &str) -> bool {
+    let lower = if lower.starts_with("/private/etc/") || lower.starts_with("/private/var/") {
+        &lower["/private".len()..]
+    } else {
+        lower
+    };
     lower == "/etc/ssl/cert.pem"
         || lower == "/etc/ssl/ca-bundle.pem"
         || lower.starts_with("/etc/ssl/certs/")
@@ -3775,6 +3780,8 @@ fn is_system_public_ca_cert_path(lower: &str) -> bool {
         || lower.starts_with("/usr/share/ca-certificates/")
         || lower.starts_with("/usr/share/pki/trust/")
         || lower.starts_with("/var/lib/ca-certificates/")
+        || lower.starts_with("/opt/homebrew/etc/ca-certificates/")
+        || lower.starts_with("/usr/local/etc/ca-certificates/")
         || lower.starts_with("/system/library/openssl/certs/")
 }
 
@@ -26858,7 +26865,9 @@ done"####;
         let def = Policy::default();
         for benign_path in [
             "/var/lib/ca-certificates/ca-bundle.pem",
+            "/private/var/lib/ca-certificates/ca-bundle.pem",
             "/etc/ssl/ca-bundle.pem",
+            "/private/etc/ssl/cert.pem",
             "/etc/ssl/certs/ca-certificates.crt",
             "/work/project/.venv/lib/python3.13/__pycache__/secrets.cpython-313.pyc",
             "/usr/lib64/python3.13/__pycache__/secrets.cpython-313.pyc.281473752776976",

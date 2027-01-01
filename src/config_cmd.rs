@@ -204,11 +204,11 @@ fn describe_egress_backend() -> String {
 
 fn mode_description(mode: PolicyMode) -> &'static str {
     match mode {
-        PolicyMode::Audit => "0. Observe & Learn: records what would be blocked, never blocks",
-        PolicyMode::Relaxed => "1. Laptop Daily Driver: full permission authority, integrity-only clean supervise, trusts CVE/docs & workspace org",
-        PolicyMode::Standard => "2. Team Default: full permission authority, prompts & saves unfamiliar hosts/MCPs once, trusts org members",
-        PolicyMode::Strict => "3. Headless Bots / CI: strict shell + auto-sandbox when tainted, converts interactive Ask to DENY",
-        PolicyMode::Lockdown => "4. Zero-Trust Code Audit: turn-0 strict containment even in clean sessions",
+        PolicyMode::Audit => "0. Audit: records what would be blocked, never blocks or prompts",
+        PolicyMode::Relaxed => "1. Relaxed: auto-trusts workspace org, ~/.ssh/config & CVE registries; prompts [Yes/No] when tainted",
+        PolicyMode::Standard => "2. Standard: prompts & saves unfamiliar hosts/MCPs once, blocks tainted secret reads, prompts tainted push",
+        PolicyMode::Strict => "3. Strict: strict shell + auto-sandbox when tainted, converts interactive Ask to DENY",
+        PolicyMode::Lockdown => "4. Lockdown: turn-0 zero-trust strict containment even in clean sessions",
         PolicyMode::Taintd => "Full control (legacy alias for `standard`): agent-taint decides every tool call; strict after untrusted input",
         PolicyMode::Enforce => "Block after untrusted input (legacy alias for `strict`)",
         PolicyMode::Confirm => "Ask after untrusted input (legacy alias for `relaxed`)",

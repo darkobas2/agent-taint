@@ -11,8 +11,8 @@ QUICK INSTALL (Linux & macOS):
   agent-taint install             # auto-detects installed harnesses (or: all | claude | cursor | vscode | agy | opencode | codex | gemini)
 
 ENFORCEMENT MODES:
-  agent-taint mode audit          # start non-blocking, then run: agent-taint review -i
-  agent-taint mode relaxed        # Laptop Daily Driver (or: audit | standard | strict | lockdown)
+  agent-taint mode audit          # 0. Audit — non-blocking, then run: agent-taint review -i
+  agent-taint mode relaxed        # 1. Relaxed (or: 2. standard | 3. strict | 4. lockdown)
   agent-taint supervise -- <cmd>  # unprivileged Linux seccomp_unotify syscall & DNS supervisor
 
 FLEET ENROLLMENT (zero static tokens):

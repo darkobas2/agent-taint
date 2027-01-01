@@ -512,7 +512,7 @@ enum Cmd {
         /// Optional legacy Bearer API token (or set AGENT_TAINT_TOKEN env var; not needed when enrolled)
         #[arg(long)]
         token: Option<String>,
-        /// Optional fleet policy profile name (e.g. `audit`, `laptop`; omit to use server-assigned profile)
+        /// Optional fleet policy profile name (e.g. `audit`, `relaxed`, `strict`; omit to use server-assigned profile)
         #[arg(long)]
         profile: Option<String>,
         /// Endpoint entity kind (`developer` workstation or `agent` standalone bot/service)
@@ -917,15 +917,15 @@ enum WagAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunMode {
-    /// 0. Observe & Learn: records what would be blocked, never blocks
+    /// 0. Audit: records what would be blocked, never blocks or prompts
     Audit,
-    /// 1. Laptop Daily Driver: full permission authority, integrity-only clean supervise, trusts CVE/docs & workspace org
+    /// 1. Relaxed: auto-trusts workspace org, ~/.ssh/config & CVE registries; prompts [Yes/No] when tainted
     Relaxed,
-    /// 2. Team Default (recommended): full permission authority, prompts & saves unfamiliar hosts/MCPs once, trusts org members
+    /// 2. Standard: asks once & saves on new hosts/MCPs; blocks tainted secret reads; prompts tainted push
     Standard,
-    /// 3. Headless Bots / CI: strict shell + auto-sandbox when tainted, converts interactive Ask to DENY
+    /// 3. Strict: non-interactive allowlist + auto-sandbox when tainted; converts interactive Ask to DENY
     Strict,
-    /// 4. Zero-Trust Code Audit: turn-0 strict containment even in clean sessions
+    /// 4. Lockdown: turn-0 zero-trust strict containment even in clean sessions
     Lockdown,
     /// Legacy alias for `standard`
     Taintd,
@@ -2364,22 +2364,22 @@ fn real_main() -> Result<ExitCode> {
                 Ok((true, cleaned))
             })?;
             let (badge, desc) = match policy_mode {
-                PolicyMode::Audit => (st.yellow("audit"), "0. observe & learn — logs without blocking"),
+                PolicyMode::Audit => (st.yellow("audit"), "0. audit — logs without blocking or prompting"),
                 PolicyMode::Relaxed => (
                     st.green("relaxed"),
-                    "1. laptop daily driver — zero clean supervise/sandbox, trusts CVE/docs, local MCPs, SSH/Ansible hosts & workspace org",
+                    "1. relaxed — zero clean supervise/sandbox, trusts CVE/docs, local MCPs, SSH/Ansible hosts & workspace org",
                 ),
                 PolicyMode::Standard => (
                     st.green("standard"),
-                    "2. team default — full permission authority, prompts & saves unfamiliar hosts/MCPs once, trusts org members",
+                    "2. standard — prompts & saves unfamiliar hosts/MCPs once, blocks tainted secret reads, prompts tainted push",
                 ),
                 PolicyMode::Strict => (
                     st.cyan("strict"),
-                    "3. headless bots / CI — strict shell + auto-sandbox when tainted, converts interactive Ask to DENY",
+                    "3. strict — strict shell + auto-sandbox when tainted, converts interactive Ask to DENY",
                 ),
                 PolicyMode::Lockdown => (
                     st.cyan("lockdown"),
-                    "4. zero-trust code audit — turn-0 strict containment even in clean sessions",
+                    "4. lockdown — turn-0 zero-trust strict containment even in clean sessions",
                 ),
                 PolicyMode::Taintd => (
                     st.green("taintd"),

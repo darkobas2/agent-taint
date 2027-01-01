@@ -531,11 +531,11 @@ agent-taint clear --all                   # reset all local session states</pre>
             </tbody>
           </table>
         </div>
-<pre>agent-taint mode audit       # 0. Observe &amp; Learn — log without blocking
-agent-taint mode relaxed     # 1. Laptop Daily Driver — own git org + ~/.ssh/config + read-only web open
-agent-taint mode standard    # 2. Team Default — ask once &amp; save on new hosts/MCPs, prompt tainted push
-agent-taint mode strict      # 3. Headless Bots / CI — strict_shell + non_interactive + auto_sandbox
-agent-taint mode lockdown    # 4. Zero-Trust Code Audit — turn-0 stateless strict containment</pre>
+<pre>agent-taint mode audit       # 0. Audit — log without blocking or prompting
+agent-taint mode relaxed     # 1. Relaxed — auto-trusts own git org + ~/.ssh/config + CVE registries; prompts [Yes/No] when tainted
+agent-taint mode standard    # 2. Standard — asks once &amp; saves on new hosts/MCPs; blocks tainted secret reads; prompts tainted push
+agent-taint mode strict      # 3. Strict — strict_shell + non_interactive + auto_sandbox (no prompts)
+agent-taint mode lockdown    # 4. Lockdown — turn-0 zero-trust stateless strict containment</pre>
       </section>
 
       <!-- 3. THREAT MODEL & 3 LAYERS -->

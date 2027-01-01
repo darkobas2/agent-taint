@@ -104,12 +104,12 @@ agent-taint discover --json   # structured JSON output for MDM / fleet inventory
 agent-taint discover --apply-local-mcp --apply-ssh
 
 # 2. Switch Strictness tier (`audit`, `relaxed`, `standard`, `strict`, or `lockdown`; legacy aliases `taintd|enforce|confirm|guard` remain supported)
-agent-taint mode audit      # 0. Observe & Learn — log without blocking
+agent-taint mode audit      # 0. Audit — log without blocking or prompting
 agent-taint review          # shows which MCPs/hosts/gh-api prefixes your workflow hit
-agent-taint mode relaxed    # 1. Laptop Daily Driver — invisible while clean; auto-discovers allowed_hosts, ~/.ssh/config, Ansible inventories, git orgs & local MCPs; upfront [Yes/No] override when tainted
-agent-taint mode standard   # 2. Team Default — invisible while clean (SecretsOnly gates unknown egress); auto-discovery + tainted git push prompt
-agent-taint mode strict     # 3. Headless Bots / CI — strict_shell + non_interactive + auto_sandbox_on_taint
-agent-taint mode lockdown   # 4. Zero-Trust Code Audit — turn-0 stateless strict containment
+agent-taint mode relaxed    # 1. Relaxed — invisible while clean; auto-discovers allowed_hosts, ~/.ssh/config, Ansible inventories, git orgs & local MCPs; upfront [Yes/No] prompt when tainted
+agent-taint mode standard   # 2. Standard — invisible while clean (SecretsOnly gates unknown egress); asks once & saves on new hosts/MCPs; prompts tainted git push
+agent-taint mode strict     # 3. Strict — strict_shell + non_interactive + auto_sandbox_on_taint (no prompts)
+agent-taint mode lockdown   # 4. Lockdown — turn-0 zero-trust stateless strict containment
 
 # Trust non-tainting documentation hosts or GitHub/GitLab orgs
 agent-taint trust-host add docs.internal.example
